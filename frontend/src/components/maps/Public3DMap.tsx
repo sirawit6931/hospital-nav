@@ -32,21 +32,26 @@ import {
 } from "lucide-react";
 import type { Category, MapNode, RouteResponse } from "@/lib/api";
 import {
+  build3DWalkingPersonMarkerHTML,
   buildDirectionalUserMarkerHTML,
+  calculateBearing,
+  calculateDistanceMeters,
   createGeoJsonCircle,
+  smoothPathWithFillets,
 } from "@/lib/hospital";
 import {
   apply3DOverrides,
   bindMapNodesTo3DBuildings,
-  buildCameraOcclusionRay,
-  pointInRing,
-  routeNearRing,
   type Building3DProps,
+  type GeoJSONPolygonFeature,
   type Map3DOverridesPayload,
   type MapViewMode,
   type SakonHospital3DDataset,
 } from "@/lib/hospital3d";
-import type { ActiveNavigationProgress } from "@/lib/navigation";
+import {
+  computeCumulativeDistances,
+  type ActiveNavigationProgress,
+} from "@/lib/navigation";
 import ActiveNavigationOverlay from "@/components/ActiveNavigationOverlay";
 import LanguageToggle from "@/components/LanguageToggle";
 import { useLanguage } from "@/contexts/LanguageContext";
@@ -63,7 +68,13 @@ export interface Public3DMapLiveController {
   updateLivePose: (
     coords: [number, number],
     headingDeg: number,
-    options?: { followCamera?: boolean; useJumpTo?: boolean }
+    options?: {
+      followCamera?: boolean;
+      useJumpTo?: boolean;
+      dtSec?: number;
+      cameraBearing?: number;
+      turnLeanDeg?: number;
+    }
   ) => void;
 }
 
@@ -92,7 +103,18 @@ interface Public3DMapProps {
   targetBuilding: MapNode | null;
   routeData: RouteResponse | null;
   isNavigating: boolean;
+  isGuidedTourMode?: boolean;
+  tourSpeed?: 1 | 2 | 3;
+  totalStepsCount?: number;
+  isPreviewingRoute?: boolean;
+  onPreviewFinished?: () => void;
   navProgress: ActiveNavigationProgress | null;
+  nearbyHint?: string | null;
+  onChangeTourSpeed?: (speed: 1 | 2 | 3) => void;
+  onTourPrevStep?: () => void;
+  onTourNextStep?: () => void;
+  onTourReplay?: () => void;
+  onSwitchToRealNavigation?: () => void;
   voiceEnabled: boolean;
   isSimulatingWalk: boolean;
   recenterTrigger: number;
@@ -118,10 +140,360 @@ interface Public3DMapProps {
 const DEFAULT_3D_CENTER: [number, number] = [104.1581, 17.1633]; // [lng, lat]
 const DEFAULT_3D_ZOOM = 15.5;
 const DEFAULT_3D_PITCH = 50;
-const DEFAULT_NAV_PITCH = 46;
-const DEFAULT_NAV_ZOOM = 18.7;
+const CHASE_CAM_ZOOM_DESKTOP = 20.5;
+const CHASE_CAM_ZOOM_MOBILE = 20.0;
+const CHASE_ZOOM_MIN = 17.5;
+const CHASE_ZOOM_MAX = 21.8;
+const CHASE_LOOKAHEAD_METERS = 4;
+const CHASE_POS_DAMPING_SPEED = 9.0;
+const CHASE_BEARING_DAMPING_SPEED = 4.2;
+const CHASE_PITCH_DAMPING_SPEED = 5.0;
+const CHASE_ZOOM_DAMPING_SPEED = 7.0;
+const AVATAR_WORLD_SCALE_REF_ZOOM = 20.4;
+const XRAY_CAMERA_PROXIMITY_M = 12;
+const XRAY_LOOKAHEAD_M = 10;
+const XRAY_THROTTLE_MS = 85;
 const CUBIC_EASE_OUT = (t: number) => 1 - Math.pow(1 - t, 3);
+const CUBIC_EASE_IN_OUT = (t: number) =>
+  t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 const DEFAULT_3D_BEARING = -18;
+
+function getDefaultChaseZoom(): number {
+  const isDesktop = typeof window !== "undefined" && window.innerWidth >= 768;
+  return isDesktop ? CHASE_CAM_ZOOM_DESKTOP : CHASE_CAM_ZOOM_MOBILE;
+}
+
+function clampChaseZoom(zoom: number): number {
+  return Math.min(CHASE_ZOOM_MAX, Math.max(CHASE_ZOOM_MIN, zoom));
+}
+
+/**
+ * Cinematic zoom-linked pitch curve:
+ * - Closer zoom (~21.0+) tilts down to a dramatic eye-level game angle (68°)
+ * - Zooming out (~18.0) raises smoothly toward a comfortable overview angle (47°)
+ */
+function getChasePitchForZoom(zoom: number): number {
+  const t = Math.min(1, Math.max(0, (zoom - 18.0) / (21.0 - 18.0)));
+  return 47 + (68 - 47) * t;
+}
+
+/**
+ * Shared third-person chase-camera configuration so the 3D walking character
+ * stays horizontally dead-center (50%) and slightly below vertical center (~60-65%),
+ * maximizing visibility of upcoming turns and building entrances ahead.
+ */
+function getChaseCameraConfig(overrideZoom?: number): {
+  zoom: number;
+  pitch: number;
+  padding: maplibregl.PaddingOptions;
+} {
+  const isDesktop = typeof window !== "undefined" && window.innerWidth >= 768;
+  const zoom = clampChaseZoom(
+    typeof overrideZoom === "number" && Number.isFinite(overrideZoom)
+      ? overrideZoom
+      : getDefaultChaseZoom()
+  );
+  return {
+    zoom,
+    pitch: getChasePitchForZoom(zoom),
+    padding: isDesktop
+      ? { top: 170, bottom: 0, left: 0, right: 0 }
+      : { top: 130, bottom: 70, left: 0, right: 0 },
+  };
+}
+
+/**
+ * Offsets a [lat, lng] coordinate forward along `bearingDeg` by `distanceM` meters
+ * so the chase camera smoothly anticipates upcoming turns ahead of the character.
+ */
+function offsetCoordsAlongBearing(
+  coords: [number, number],
+  bearingDeg: number,
+  distanceM: number
+): [number, number] {
+  if (!Number.isFinite(distanceM) || distanceM === 0) return coords;
+  const rad = (bearingDeg * Math.PI) / 180;
+  const latRad = (coords[0] * Math.PI) / 180;
+  const metersPerDegLat = 111320;
+  const metersPerDegLng = Math.max(1e-6, 111320 * Math.cos(latRad));
+  const dLat = (distanceM * Math.cos(rad)) / metersPerDegLat;
+  const dLng = (distanceM * Math.sin(rad)) / metersPerDegLng;
+  return [coords[0] + dLat, coords[1] + dLng];
+}
+
+interface XRayBuildingPoly {
+  key: string;
+  ring: [number, number][];
+  minLng: number;
+  maxLng: number;
+  minLat: number;
+  maxLat: number;
+}
+
+function pointInRing2D(
+  lng: number,
+  lat: number,
+  ring: [number, number][]
+): boolean {
+  let inside = false;
+  for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+    const xi = ring[i][0];
+    const yi = ring[i][1];
+    const xj = ring[j][0];
+    const yj = ring[j][1];
+    const intersects =
+      yi > lat !== yj > lat &&
+      lng < ((xj - xi) * (lat - yi)) / (yj - yi + 1e-15) + xi;
+    if (intersects) inside = !inside;
+  }
+  return inside;
+}
+
+function distPointToSegmentMeters(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  metersPerDegLng: number
+): number {
+  const abx = (bx - ax) * metersPerDegLng;
+  const aby = (by - ay) * 111320;
+  const apx = (px - ax) * metersPerDegLng;
+  const apy = (py - ay) * 111320;
+  const abLenSq = abx * abx + aby * aby;
+  const t =
+    abLenSq > 1e-9
+      ? Math.max(0, Math.min(1, (apx * abx + apy * aby) / abLenSq))
+      : 0;
+  const cx = abx * t;
+  const cy = aby * t;
+  return Math.hypot(apx - cx, apy - cy);
+}
+
+function segmentsIntersect2D(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number
+): boolean {
+  const ccw = (p1x: number, p1y: number, p2x: number, p2y: number, p3x: number, p3y: number) =>
+    (p3y - p1y) * (p2x - p1x) - (p2y - p1y) * (p3x - p1x);
+  const d1 = ccw(ax, ay, bx, by, cx, cy);
+  const d2 = ccw(ax, ay, bx, by, dx, dy);
+  const d3 = ccw(cx, cy, dx, dy, ax, ay);
+  const d4 = ccw(cx, cy, dx, dy, bx, by);
+  if (((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) && ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))) {
+    return true;
+  }
+  const onSeg = (px: number, py: number, qx: number, qy: number, rx: number, ry: number) =>
+    Math.min(px, rx) - 1e-12 <= qx &&
+    qx <= Math.max(px, rx) + 1e-12 &&
+    Math.min(py, ry) - 1e-12 <= qy &&
+    qy <= Math.max(py, ry) + 1e-12;
+  if (Math.abs(d1) < 1e-14 && onSeg(ax, ay, cx, cy, bx, by)) return true;
+  if (Math.abs(d2) < 1e-14 && onSeg(ax, ay, dx, dy, bx, by)) return true;
+  if (Math.abs(d3) < 1e-14 && onSeg(cx, cy, ax, ay, dx, dy)) return true;
+  if (Math.abs(d4) < 1e-14 && onSeg(cx, cy, bx, by, dx, dy)) return true;
+  return false;
+}
+
+function segmentIntersectsRing2D(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  ring: [number, number][]
+): boolean {
+  for (let i = 0; i < ring.length - 1; i++) {
+    const p1 = ring[i];
+    const p2 = ring[i + 1];
+    if (segmentsIntersect2D(ax, ay, bx, by, p1[0], p1[1], p2[0], p2[1])) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Returns the MapLibre 3D camera's ground-projected [lng, lat] using FreeCameraOptions,
+ * with a geometric fallback derived from center, bearing, pitch, and zoom.
+ */
+function getCameraGroundLngLat(map: maplibregl.Map): [number, number] {
+  try {
+    const mapWithFreeCam = map as unknown as {
+      getFreeCameraOptions?: () => {
+        position?: { toLngLat?: () => { lng: number; lat: number } };
+      };
+    };
+    const pos = mapWithFreeCam.getFreeCameraOptions?.()?.position?.toLngLat?.();
+    if (pos && Number.isFinite(pos.lng) && Number.isFinite(pos.lat)) {
+      return [pos.lng, pos.lat];
+    }
+  } catch {
+    // Fall back to exact MapLibre perspective projection below
+  }
+  const center = map.getCenter();
+  const bearing = map.getBearing();
+  const pitchRad = (Math.max(1, map.getPitch()) * Math.PI) / 180;
+  const zoom = map.getZoom();
+  const canvasHeight = map.getCanvas()?.clientHeight || 720;
+  const worldSize = 512 * Math.pow(2, zoom);
+  const metersPerPixel =
+    (40075016.686 * Math.cos((center.lat * Math.PI) / 180)) / worldSize;
+  const cameraToCenterM = 1.5 * canvasHeight * metersPerPixel;
+  const groundDistM = Math.min(220, Math.max(8, cameraToCenterM * Math.sin(pitchRad)));
+  const behind = offsetCoordsAlongBearing(
+    [center.lat, center.lng],
+    bearing + 180,
+    groundDistM
+  );
+  return [behind[1], behind[0]];
+}
+
+/**
+ * Exact 2D geometric X-Ray occlusion test: marks any 3D building polygon whose footprint
+ * (a) contains or is within 12m of the camera ground position,
+ * (b) intersects the camera -> character or camera -> look-ahead line-of-sight ray, or
+ * (c) contains the character coordinate.
+ */
+function computeOccludingBuildingKeys(
+  map: maplibregl.Map,
+  polys: XRayBuildingPoly[],
+  targetLatLng: [number, number],
+  headingDeg: number
+): string[] {
+  if (polys.length === 0 || map.getPitch() <= 15) return [];
+
+  const cam = getCameraGroundLngLat(map);
+  const charLng = targetLatLng[1];
+  const charLat = targetLatLng[0];
+  const lookAheadLatLng = offsetCoordsAlongBearing(
+    targetLatLng,
+    headingDeg,
+    XRAY_LOOKAHEAD_M
+  );
+  const lookLng = lookAheadLatLng[1];
+  const lookLat = lookAheadLatLng[0];
+
+  const metersPerDegLng = Math.max(
+    1e-6,
+    111320 * Math.cos((charLat * Math.PI) / 180)
+  );
+  const latPadDeg = XRAY_CAMERA_PROXIMITY_M / 111320;
+  const lngPadDeg = XRAY_CAMERA_PROXIMITY_M / metersPerDegLng;
+
+  const queryMinLng = Math.min(cam[0], charLng, lookLng) - lngPadDeg;
+  const queryMaxLng = Math.max(cam[0], charLng, lookLng) + lngPadDeg;
+  const queryMinLat = Math.min(cam[1], charLat, lookLat) - latPadDeg;
+  const queryMaxLat = Math.max(cam[1], charLat, lookLat) + latPadDeg;
+
+  const occluding: string[] = [];
+
+  for (let i = 0; i < polys.length; i++) {
+    const poly = polys[i];
+    if (
+      poly.maxLng < queryMinLng ||
+      poly.minLng > queryMaxLng ||
+      poly.maxLat < queryMinLat ||
+      poly.minLat > queryMaxLat
+    ) {
+      continue;
+    }
+
+    const ring = poly.ring;
+    if (ring.length < 4) continue;
+
+    // (a) Camera inside building or within 12m of its walls
+    let hit = false;
+    if (
+      cam[0] >= poly.minLng - lngPadDeg &&
+      cam[0] <= poly.maxLng + lngPadDeg &&
+      cam[1] >= poly.minLat - latPadDeg &&
+      cam[1] <= poly.maxLat + latPadDeg
+    ) {
+      if (pointInRing2D(cam[0], cam[1], ring)) {
+        hit = true;
+      } else {
+        for (let e = 0; e < ring.length - 1; e++) {
+          if (
+            distPointToSegmentMeters(
+              cam[0],
+              cam[1],
+              ring[e][0],
+              ring[e][1],
+              ring[e + 1][0],
+              ring[e + 1][1],
+              metersPerDegLng
+            ) <= XRAY_CAMERA_PROXIMITY_M
+          ) {
+            hit = true;
+            break;
+          }
+        }
+      }
+    }
+
+    // (b) 2D line-of-sight raycast: camera -> character OR camera -> 10m look-ahead
+    if (!hit) {
+      if (
+        segmentIntersectsRing2D(cam[0], cam[1], charLng, charLat, ring) ||
+        segmentIntersectsRing2D(cam[0], cam[1], lookLng, lookLat, ring)
+      ) {
+        hit = true;
+      }
+    }
+
+    // (c) Character inside/under building footprint
+    if (
+      !hit &&
+      charLng >= poly.minLng &&
+      charLng <= poly.maxLng &&
+      charLat >= poly.minLat &&
+      charLat <= poly.maxLat &&
+      pointInRing2D(charLng, charLat, ring)
+    ) {
+      hit = true;
+    }
+
+    if (hit) {
+      occluding.push(poly.key);
+    }
+  }
+
+  return occluding;
+}
+
+/** Interpolates a [lat, lng] coordinate along a polyline at exact distance `distM` meters. */
+function samplePointAtDistance(
+  path: [number, number][],
+  cum: number[],
+  distM: number
+): [number, number] {
+  if (path.length === 0) return [17.1633, 104.1581];
+  if (path.length === 1 || distM <= 0) return path[0];
+  const total = cum[cum.length - 1] || 0;
+  if (distM >= total) return path[path.length - 1];
+
+  for (let i = 0; i < cum.length - 1; i++) {
+    const segStart = cum[i];
+    const segEnd = cum[i + 1];
+    if (distM <= segEnd) {
+      const span = segEnd - segStart;
+      const frac = span > 1e-6 ? (distM - segStart) / span : 0;
+      return [
+        path[i][0] + (path[i + 1][0] - path[i][0]) * frac,
+        path[i][1] + (path[i + 1][1] - path[i][1]) * frac,
+      ];
+    }
+  }
+  return path[path.length - 1];
+}
 
 const WORLD_OUTER_RING: [number, number][] = [
   [-180, -85],
@@ -241,7 +613,18 @@ function Public3DMap({
   targetBuilding,
   routeData,
   isNavigating,
+  isGuidedTourMode = false,
+  tourSpeed = 1,
+  totalStepsCount = 0,
+  isPreviewingRoute = false,
+  onPreviewFinished,
   navProgress,
+  nearbyHint = null,
+  onChangeTourSpeed,
+  onTourPrevStep,
+  onTourNextStep,
+  onTourReplay,
+  onSwitchToRealNavigation,
   voiceEnabled,
   isSimulatingWalk,
   recenterTrigger,
@@ -270,11 +653,14 @@ function Public3DMap({
   const rawGhostMarkerRef = useRef<maplibregl.Marker | null>(null);
   const targetMarkerRef = useRef<maplibregl.Marker | null>(null);
   const focusedMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const nextTurnMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const nextTurnCacheKeyRef = useRef<string>("");
   const highlightedMarkersRef = useRef<maplibregl.Marker[]>([]);
-  const userInsideFeatureIdsRef = useRef<Set<string | number>>(new Set());
-  const userInsideBaseBuildingsRef = useRef<
-    ReturnType<typeof bindMapNodesTo3DBuildings> | null
-  >(null);
+  const lastGhostKeyRef = useRef<string>("__init__");
+  const xrayPolygonsRef = useRef<XRayBuildingPoly[]>([]);
+  const displayOriginCoordsRef = useRef<[number, number]>(displayOriginCoords);
+  const userHeadingDegRef = useRef<number>(userHeadingDeg);
+  const justFinishedPreviewRef = useRef<boolean>(false);
 
   const [dataset, setDataset] = useState<SakonHospital3DDataset | null>(
     cachedDataset
@@ -285,7 +671,7 @@ function Public3DMap({
   );
   const [mapReady, setMapReady] = useState(false);
   const [orbitMode, setOrbitMode] = useState(false);
-  const [bearingDeg, setBearingDeg] = useState(0);
+  const [isRotated, setIsRotated] = useState(false);
   const [forceTranslucent, setForceTranslucent] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
@@ -363,18 +749,252 @@ function Public3DMap({
   const onMockMapClickRef = useRef(onMockMapClick);
   const onSelectBuildingRef = useRef(onSelectBuilding);
   const onChangeFollowUserRef = useRef(onChangeFollowUser);
+  const onPreviewFinishedRef = useRef(onPreviewFinished);
   const isNavigatingRef = useRef(isNavigating);
+  const isGuidedTourModeRef = useRef(isGuidedTourMode);
+  const isPreviewingRouteRef = useRef(isPreviewingRoute);
+  const followUserRef = useRef(followUser);
+  const isSimulatingWalkRef = useRef(isSimulatingWalk);
+  const chaseZoomRef = useRef<number>(getDefaultChaseZoom());
+  const avatarGroundHaloActiveRef = useRef<boolean>(false);
+  const forceTranslucentRef = useRef(forceTranslucent);
+  const mapViewModeRef = useRef(mapViewMode);
   const hoveredIdRef = useRef<string | number | null>(null);
   const lastHoverMoveAtRef = useRef<number>(0);
   const lastNavCameraAtRef = useRef<number>(0);
   const lastRotateStateAtRef = useRef<number>(0);
+  const lastGhostPointRef = useRef<[number, number] | null>(null);
+  const lastGhostCheckAtRef = useRef<number>(0);
+  const hasTranslucentBuildingsRef = useRef<boolean>(false);
+  const accHasDataRef = useRef<boolean>(false);
+  const tetherHasDataRef = useRef<boolean>(false);
+  const connectorHasDataRef = useRef<boolean>(false);
   const compassIconRef = useRef<SVGSVGElement | null>(null);
   const nodeByFeatureIdRef = useRef<Map<string, MapNode>>(new Map());
 
   useEffect(() => {
+    onPreviewFinishedRef.current = onPreviewFinished;
+  }, [onPreviewFinished]);
+
+  useEffect(() => {
+    isPreviewingRouteRef.current = isPreviewingRoute;
+  }, [isPreviewingRoute]);
+
+  useEffect(() => {
+    isGuidedTourModeRef.current = isGuidedTourMode;
+  }, [isGuidedTourMode]);
+
+  useEffect(() => {
+    followUserRef.current = followUser;
+  }, [followUser]);
+
+  useEffect(() => {
+    isSimulatingWalkRef.current = isSimulatingWalk;
+  }, [isSimulatingWalk]);
+
+  useEffect(() => {
+    mapViewModeRef.current = mapViewMode;
+  }, [mapViewMode]);
+
+  /**
+   * Scales the 3D walking character strictly in world proportion to map zoom
+   * via direct DOM transform on `.walking-person-scale-root` (zero React setState).
+   */
+  const updateCharacterWorldScale = useCallback(
+    (zoom: number, turnLeanDeg?: number) => {
+      const markerEl = userMarkerRef.current?.getElement();
+      if (!markerEl || markerEl.dataset.markerKind !== "avatar3d") return;
+      const scale = Math.min(
+        1.45,
+        Math.max(0.22, Math.pow(2, zoom - AVATAR_WORLD_SCALE_REF_ZOOM))
+      );
+      const scaleRoot = markerEl.querySelector<HTMLElement>(
+        ".walking-person-scale-root"
+      );
+      if (scaleRoot) {
+        scaleRoot.style.transform = `scale(${scale.toFixed(4)})`;
+      }
+      if (typeof turnLeanDeg === "number" && Number.isFinite(turnLeanDeg)) {
+        const leanRoot = markerEl.querySelector<HTMLElement>(
+          ".walking-person-lean-root"
+        );
+        if (leanRoot) {
+          const clampedLean = Math.max(-10, Math.min(10, turnLeanDeg));
+          leanRoot.style.transform = `rotate(${clampedLean.toFixed(2)}deg)`;
+        }
+      }
+    },
+    []
+  );
+
+  const updateCharacterWorldScaleRef = useRef(updateCharacterWorldScale);
+  useEffect(() => {
+    updateCharacterWorldScaleRef.current = updateCharacterWorldScale;
+  }, [updateCharacterWorldScale]);
+
+  const syncAvatarGroundHalo = useCallback(
+    (map: maplibregl.Map, coords: [number, number] | null) => {
+      const haloSrc = map.getSource("avatarGroundHalo") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (!haloSrc) return;
+      if (coords) {
+        avatarGroundHaloActiveRef.current = true;
+        haloSrc.setData({
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "Point",
+                coordinates: [coords[1], coords[0]],
+              },
+            },
+          ],
+        });
+      } else if (avatarGroundHaloActiveRef.current) {
+        avatarGroundHaloActiveRef.current = false;
+        haloSrc.setData(EMPTY_FC);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    displayOriginCoordsRef.current = displayOriginCoords;
+  }, [displayOriginCoords]);
+
+  useEffect(() => {
+    userHeadingDegRef.current = userHeadingDeg;
+  }, [userHeadingDeg]);
+
+  useEffect(() => {
+    forceTranslucentRef.current = forceTranslucent;
+    lastGhostCheckAtRef.current = 0;
+  }, [forceTranslucent]);
+
+  const applyGhost = useCallback(
+    (
+      point: [number, number] | null,
+      headingDeg?: number,
+      forceImmediate = false
+    ) => {
+      const map = mapRef.current;
+      if (
+        !map ||
+        !map.getLayer("buildings-3d") ||
+        !map.getLayer("buildings-3d-translucent")
+      ) {
+        return;
+      }
+
+      if (forceTranslucentRef.current) {
+        if (lastGhostKeyRef.current === "__ALL__") return;
+        lastGhostKeyRef.current = "__ALL__";
+        hasTranslucentBuildingsRef.current = true;
+        if (mapViewModeRef.current === "3d") {
+          map.setLayoutProperty(
+            "buildings-3d-translucent",
+            "visibility",
+            "visible"
+          );
+        }
+        map.setFilter("buildings-3d", ["==", ["get", "__xrayKey"], "__none__"]);
+        map.setFilter("buildings-3d-translucent", [
+          "!=",
+          ["get", "__xrayKey"],
+          "__none__",
+        ]);
+        return;
+      }
+
+      if (point !== null && !forceImmediate) {
+        const now = performance.now();
+        if (now - lastGhostCheckAtRef.current < XRAY_THROTTLE_MS) {
+          return;
+        }
+        lastGhostCheckAtRef.current = now;
+      } else {
+        lastGhostCheckAtRef.current = performance.now();
+      }
+
+      const resolvedHeading =
+        typeof headingDeg === "number" && Number.isFinite(headingDeg)
+          ? headingDeg
+          : latestLivePoseRef.current?.headingDeg ?? userHeadingDegRef.current;
+
+      const ids = point
+        ? computeOccludingBuildingKeys(
+          map,
+          xrayPolygonsRef.current,
+          point,
+          resolvedHeading
+        )
+        : [];
+      const key = ids.join("|");
+      if (lastGhostKeyRef.current === key) return;
+      lastGhostKeyRef.current = key;
+
+      if (ids.length === 0) {
+        hasTranslucentBuildingsRef.current = false;
+        map.setLayoutProperty("buildings-3d-translucent", "visibility", "none");
+        map.setFilter("buildings-3d", ["!=", ["get", "__xrayKey"], "__none__"]);
+        map.setFilter("buildings-3d-translucent", [
+          "==",
+          ["get", "__xrayKey"],
+          "__none__",
+        ]);
+      } else {
+        hasTranslucentBuildingsRef.current = true;
+        if (mapViewModeRef.current === "3d") {
+          map.setLayoutProperty(
+            "buildings-3d-translucent",
+            "visibility",
+            "visible"
+          );
+        }
+        map.setFilter("buildings-3d", [
+          "!",
+          ["in", ["get", "__xrayKey"], ["literal", ids]],
+        ]);
+        map.setFilter("buildings-3d-translucent", [
+          "in",
+          ["get", "__xrayKey"],
+          ["literal", ids],
+        ]);
+      }
+    },
+    []
+  );
+
+  const latestLivePoseRef = useRef<{
+    coords: [number, number];
+    headingDeg: number;
+  } | null>(null);
+  const recenterEasingUntilRef = useRef<number>(0);
+  const lastChaseFrameAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!followUser || !isNavigating) {
+      recenterEasingUntilRef.current = 0;
+      lastChaseFrameAtRef.current = 0;
+    }
+  }, [followUser, isNavigating]);
+
+  const applyGhostRef = useRef(applyGhost);
+  useEffect(() => {
+    applyGhostRef.current = applyGhost;
+  }, [applyGhost]);
+
+  useEffect(() => {
     isNavigatingRef.current = isNavigating;
-    // Clear any lingering hover highlight immediately when entering Active Navigation
-    if (isNavigating && hoveredIdRef.current !== null && mapRef.current) {
+    // Clear any lingering hover highlight immediately when entering Active Navigation or Preview
+    if (
+      (isNavigating || isPreviewingRoute) &&
+      hoveredIdRef.current !== null &&
+      mapRef.current
+    ) {
       mapRef.current.setFeatureState(
         { source: "buildings", id: hoveredIdRef.current },
         { hover: false }
@@ -382,18 +1002,32 @@ function Public3DMap({
       hoveredIdRef.current = null;
       mapRef.current.getCanvas().style.cursor = "";
     }
-    if (mapRef.current && mapRef.current.getLayer("buildings-3d")) {
-      try {
-        mapRef.current.setPaintProperty(
-          "buildings-3d",
-          "fill-extrusion-opacity",
-          isNavigating ? 0.72 : 0.94
-        );
-      } catch {
-        // ignore if style not yet ready
+    // De-emphasize unrelated background building labels during active navigation/simulation
+    const map = mapRef.current;
+    if (map) {
+      const labelLayers = [
+        "labels-buildings-primary",
+        "labels-buildings-secondary",
+        "labels-buildings-detail",
+      ];
+      const activeDim = isNavigating || isPreviewingRoute;
+      for (const layerId of labelLayers) {
+        if (map.getLayer(layerId)) {
+          try {
+            map.setPaintProperty(
+              layerId,
+              "text-opacity",
+              activeDim
+                ? ["case", ["boolean", ["get", "is_target"], false], 1, 0.55]
+                : 1
+            );
+          } catch {
+            // ignore if style not yet ready
+          }
+        }
       }
     }
-  }, [isNavigating]);
+  }, [isNavigating, isPreviewingRoute]);
 
   // Imperative 60fps pose & camera controller (bypasses React state completely during Active Navigation / Simulation)
   useEffect(() => {
@@ -403,52 +1037,139 @@ function Public3DMap({
         const map = mapRef.current;
         if (!map) return;
 
+        latestLivePoseRef.current = { coords, headingDeg };
+
         if (!userMarkerRef.current) {
           const el = document.createElement("div");
           el.className = "pointer-events-none";
-          el.dataset.mode = mockGpsRef.current ? "mock" : "live";
-          el.innerHTML = buildDirectionalUserMarkerHTML(0, mockGpsRef.current, false);
-          userMarkerRef.current = new maplibregl.Marker({
-            element: el,
-            anchor: "center",
-            rotationAlignment: "map",
-            pitchAlignment: "map",
-          })
-            .setLngLat([coords[1], coords[0]])
-            .setRotation(headingDeg)
-            .addTo(map);
+          if (isGuidedTourModeRef.current) {
+            el.dataset.markerKind = "avatar3d";
+            el.dataset.mode = "tour-walk";
+            el.innerHTML = build3DWalkingPersonMarkerHTML(false);
+            userMarkerRef.current = new maplibregl.Marker({
+              element: el,
+              anchor: "bottom",
+              rotationAlignment: "viewport",
+              pitchAlignment: "viewport",
+            })
+              .setLngLat([coords[1], coords[0]])
+              .addTo(map);
+            updateCharacterWorldScaleRef.current(
+              map.getZoom(),
+              options?.turnLeanDeg
+            );
+          } else {
+            el.dataset.markerKind = "arrow";
+            el.dataset.mode = mockGpsRef.current ? "mock" : "live";
+            el.innerHTML = buildDirectionalUserMarkerHTML(0, mockGpsRef.current, false);
+            userMarkerRef.current = new maplibregl.Marker({
+              element: el,
+              anchor: "center",
+              rotationAlignment: "map",
+              pitchAlignment: "map",
+            })
+              .setLngLat([coords[1], coords[0]])
+              .setRotation(headingDeg)
+              .addTo(map);
+          }
         } else {
           userMarkerRef.current.setLngLat([coords[1], coords[0]]);
-          userMarkerRef.current.setRotation(headingDeg);
+          if (isGuidedTourModeRef.current) {
+            updateCharacterWorldScaleRef.current(
+              map.getZoom(),
+              options?.turnLeanDeg
+            );
+          } else {
+            userMarkerRef.current.setRotation(headingDeg);
+          }
         }
 
-        if (options?.followCamera) {
+        if (isGuidedTourModeRef.current) {
+          syncAvatarGroundHalo(map, coords);
+        }
+
+        if (isNavigatingRef.current && !isPreviewingRouteRef.current) {
+          applyGhostRef.current(coords, options?.cameraBearing ?? headingDeg);
+        }
+
+        if (options?.followCamera && !isPreviewingRouteRef.current) {
+          const targetZoom = clampChaseZoom(chaseZoomRef.current);
+          const chase = getChaseCameraConfig(targetZoom);
+          const desiredBearing =
+            typeof options.cameraBearing === "number" &&
+              Number.isFinite(options.cameraBearing)
+              ? options.cameraBearing
+              : headingDeg;
+          const lookAhead = offsetCoordsAlongBearing(
+            coords,
+            desiredBearing,
+            CHASE_LOOKAHEAD_METERS
+          );
+          const now = performance.now();
           if (options.useJumpTo) {
-            // Smooth angular damping inside requestAnimationFrame — zero overlapping easeTo animations
-            const curBearing = map.getBearing();
-            const diff = ((headingDeg - curBearing + 540) % 360) - 180;
-            const smoothBearing = curBearing + diff * 0.16;
-            map.jumpTo({
-              center: [coords[1], coords[0]],
-              bearing: smoothBearing,
-              pitch: DEFAULT_NAV_PITCH,
-              zoom: Math.max(map.getZoom(), DEFAULT_NAV_ZOOM),
-              padding: { top: 145, bottom: 135, left: 20, right: 20 },
-            });
-          } else {
-            const now = performance.now();
-            if (now - lastNavCameraAtRef.current >= 280) {
-              lastNavCameraAtRef.current = now;
-              map.easeTo({
-                center: [coords[1], coords[0]],
-                bearing: headingDeg,
-                pitch: DEFAULT_NAV_PITCH,
-                zoom: Math.max(map.getZoom(), DEFAULT_NAV_ZOOM),
-                padding: { top: 145, bottom: 135, left: 20, right: 20 },
-                duration: 280,
-                essential: true,
+            // Let an active entry or recenter easeTo finish smoothly before resuming rAF jumpTo follow
+            if (now >= recenterEasingUntilRef.current) {
+              const rawDt =
+                typeof options.dtSec === "number" && Number.isFinite(options.dtSec)
+                  ? options.dtSec
+                  : lastChaseFrameAtRef.current > 0
+                    ? (now - lastChaseFrameAtRef.current) / 1000
+                    : 1 / 60;
+              const dt = Math.min(0.1, Math.max(0.001, rawDt));
+              lastChaseFrameAtRef.current = now;
+
+              // Critically-damped, frame-rate-independent chase camera (zero React setState in loop)
+              const curCenter = map.getCenter();
+              const posAlpha = 1 - Math.exp(-CHASE_POS_DAMPING_SPEED * dt);
+              const nextLng =
+                curCenter.lng + (lookAhead[1] - curCenter.lng) * posAlpha;
+              const nextLat =
+                curCenter.lat + (lookAhead[0] - curCenter.lat) * posAlpha;
+
+              const curBearing = map.getBearing();
+              const bearingDiff = ((desiredBearing - curBearing + 540) % 360) - 180;
+              const bearingAlpha = 1 - Math.exp(-CHASE_BEARING_DAMPING_SPEED * dt);
+              const smoothBearing = curBearing + bearingDiff * bearingAlpha;
+
+              const pitchAlpha = 1 - Math.exp(-CHASE_PITCH_DAMPING_SPEED * dt);
+              const zoomAlpha = 1 - Math.exp(-CHASE_ZOOM_DAMPING_SPEED * dt);
+              const curZoom = map.getZoom();
+              const curPitch = map.getPitch();
+              const smoothZoom = curZoom + (chase.zoom - curZoom) * zoomAlpha;
+              const smoothPitch = curPitch + (chase.pitch - curPitch) * pitchAlpha;
+
+              map.jumpTo({
+                center: [nextLng, nextLat],
+                bearing: smoothBearing,
+                pitch: smoothPitch,
+                zoom: smoothZoom,
+                padding: chase.padding,
               });
+              updateCharacterWorldScaleRef.current(
+                smoothZoom,
+                options.turnLeanDeg
+              );
+            } else {
+              lastChaseFrameAtRef.current = now;
+              updateCharacterWorldScaleRef.current(
+                map.getZoom(),
+                options.turnLeanDeg
+              );
             }
+          } else if (
+            now >= recenterEasingUntilRef.current &&
+            now - lastNavCameraAtRef.current >= 280
+          ) {
+            lastNavCameraAtRef.current = now;
+            map.easeTo({
+              center: [lookAhead[1], lookAhead[0]],
+              bearing: desiredBearing,
+              pitch: chase.pitch,
+              zoom: chase.zoom,
+              padding: chase.padding,
+              duration: 280,
+              essential: true,
+            });
           }
         }
       },
@@ -456,7 +1177,7 @@ function Public3DMap({
     return () => {
       liveControllerRef.current = null;
     };
-  }, [liveControllerRef]);
+  }, [liveControllerRef, syncAvatarGroundHalo]);
 
   useEffect(() => {
     mockGpsRef.current = mockGpsEnabled;
@@ -516,31 +1237,72 @@ function Public3DMap({
     return apply3DOverrides(dataset, overrides3D);
   }, [dataset, overrides3D]);
 
-  // Bind PostgreSQL map_nodes, and make buildings translucent along route corridor during Active Navigation
+  // Bind PostgreSQL map_nodes to 3D buildings and attach guaranteed __xrayKey + polygon bounds
   const boundBuildings = useMemo(() => {
     if (!effectiveDataset) return null;
-    return bindMapNodesTo3DBuildings(
+    const raw = bindMapNodesTo3DBuildings(
       effectiveDataset,
       buildings,
       targetBuilding?.id ?? null,
-      routeData?.path ?? null,
-      forceTranslucent,
+      null,
+      false,
       null,
       null,
-      { isNavigating, corridorBufferM: 13 }
+      { isNavigating: false, corridorBufferM: 0 }
     );
-  }, [
-    effectiveDataset,
-    buildings,
-    targetBuilding?.id,
-    routeData?.path,
-    forceTranslucent,
-    isNavigating,
-  ]);
+    const xrayPolygons: XRayBuildingPoly[] = [];
+    const featuresWithXray = raw.features.map((feat, idx) => {
+      const props = feat.properties as Building3DProps & Record<string, unknown>;
+      const xrayKey = String(
+        props.id ??
+        props.building_id ??
+        (feat as unknown as { id?: string | number }).id ??
+        idx
+      );
+      const ring = feat.geometry?.coordinates?.[0];
+      if (Array.isArray(ring) && ring.length >= 4) {
+        let minLng = Infinity;
+        let maxLng = -Infinity;
+        let minLat = Infinity;
+        let maxLat = -Infinity;
+        for (let i = 0; i < ring.length; i++) {
+          const lng = ring[i][0];
+          const lat = ring[i][1];
+          if (lng < minLng) minLng = lng;
+          if (lng > maxLng) maxLng = lng;
+          if (lat < minLat) minLat = lat;
+          if (lat > maxLat) maxLat = lat;
+        }
+        xrayPolygons.push({
+          key: xrayKey,
+          ring: ring as [number, number][],
+          minLng,
+          maxLng,
+          minLat,
+          maxLat,
+        });
+      }
+      return {
+        ...feat,
+        properties: {
+          ...feat.properties,
+          __xrayKey: xrayKey,
+        },
+      };
+    });
+    return {
+      ...raw,
+      features: featuresWithXray,
+      xrayPolygons,
+    };
+  }, [effectiveDataset, buildings, targetBuilding?.id]);
 
   useEffect(() => {
     if (boundBuildings) {
       nodeByFeatureIdRef.current = boundBuildings.nodeByFeatureId;
+      xrayPolygonsRef.current = boundBuildings.xrayPolygons;
+      // Reset cached X-Ray key so newly bound polygons re-evaluate cleanly
+      lastGhostKeyRef.current = "__init__";
     }
   }, [boundBuildings]);
 
@@ -556,18 +1318,18 @@ function Public3DMap({
     const campusInverseMaskFC: GeoJSON.FeatureCollection =
       campusRing && campusRing.length >= 4
         ? {
-            type: "FeatureCollection",
-            features: [
-              {
-                type: "Feature",
-                properties: {},
-                geometry: {
-                  type: "Polygon",
-                  coordinates: [WORLD_OUTER_RING, campusRing],
-                },
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "Polygon",
+                coordinates: [WORLD_OUTER_RING, campusRing],
               },
-            ],
-          }
+            },
+          ],
+        }
         : EMPTY_FC;
 
     const map = new maplibregl.Map({
@@ -577,11 +1339,16 @@ function Public3DMap({
       pitch: mapViewMode === "3d" ? DEFAULT_3D_PITCH : 0,
       bearing: 0,
       minZoom: 15.5,
-      maxZoom: 19,
+      maxZoom: 22,
       maxPitch: 75,
       dragRotate: true,
       pitchWithRotate: true,
       touchPitch: true,
+      pixelRatio: Math.min(
+        typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+        1.5
+      ),
+      fadeDuration: 150,
       maxBounds: [
         [104.1490, 17.1555],
         [104.1670, 17.1710],
@@ -592,9 +1359,9 @@ function Public3DMap({
         glyphs: MAPLIBRE_THAI_GLYPHS_URL,
         light: {
           anchor: "viewport",
-          color: "#FFFFFF",
+          color: "#fff8f0",
           intensity: 0.45,
-          position: [1.5, 200, 42],
+          position: [1.5, 190, 45],
         },
         sources: {
           satelliteTiles: {
@@ -666,6 +1433,7 @@ function Public3DMap({
           connector: { type: "geojson", data: EMPTY_FC },
           tether: { type: "geojson", data: EMPTY_FC },
           userAccuracy: { type: "geojson", data: EMPTY_FC },
+          avatarGroundHalo: { type: "geojson", data: EMPTY_FC },
         },
         layers: [
           // Soft Apple-Maps-style background canvas
@@ -908,7 +1676,7 @@ function Public3DMap({
               "fill-extrusion-color": ["coalesce", ["get", "color"], "#4D9A3D"],
               "fill-extrusion-height": ["coalesce", ["get", "height"], 6],
               "fill-extrusion-base": ["coalesce", ["get", "base_height"], 2],
-              "fill-extrusion-opacity": 0.9,
+              "fill-extrusion-opacity": 1,
               "fill-extrusion-vertical-gradient": true,
             },
           },
@@ -955,7 +1723,19 @@ function Public3DMap({
               "line-opacity": 0.85,
             },
           },
-          // Active Navigation Walking Route (White casing + Sky-blue glowing path — visible even under translucent buildings!)
+          // Active Navigation Walking Route — Dual-Layer Cinematic GPS Ribbon (soft outer glow + crisp core)
+          {
+            id: "route-glow",
+            type: "line",
+            source: "route",
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#38BDF8",
+              "line-width": 20,
+              "line-blur": 8,
+              "line-opacity": 0.36,
+            },
+          },
           {
             id: "route-casing",
             type: "line",
@@ -976,6 +1756,84 @@ function Public3DMap({
               "line-color": "#0EA5E9",
               "line-width": 6.5,
               "line-opacity": 1,
+            },
+          },
+          // Grounded glowing ring & contact anchor directly under the 3D walking character's feet
+          {
+            id: "avatar-ground-glow",
+            type: "circle",
+            source: "avatarGroundHalo",
+            paint: {
+              "circle-color": "#14B8A6",
+              "circle-opacity": 0.32,
+              "circle-blur": 0.55,
+              "circle-pitch-alignment": "map",
+              "circle-pitch-scale": "map",
+              "circle-radius": [
+                "interpolate",
+                ["exponential", 2],
+                ["zoom"],
+                15.5,
+                1.6,
+                20.4,
+                22,
+                22,
+                66,
+              ],
+            },
+          },
+          {
+            id: "avatar-ground-ring",
+            type: "circle",
+            source: "avatarGroundHalo",
+            paint: {
+              "circle-color": "#0F766E",
+              "circle-opacity": 0.22,
+              "circle-stroke-color": "#FFFFFF",
+              "circle-stroke-width": 1.6,
+              "circle-stroke-opacity": 0.85,
+              "circle-pitch-alignment": "map",
+              "circle-pitch-scale": "map",
+              "circle-radius": [
+                "interpolate",
+                ["exponential", 2],
+                ["zoom"],
+                15.5,
+                0.9,
+                20.4,
+                11,
+                22,
+                33,
+              ],
+            },
+          },
+          {
+            id: "route-arrows",
+            type: "symbol",
+            source: "route",
+            filter: ["==", ["geometry-type"], "LineString"],
+            layout: {
+              "symbol-placement": "line",
+              "symbol-spacing": 46,
+              "icon-image": "route-arrow",
+              "icon-size": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                0.55,
+                18,
+                0.85,
+                20,
+                1.05,
+              ],
+              "icon-rotation-alignment": "map",
+              "icon-pitch-alignment": "map",
+              "icon-allow-overlap": true,
+              "icon-ignore-placement": true,
+            },
+            paint: {
+              "icon-opacity": 0.96,
             },
           },
           {
@@ -1013,12 +1871,12 @@ function Public3DMap({
               "fill-extrusion-opacity": 0.48,
             },
           },
-          // Solid 3D Buildings (Normal opacity 0.92)
+          // Solid 3D Buildings (Opaque 1.0 avoids offscreen FBO compositing; dynamically filtered via applyGhost)
           {
             id: "buildings-3d",
             type: "fill-extrusion",
             source: "buildings",
-            filter: ["!=", ["get", "route_through"], true],
+            filter: ["!=", ["get", "__xrayKey"], "__none__"],
             paint: {
               "fill-extrusion-color": [
                 "case",
@@ -1030,16 +1888,17 @@ function Public3DMap({
               ],
               "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
               "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
-              "fill-extrusion-opacity": 0.94,
+              "fill-extrusion-opacity": 1,
               "fill-extrusion-vertical-gradient": true,
             },
           },
-          // Translucent 3D Buildings (opacity 0.35 when active route passes through ground floor or X-Ray mode ON)
+          // Translucent 3D Buildings (clean glass 0.18 opacity when occluding camera-to-character ray)
           {
             id: "buildings-3d-translucent",
             type: "fill-extrusion",
             source: "buildings",
-            filter: ["==", ["get", "route_through"], true],
+            layout: { visibility: "none" },
+            filter: ["==", ["get", "__xrayKey"], "__none__"],
             paint: {
               "fill-extrusion-color": [
                 "case",
@@ -1051,7 +1910,7 @@ function Public3DMap({
               ],
               "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
               "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
-              "fill-extrusion-opacity": 0.24,
+              "fill-extrusion-opacity": 0.18,
               "fill-extrusion-vertical-gradient": true,
             },
           },
@@ -1243,8 +2102,93 @@ function Public3DMap({
       "bottom-right"
     );
 
+    map.on("styleimagemissing", (e) => {
+      if (e.id !== "route-arrow" || map.hasImage("route-arrow")) return;
+      const size = 28;
+      const canvas = document.createElement("canvas");
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      ctx.clearRect(0, 0, size, size);
+      ctx.lineCap = "round";
+      ctx.lineJoin = "round";
+      // Subtle contrast shadow so arrow stays sharp over sky-blue route
+      ctx.strokeStyle = "rgba(15, 23, 42, 0.28)";
+      ctx.lineWidth = 6;
+      ctx.beginPath();
+      ctx.moveTo(8, 6);
+      ctx.lineTo(20, 14);
+      ctx.lineTo(8, 22);
+      ctx.stroke();
+      // Crisp white chevron pointing East (+X along line direction)
+      ctx.strokeStyle = "#FFFFFF";
+      ctx.lineWidth = 3.6;
+      ctx.beginPath();
+      ctx.moveTo(8, 6);
+      ctx.lineTo(20, 14);
+      ctx.lineTo(8, 22);
+      ctx.stroke();
+      const imageData = ctx.getImageData(0, 0, size, size);
+      map.addImage("route-arrow", imageData, { pixelRatio: 2 });
+    });
+
     map.on("load", () => {
+      // Configure warm directional sunlight & soft atmospheric horizon sky/fog (safe fallback if unsupported)
+      try {
+        (
+          map as unknown as {
+            setLight?: (opts: Record<string, unknown>) => void;
+          }
+        ).setLight?.({
+          anchor: "viewport",
+          color: "#fff8f0",
+          intensity: 0.45,
+          position: [1.5, 190, 45],
+        });
+      } catch {
+        // Fallback to style.light
+      }
+      try {
+        (
+          map as unknown as {
+            setSky?: (opts: Record<string, unknown>) => void;
+          }
+        ).setSky?.({
+          "sky-color": "#BAE6FD",
+          "sky-horizon-blend": 0.48,
+          "horizon-color": "#F0F9FF",
+          "horizon-fog-blend": 0.6,
+          "fog-color": "#E2E8F0",
+          "fog-ground-blend": 0.72,
+        });
+      } catch {
+        // Ignore if MapLibre build does not support setSky
+      }
       setMapReady(true);
+    });
+
+    // Keep 3D character world-scaled on every zoom frame & keep pinch-zoom synced with locked chaseZoomRef
+    map.on("zoom", (e) => {
+      const z = map.getZoom();
+      updateCharacterWorldScaleRef.current(z);
+      if (
+        e.originalEvent &&
+        isNavigatingRef.current &&
+        followUserRef.current &&
+        !isPreviewingRouteRef.current
+      ) {
+        chaseZoomRef.current = clampChaseZoom(z);
+      }
+    });
+
+    // Re-evaluate geometric camera-to-character X-Ray during any camera movement (throttled ~85ms, zero setState)
+    map.on("move", () => {
+      if (!isNavigatingRef.current || isPreviewingRouteRef.current) return;
+      const pose = latestLivePoseRef.current;
+      const targetCoords = pose?.coords ?? displayOriginCoordsRef.current;
+      const targetHeading = pose?.headingDeg ?? userHeadingDegRef.current;
+      applyGhostRef.current(targetCoords, targetHeading);
     });
 
     map.on("rotate", () => {
@@ -1252,63 +2196,130 @@ function Public3DMap({
       if (compassIconRef.current) {
         compassIconRef.current.style.transform = `rotate(${-b}deg)`;
       }
-      // Avoid 60fps React re-renders during Active Navigation rotation
-      if (isNavigatingRef.current) return;
+      // Avoid 60fps React re-renders during Active Navigation or Route Preview rotation
+      if (isNavigatingRef.current || isPreviewingRouteRef.current) return;
       const now = performance.now();
       if (now - lastRotateStateAtRef.current >= 120) {
         lastRotateStateAtRef.current = now;
-        setBearingDeg(b);
+        setIsRotated(Math.abs(b) > 2 && Math.abs(b - 360) > 2);
       }
     });
 
     map.on("rotateend", () => {
-      if (isNavigatingRef.current) return;
+      if (isNavigatingRef.current || isPreviewingRouteRef.current) return;
       const b = ((Math.round(map.getBearing()) % 360) + 360) % 360;
-      setBearingDeg(b);
+      setIsRotated(Math.abs(b) > 2 && Math.abs(b - 360) > 2);
     });
 
-    // Disengage auto-follow when user manually pans/drags or rotates the map
+    // Unlock follow-cam ONLY on intentional pan/drag away (never on zoom wheel, pinch, +/- buttons, or right-click/ctrl rotate)
     map.on("dragstart", (e) => {
-      if (e.originalEvent) {
-        onChangeFollowUserRef.current(false);
+      const orig = e.originalEvent as
+        | (MouseEvent & { touches?: TouchList })
+        | undefined;
+      if (!orig) return;
+      if (
+        orig.button === 2 ||
+        (typeof orig.buttons === "number" && (orig.buttons & 2) !== 0) ||
+        orig.ctrlKey ||
+        (orig.touches && orig.touches.length >= 2)
+      ) {
+        return;
       }
-    });
-    map.on("rotatestart", (e) => {
-      if (e.originalEvent) {
-        onChangeFollowUserRef.current(false);
-      }
+      onChangeFollowUserRef.current(false);
     });
 
-    // Hover & Click handlers across solid, translucent 3D, and 2D building layers
-    for (const layerId of BUILDING_INTERACTIVE_LAYERS) {
-      map.on("mousemove", layerId, (e) => {
-        // Completely disable hover feature-state churn during Active Navigation to prevent 3D building flicker & GPU overhead
-        if (isNavigatingRef.current) return;
-        const now = performance.now();
-        if (now - lastHoverMoveAtRef.current < 60) return;
-        lastHoverMoveAtRef.current = now;
-
-        map.getCanvas().style.cursor = mockGpsRef.current
-          ? "crosshair"
-          : "pointer";
-        const feat = e.features?.[0];
-        if (!feat || feat.id === undefined) return;
-        if (hoveredIdRef.current === feat.id) return;
-        if (hoveredIdRef.current !== null) {
-          map.setFeatureState(
-            { source: "buildings", id: hoveredIdRef.current },
-            { hover: false }
-          );
-        }
-        hoveredIdRef.current = feat.id;
-        map.setFeatureState(
-          { source: "buildings", id: hoveredIdRef.current },
-          { hover: true }
+    // Game-style locked zoom control: mouse wheel & +/- buttons adjust chaseZoomRef + zoom-linked pitch without unlocking follow-cam
+    const applyLockedChaseZoomDelta = (deltaZoom: number) => {
+      const nextZoom = clampChaseZoom(chaseZoomRef.current + deltaZoom);
+      chaseZoomRef.current = nextZoom;
+      if (!isSimulatingWalkRef.current) {
+        const pose = latestLivePoseRef.current;
+        const targetCoords = pose?.coords ?? displayOriginCoordsRef.current;
+        const targetHeading = pose?.headingDeg ?? userHeadingDegRef.current;
+        const chase = getChaseCameraConfig(nextZoom);
+        const lookAhead = offsetCoordsAlongBearing(
+          targetCoords,
+          targetHeading,
+          CHASE_LOOKAHEAD_METERS
         );
-      });
+        map.easeTo({
+          center: [lookAhead[1], lookAhead[0]],
+          zoom: chase.zoom,
+          pitch: chase.pitch,
+          padding: chase.padding,
+          duration: 220,
+          essential: true,
+        });
+      }
+    };
 
-      map.on("mouseleave", layerId, () => {
-        if (isNavigatingRef.current) return;
+    const chaseWheelCanvasEl = map.getCanvas();
+    const handleLockedWheel = (ev: WheelEvent) => {
+      if (
+        !isNavigatingRef.current ||
+        !followUserRef.current ||
+        isPreviewingRouteRef.current
+      ) {
+        return;
+      }
+      ev.preventDefault();
+      ev.stopPropagation();
+      const mag = Math.min(0.65, Math.max(0.2, Math.abs(ev.deltaY) / 300));
+      applyLockedChaseZoomDelta(ev.deltaY < 0 ? mag : -mag);
+    };
+    chaseWheelCanvasEl.addEventListener("wheel", handleLockedWheel, {
+      passive: false,
+      capture: true,
+    });
+
+    const chaseZoomContainerEl = containerRef.current;
+    const handleLockedZoomButtonClick = (ev: MouseEvent) => {
+      if (
+        !isNavigatingRef.current ||
+        !followUserRef.current ||
+        isPreviewingRouteRef.current
+      ) {
+        return;
+      }
+      const target = ev.target as HTMLElement | null;
+      const zoomInBtn = target?.closest(".maplibregl-ctrl-zoom-in");
+      const zoomOutBtn = target?.closest(".maplibregl-ctrl-zoom-out");
+      if (!zoomInBtn && !zoomOutBtn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      applyLockedChaseZoomDelta(zoomInBtn ? 0.65 : -0.65);
+    };
+    chaseZoomContainerEl.addEventListener(
+      "click",
+      handleLockedZoomButtonClick,
+      true
+    );
+
+    // Single throttled hover handler across active building layers only (avoids 3x per-pixel hit-tests)
+    const activeHoverLayers = () =>
+      mapViewModeRef.current === "3d"
+        ? hasTranslucentBuildingsRef.current
+          ? ["buildings-3d", "buildings-3d-translucent"]
+          : ["buildings-3d"]
+        : ["buildings-2d-fill"];
+
+    map.on("mousemove", (e) => {
+      if (
+        isNavigatingRef.current ||
+        isPreviewingRouteRef.current ||
+        map.isMoving()
+      ) {
+        return;
+      }
+      const now = performance.now();
+      if (now - lastHoverMoveAtRef.current < 80) return;
+      lastHoverMoveAtRef.current = now;
+
+      const hits = map.queryRenderedFeatures(e.point, {
+        layers: activeHoverLayers(),
+      });
+      const feat = hits[0];
+      if (!feat || feat.id === undefined) {
         map.getCanvas().style.cursor = mockGpsRef.current ? "crosshair" : "";
         if (hoveredIdRef.current !== null) {
           map.setFeatureState(
@@ -1317,8 +2328,42 @@ function Public3DMap({
           );
           hoveredIdRef.current = null;
         }
-      });
+        return;
+      }
 
+      map.getCanvas().style.cursor = mockGpsRef.current
+        ? "crosshair"
+        : "pointer";
+      if (hoveredIdRef.current === feat.id) return;
+      if (hoveredIdRef.current !== null) {
+        map.setFeatureState(
+          { source: "buildings", id: hoveredIdRef.current },
+          { hover: false }
+        );
+      }
+      hoveredIdRef.current = feat.id;
+      map.setFeatureState(
+        { source: "buildings", id: hoveredIdRef.current },
+        { hover: true }
+      );
+    });
+
+    const handleCanvasMouseLeave = () => {
+      if (isNavigatingRef.current) return;
+      map.getCanvas().style.cursor = mockGpsRef.current ? "crosshair" : "";
+      if (hoveredIdRef.current !== null) {
+        map.setFeatureState(
+          { source: "buildings", id: hoveredIdRef.current },
+          { hover: false }
+        );
+        hoveredIdRef.current = null;
+      }
+    };
+    const canvasEl = map.getCanvas();
+    canvasEl.addEventListener("mouseleave", handleCanvasMouseLeave);
+
+    // Click handlers across solid, translucent 3D, and 2D building layers
+    for (const layerId of BUILDING_INTERACTIVE_LAYERS) {
       map.on("click", layerId, (e) => {
         if (mockGpsRef.current) {
           onMockMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
@@ -1357,23 +2402,45 @@ function Public3DMap({
 
     mapRef.current = map;
 
+    let resizeRafId: number | null = null;
     const resizeObserver = new ResizeObserver(() => {
-      map.resize();
+      if (resizeRafId !== null) return;
+      resizeRafId = requestAnimationFrame(() => {
+        resizeRafId = null;
+        map.resize();
+      });
     });
     if (containerRef.current) {
       resizeObserver.observe(containerRef.current);
     }
 
     return () => {
+      chaseWheelCanvasEl.removeEventListener("wheel", handleLockedWheel, true);
+      chaseZoomContainerEl.removeEventListener(
+        "click",
+        handleLockedZoomButtonClick,
+        true
+      );
+      if (resizeRafId !== null) {
+        cancelAnimationFrame(resizeRafId);
+      }
+      canvasEl.removeEventListener("mouseleave", handleCanvasMouseLeave);
       resizeObserver.disconnect();
       userMarkerRef.current?.remove();
       rawGhostMarkerRef.current?.remove();
       targetMarkerRef.current?.remove();
       focusedMarkerRef.current?.remove();
+      nextTurnMarkerRef.current?.remove();
+      nextTurnMarkerRef.current = null;
+      nextTurnCacheKeyRef.current = "";
       highlightedMarkersRef.current.forEach((m) => m.remove());
       highlightedMarkersRef.current = [];
-      userInsideFeatureIdsRef.current.clear();
-      userInsideBaseBuildingsRef.current = null;
+      lastGhostKeyRef.current = "__init__";
+      lastGhostPointRef.current = null;
+      hasTranslucentBuildingsRef.current = false;
+      accHasDataRef.current = false;
+      tetherHasDataRef.current = false;
+      connectorHasDataRef.current = false;
       map.remove();
       mapRef.current = null;
       setMapReady(false);
@@ -1414,7 +2481,11 @@ function Public3DMap({
 
     // 2. Toggle 3D vector ground / extrusions vs 2D footprints
     for (const id of VECTOR_3D_ONLY_LAYERS) {
-      setVis(id, is3D);
+      if (id === "buildings-3d-translucent") {
+        setVis(id, is3D && hasTranslucentBuildingsRef.current);
+      } else {
+        setVis(id, is3D);
+      }
     }
     setVis("buildings-2d-fill", !is3D);
 
@@ -1531,103 +2602,36 @@ function Public3DMap({
     } as unknown as GeoJSON.FeatureCollection);
   }, [boundBuildings, buildingById, lang, mapReady, translationVersion]);
 
-  // Rebuild building translucency ONLY when the user enters/leaves a building OR when a foreground building crosses the chase-camera sightline.
+  // Geometric Auto X-Ray during Active Navigation / 3D Simulation via map.setFilter (zero setData churn)
   useEffect(() => {
-    const map = mapRef.current;
-    if (!map || !mapReady || !boundBuildings || !effectiveDataset) return;
-
-    const cameraRay = isNavigating
-      ? buildCameraOcclusionRay(displayOriginCoords, userHeadingDeg, 38)
-      : null;
-
-    const insideIds = new Set<string>();
-    const insideLinkedNodeIds = new Set<number>();
-    for (const feature of boundBuildings.features) {
-      const ring = feature.geometry.coordinates[0];
-      if (!ring || ring.length < 4) continue;
-      const userInside = pointInRing(
-        displayOriginCoords[1],
-        displayOriginCoords[0],
-        ring
+    if (!mapReady || !boundBuildings) return;
+    if (isPreviewingRoute) {
+      // During 3D preview flight, the rAF loop drives applyGhost(camPoint) directly; only override if manual X-Ray toggles
+      if (forceTranslucent) {
+        applyGhost(null, undefined, true);
+      }
+      return;
+    }
+    if (isNavigating) {
+      const pose = latestLivePoseRef.current;
+      applyGhost(
+        pose?.coords ?? displayOriginCoords,
+        pose?.headingDeg ?? userHeadingDeg,
+        true
       );
-      const blocksCamera = Boolean(
-        cameraRay && routeNearRing(cameraRay, ring, 7)
-      );
-      if (userInside || blocksCamera) {
-        insideIds.add(feature.properties.id);
-        if (feature.properties.parent_id) {
-          insideIds.add(feature.properties.parent_id);
-        }
-        if (feature.properties.linked_node_id != null) {
-          insideLinkedNodeIds.add(feature.properties.linked_node_id);
-        }
-      }
+    } else {
+      applyGhost(null, undefined, true);
     }
-
-    const nextFeatureIds = new Set<string | number>();
-    for (const feature of boundBuildings.features) {
-      const { id, parent_id, linked_node_id } = feature.properties;
-      const isOccluding =
-        insideIds.has(id) ||
-        Boolean(parent_id && insideIds.has(parent_id)) ||
-        (linked_node_id != null && insideLinkedNodeIds.has(linked_node_id));
-      if (isOccluding && feature.id !== undefined) {
-        nextFeatureIds.add(feature.id);
-      }
-    }
-
-    const previousFeatureIds = userInsideFeatureIdsRef.current;
-    const sameInsideBuildings =
-      previousFeatureIds.size === nextFeatureIds.size &&
-      Array.from(previousFeatureIds).every((id) => nextFeatureIds.has(id));
-    const baseBuildingsChanged =
-      userInsideBaseBuildingsRef.current !== boundBuildings;
-
-    if (
-      !sameInsideBuildings ||
-      (baseBuildingsChanged && nextFeatureIds.size > 0)
-    ) {
-      const source = map.getSource("buildings") as
-        | maplibregl.GeoJSONSource
-        | undefined;
-      if (source) {
-        const data =
-          nextFeatureIds.size > 0
-            ? bindMapNodesTo3DBuildings(
-                effectiveDataset,
-                buildings,
-                targetBuilding?.id ?? null,
-                routeData?.path ?? null,
-                forceTranslucent,
-                null,
-                displayOriginCoords,
-                {
-                  isNavigating,
-                  cameraRay,
-                  corridorBufferM: 13,
-                }
-              )
-            : boundBuildings;
-        source.setData({
-          type: "FeatureCollection",
-          features: data.features,
-        } as unknown as GeoJSON.FeatureCollection);
-      }
-    }
-
-    userInsideFeatureIdsRef.current = nextFeatureIds;
-    userInsideBaseBuildingsRef.current = boundBuildings;
   }, [
+    applyGhost,
     boundBuildings,
-    buildings,
     displayOriginCoords,
-    effectiveDataset,
+    userHeadingDeg,
     forceTranslucent,
     isNavigating,
+    isPreviewingRoute,
+    isSimulatingWalk,
     mapReady,
-    routeData?.path,
-    targetBuilding?.id,
-    userHeadingDeg,
   ]);
 
   // Sync static campus environment layers ONLY when dataset overrides or language changes (never on route/GPS moves)
@@ -1648,15 +2652,15 @@ function Public3DMap({
 
     const localizedEntrances = effectiveDataset.entrances?.features
       ? {
-          ...effectiveDataset.entrances,
-          features: effectiveDataset.entrances.features.map((feat) => ({
-            ...feat,
-            properties: {
-              ...feat.properties,
-              name: translatePlaceName(feat.properties?.name, lang),
-            },
-          })),
-        }
+        ...effectiveDataset.entrances,
+        features: effectiveDataset.entrances.features.map((feat) => ({
+          ...feat,
+          properties: {
+            ...feat.properties,
+            name: translatePlaceName(feat.properties?.name, lang),
+          },
+        })),
+      }
       : effectiveDataset.entrances;
     syncSource("entrances", localizedEntrances);
   }, [effectiveDataset, lang, mapReady, translationVersion]);
@@ -1687,26 +2691,26 @@ function Public3DMap({
         routeSrc.setData(
           coords.length >= 2
             ? {
+              type: "FeatureCollection",
+              features: [
+                {
+                  type: "Feature",
+                  properties: { floor: activeIndoorFloor ?? "" },
+                  geometry: { type: "LineString", coordinates: coords },
+                },
+              ],
+            }
+            : coords.length === 1
+              ? {
                 type: "FeatureCollection",
                 features: [
                   {
                     type: "Feature",
                     properties: { floor: activeIndoorFloor ?? "" },
-                    geometry: { type: "LineString", coordinates: coords },
+                    geometry: { type: "Point", coordinates: coords[0] },
                   },
                 ],
               }
-            : coords.length === 1
-              ? {
-                  type: "FeatureCollection",
-                  features: [
-                    {
-                      type: "Feature",
-                      properties: { floor: activeIndoorFloor ?? "" },
-                      geometry: { type: "Point", coordinates: coords[0] },
-                    },
-                  ],
-                }
               : EMPTY_FC
         );
         passedSrc?.setData(EMPTY_FC);
@@ -1716,7 +2720,7 @@ function Public3DMap({
         if (
           sameRoute &&
           prev.hasArrived === navProgress.hasArrived &&
-          Math.abs(navProgress.traveledDistanceM - prev.traveledM) < 2
+          Math.abs(navProgress.traveledDistanceM - prev.traveledM) < 5
         ) {
           return;
         }
@@ -1726,14 +2730,16 @@ function Public3DMap({
           traveledM: navProgress.traveledDistanceM,
           hasArrived: navProgress.hasArrived,
         };
-        const remCoords = navProgress.remainingPath.map(([lat, lng]) => [
-          lng,
-          lat,
-        ]);
-        const passCoords = navProgress.passedPath.map(([lat, lng]) => [
-          lng,
-          lat,
-        ]);
+        const remCoords = smoothPathWithFillets(
+          navProgress.remainingPath,
+          3.0,
+          6
+        ).map(([lat, lng]) => [lng, lat]);
+        const passCoords = smoothPathWithFillets(
+          navProgress.passedPath,
+          3.0,
+          6
+        ).map(([lat, lng]) => [lng, lat]);
         routeSrc.setData(
           remCoords.length >= 2
             ? {
@@ -1770,7 +2776,9 @@ function Public3DMap({
           hasArrived: false,
         };
         passedSrc?.setData(EMPTY_FC);
-        const lngLatCoords = path.map(([lat, lng]) => [lng, lat]);
+        const lngLatCoords = smoothPathWithFillets(path, 3.0, 6).map(
+          ([lat, lng]) => [lng, lat]
+        );
         routeSrc.setData({
           type: "FeatureCollection",
           features: [
@@ -1805,11 +2813,20 @@ function Public3DMap({
     activeIndoorFloor,
   ]);
 
-  // 2. Single-Shot Smooth Camera Fit when a new Route arrives (never re-runs on GPS jitter or tilt changes)
+  // 2. Single-Shot Smooth Camera Fit when a new Route arrives (never re-runs on GPS jitter, tilt changes, or during 3D preview)
   const prevFittedRouteKeyRef = useRef<string | null>(null);
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || isNavigating || mockGpsEnabled || selectedIndoorBuildingId !== null) return;
+    if (
+      !map ||
+      !mapReady ||
+      isNavigating ||
+      isPreviewingRoute ||
+      mockGpsEnabled ||
+      selectedIndoorBuildingId !== null
+    ) {
+      return;
+    }
 
     const path = routeData?.path ?? null;
     if (!path || path.length < 2) {
@@ -1857,7 +2874,7 @@ function Public3DMap({
       easing: CUBIC_EASE_OUT,
       essential: true,
     });
-  }, [routeData, mapReady, isNavigating, mockGpsEnabled, hasLeftPanelOpen, selectedIndoorBuildingId]);
+  }, [routeData, mapReady, isNavigating, isPreviewingRoute, mockGpsEnabled, hasLeftPanelOpen, selectedIndoorBuildingId]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -1901,18 +2918,20 @@ function Public3DMap({
 
     const el = document.createElement("div");
     el.className = "pointer-events-none";
+    // Elevated teardrop pin so it floats cleanly above the building's 3D roof & text label without overlapping
     el.innerHTML = `
-      <div style="position:relative;width:28px;height:28px;display:flex;align-items:center;justify-content:center;">
-        <span style="position:absolute;inset:-7px;border-radius:9999px;background:#BE123C;opacity:0.28;"></span>
-        <span style="width:24px;height:24px;border-radius:9999px;background:#BE123C;border:3px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.4);display:flex;align-items:center;justify-content:center;">
+      <div style="display:flex;flex-direction:column;align-items:center;">
+        <div style="position:relative;width:28px;height:28px;border-radius:9999px;background:#BE123C;border:3px solid #FFFFFF;box-shadow:0 4px 10px rgba(15,23,42,0.38);display:flex;align-items:center;justify-content:center;">
           <span style="width:8px;height:8px;border-radius:9999px;background:#FFFFFF;"></span>
-        </span>
+        </div>
+        <div style="width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:8px solid #BE123C;margin-top:-2px;"></div>
       </div>
     `;
 
     targetMarkerRef.current = new maplibregl.Marker({
       element: el,
-      anchor: "center",
+      anchor: "bottom",
+      offset: [0, -24],
     })
       .setLngLat([targetBuilding.lng, targetBuilding.lat])
       .addTo(map);
@@ -1940,7 +2959,7 @@ function Public3DMap({
       <div style="position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;">
         <span class="focus-ripple-ring" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:2px solid #0F766E;background:rgba(15,118,110,0.16);pointer-events:none;"></span>
         <span class="focus-ripple-ring-delayed" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:1.5px solid #14B8A6;background:rgba(20,184,166,0.10);pointer-events:none;"></span>
-        <span style="position:absolute;bottom:11px;width:16px;height:6px;border-radius:9999px;background:rgba(15,23,42,0.28);filter:blur(2px);"></span>
+        <span style="position:absolute;bottom:11px;width:16px;height:6px;border-radius:9999px;background:rgba(15,23,42,0.22);"></span>
         <div class="focus-pin-bob" style="position:relative;width:22px;height:22px;border-radius:9999px;background:linear-gradient(145deg,#14B8A6 0%,#0F766E 100%);border:3px solid #FFFFFF;box-shadow:0 4px 12px rgba(15,118,110,0.45),0 2px 4px rgba(15,23,42,0.25);display:flex;align-items:center;justify-content:center;">
           <span style="width:7px;height:7px;border-radius:9999px;background:#FFFFFF;box-shadow:0 0 4px rgba(255,255,255,0.9);"></span>
         </div>
@@ -1959,45 +2978,85 @@ function Public3DMap({
     };
   }, [focusedNode, targetBuilding?.id, mapReady]);
 
-  // Sync User GPS Directional Triangle Marker (Snapped to Path & aligned to 3D map ground/rotation)
+  // Sync User Marker: Upright 3D Walking Avatar during Guided 3D Tour vs Directional Triangle Arrow during Normal Navigation
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
+    const desiredKind = isGuidedTourMode ? "avatar3d" : "arrow";
+    const existingKind = userMarkerRef.current?.getElement().dataset.markerKind;
+
+    if (userMarkerRef.current && existingKind !== desiredKind) {
+      userMarkerRef.current.remove();
+      userMarkerRef.current = null;
+    }
+
     if (!userMarkerRef.current) {
       const el = document.createElement("div");
       el.className = "pointer-events-none";
-      userMarkerRef.current = new maplibregl.Marker({
-        element: el,
-        anchor: "center",
-        rotationAlignment: "map",
-        pitchAlignment: "map",
-      })
-        .setLngLat([displayOriginCoords[1], displayOriginCoords[0]])
-        .setRotation(userHeadingDeg)
-        .addTo(map);
+      el.dataset.markerKind = desiredKind;
+      if (isGuidedTourMode) {
+        userMarkerRef.current = new maplibregl.Marker({
+          element: el,
+          anchor: "bottom",
+          rotationAlignment: "viewport",
+          pitchAlignment: "viewport",
+        })
+          .setLngLat([displayOriginCoords[1], displayOriginCoords[0]])
+          .addTo(map);
+      } else {
+        userMarkerRef.current = new maplibregl.Marker({
+          element: el,
+          anchor: "center",
+          rotationAlignment: "map",
+          pitchAlignment: "map",
+        })
+          .setLngLat([displayOriginCoords[1], displayOriginCoords[0]])
+          .setRotation(userHeadingDeg)
+          .addTo(map);
+      }
     }
 
-    const modeTag = mockGpsEnabled ? "mock" : "live";
+    const modeTag = isGuidedTourMode
+      ? isSimulatingWalk
+        ? "tour-walk"
+        : "tour-pause"
+      : mockGpsEnabled
+        ? "mock"
+        : "live";
     const markerEl = userMarkerRef.current.getElement();
     if (markerEl.dataset.mode !== modeTag) {
       markerEl.dataset.mode = modeTag;
-      markerEl.innerHTML = buildDirectionalUserMarkerHTML(0, mockGpsEnabled, false);
+      markerEl.innerHTML = isGuidedTourMode
+        ? build3DWalkingPersonMarkerHTML(!isSimulatingWalk)
+        : buildDirectionalUserMarkerHTML(0, mockGpsEnabled, false);
     }
 
     userMarkerRef.current.setLngLat([
       displayOriginCoords[1],
       displayOriginCoords[0],
     ]);
-    userMarkerRef.current.setRotation(userHeadingDeg);
+    if (isGuidedTourMode) {
+      updateCharacterWorldScale(map.getZoom());
+      syncAvatarGroundHalo(map, displayOriginCoords);
+    } else {
+      userMarkerRef.current.setRotation(userHeadingDeg);
+      syncAvatarGroundHalo(map, null);
+    }
 
-    // Update real-time GPS accuracy circle around user
+    // Update real-time GPS accuracy circle around user (hidden in Guided 3D Tour)
     const accSrc = map.getSource("userAccuracy") as
       | maplibregl.GeoJSONSource
       | undefined;
     if (accSrc) {
-      if (!mockGpsEnabled && gpsStatus === "ready" && gpsAccuracyMeters !== null) {
+      if (
+        !isGuidedTourMode &&
+        !mockGpsEnabled &&
+        gpsStatus === "ready" &&
+        gpsAccuracyMeters !== null
+      ) {
         const clampedRadius = Math.max(3, Math.min(45, gpsAccuracyMeters));
+        accHasDataRef.current = true;
         accSrc.setData({
           type: "FeatureCollection",
           features: [
@@ -2017,7 +3076,8 @@ function Public3DMap({
             },
           ],
         });
-      } else {
+      } else if (accHasDataRef.current) {
+        accHasDataRef.current = false;
         accSrc.setData(EMPTY_FC);
       }
     }
@@ -2047,26 +3107,32 @@ function Public3DMap({
         ]);
       }
 
-      tetherSrc?.setData({
-        type: "FeatureCollection",
-        features: [
-          {
-            type: "Feature",
-            properties: {},
-            geometry: {
-              type: "LineString",
-              coordinates: [
-                [rawOriginCoords[1], rawOriginCoords[0]],
-                [displayOriginCoords[1], displayOriginCoords[0]],
-              ],
+      if (tetherSrc) {
+        tetherHasDataRef.current = true;
+        tetherSrc.setData({
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "LineString",
+                coordinates: [
+                  [rawOriginCoords[1], rawOriginCoords[0]],
+                  [displayOriginCoords[1], displayOriginCoords[0]],
+                ],
+              },
             },
-          },
-        ],
-      });
+          ],
+        });
+      }
     } else {
       rawGhostMarkerRef.current?.remove();
       rawGhostMarkerRef.current = null;
-      tetherSrc?.setData(EMPTY_FC);
+      if (tetherSrc && tetherHasDataRef.current) {
+        tetherHasDataRef.current = false;
+        tetherSrc.setData(EMPTY_FC);
+      }
     }
 
     // Off-Path Dashed Connector: when user stands away from the admin-drawn walkway (>= 6m),
@@ -2074,6 +3140,7 @@ function Public3DMap({
     if (
       connectorSrc &&
       routeData &&
+      !isGuidedTourMode &&
       !isSimulatingWalk &&
       !isMockWalking &&
       selectedIndoorBuildingId === null
@@ -2082,10 +3149,11 @@ function Public3DMap({
         offPathDistanceM >= 6 && closestPointOnPath
           ? closestPointOnPath
           : routeData.connector_path && routeData.connector_path.length >= 2 && offPathDistanceM >= 6
-          ? routeData.connector_path[1]
-          : null;
+            ? routeData.connector_path[1]
+            : null;
 
       if (liveTargetPoint) {
+        connectorHasDataRef.current = true;
         connectorSrc.setData({
           type: "FeatureCollection",
           features: [
@@ -2110,11 +3178,13 @@ function Public3DMap({
             },
           ],
         });
-      } else {
+      } else if (connectorHasDataRef.current) {
+        connectorHasDataRef.current = false;
         connectorSrc.setData(EMPTY_FC);
       }
-    } else {
-      connectorSrc?.setData(EMPTY_FC);
+    } else if (connectorSrc && connectorHasDataRef.current) {
+      connectorHasDataRef.current = false;
+      connectorSrc.setData(EMPTY_FC);
     }
   }, [
     displayOriginCoords,
@@ -2127,6 +3197,7 @@ function Public3DMap({
     offPathDistanceM,
     routeData,
     isSimulatingWalk,
+    isGuidedTourMode,
     isMockWalking,
     selectedIndoorBuildingId,
     mockGpsEnabled,
@@ -2136,7 +3207,7 @@ function Public3DMap({
   // Immediately pan to user's live GPS location when "ตำแหน่งฉัน" is tapped
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || locateTrigger <= 0) return;
+    if (!map || !mapReady || isPreviewingRoute || locateTrigger <= 0) return;
     map.stop();
     map.easeTo({
       center: [displayOriginCoords[1], displayOriginCoords[0]],
@@ -2151,26 +3222,282 @@ function Public3DMap({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [locateTrigger, mapReady]);
 
-  // Active Navigation 3D Camera Transitions (Enter = zoom 19.2, pitch 60, heading-up; Exit = overview)
+  // 3D Route Preview Flight (1.1s overview fitBounds -> 4-10s rAF jumpTo flyover -> 1.1s destination hold -> begin active navigation)
+  const handleSkipPreview = useCallback(() => {
+    if (!isPreviewingRouteRef.current) return;
+    isPreviewingRouteRef.current = false;
+    const map = mapRef.current;
+    map?.stop();
+    applyGhostRef.current(null);
+    justFinishedPreviewRef.current = true;
+    onPreviewFinishedRef.current?.();
+  }, []);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!isPreviewingRoute || !map || !mapReady) return;
+
+    const path = routeData?.path ?? null;
+    if (!path || path.length < 2) {
+      onPreviewFinishedRef.current?.();
+      return;
+    }
+
+    // Honor OS prefers-reduced-motion: skip flyover and jump straight to navigation
+    if (
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches
+    ) {
+      onPreviewFinishedRef.current?.();
+      return;
+    }
+
+    let cancelled = false;
+    let finished = false;
+    let rafId: number | null = null;
+    let startFlightTimer: number | null = null;
+    let endHoldTimer: number | null = null;
+
+    const canvasContainer = map.getCanvasContainer();
+
+    const clearScheduled = () => {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      if (startFlightTimer !== null) {
+        window.clearTimeout(startFlightTimer);
+        startFlightTimer = null;
+      }
+      if (endHoldTimer !== null) {
+        window.clearTimeout(endHoldTimer);
+        endHoldTimer = null;
+      }
+    };
+
+    const finishPreview = () => {
+      if (finished || cancelled) return;
+      finished = true;
+      isPreviewingRouteRef.current = false;
+      clearScheduled();
+      canvasContainer.removeEventListener("pointerdown", handlePointerSkip);
+      map.stop();
+      applyGhostRef.current(null);
+      justFinishedPreviewRef.current = true;
+      onPreviewFinishedRef.current?.();
+    };
+
+    const handlePointerSkip = () => {
+      finishPreview();
+    };
+
+    canvasContainer.addEventListener("pointerdown", handlePointerSkip, {
+      passive: true,
+    });
+
+    // Step 1: Overview fitBounds of entire route at pitch 50 facing start -> destination (~1.1s)
+    const startPt = path[0];
+    const endPt = path[path.length - 1];
+    const overviewBearing = calculateBearing(
+      startPt[0],
+      startPt[1],
+      endPt[0],
+      endPt[1]
+    );
+    const bounds = new maplibregl.LngLatBounds();
+    for (const [lat, lng] of path) {
+      bounds.extend([lng, lat]);
+    }
+
+    map.stop();
+    map.fitBounds(bounds, {
+      padding: { top: 96, bottom: 112, left: 48, right: 48 },
+      pitch: 50,
+      bearing: overviewBearing,
+      maxZoom: 18.2,
+      duration: 1100,
+      easing: CUBIC_EASE_OUT,
+      essential: true,
+    });
+
+    // Step 2: Smooth 60fps flyover along route using rAF + map.jumpTo (no stacked easeTo)
+    const cum = computeCumulativeDistances(path);
+    const totalDist = cum[cum.length - 1] || 0;
+    const flightDurationMs = Math.max(
+      4000,
+      Math.min(10000, (totalDist / 40) * 1000)
+    );
+
+    startFlightTimer = window.setTimeout(() => {
+      if (cancelled || finished) return;
+      const flightStart = performance.now();
+      let currentBearing = overviewBearing;
+
+      const tick = (now: number) => {
+        if (cancelled || finished) return;
+        const rawT = Math.min(1, (now - flightStart) / flightDurationMs);
+        const easedT = CUBIC_EASE_IN_OUT(rawT);
+        const curDist = easedT * totalDist;
+        const curPt = samplePointAtDistance(path, cum, curDist);
+        const aheadPt = samplePointAtDistance(
+          path,
+          cum,
+          Math.min(totalDist, curDist + 30)
+        );
+
+        if (curDist < totalDist - 1) {
+          const targetBearing = calculateBearing(
+            curPt[0],
+            curPt[1],
+            aheadPt[0],
+            aheadPt[1]
+          );
+          const diff = ((targetBearing - currentBearing + 540) % 360) - 180;
+          currentBearing = currentBearing + diff * 0.08;
+        }
+
+        map.jumpTo({
+          center: [curPt[1], curPt[0]],
+          zoom: 18.6,
+          pitch: 62,
+          bearing: currentBearing,
+          padding: { top: 80, bottom: 80, left: 20, right: 20 },
+        });
+        applyGhostRef.current(curPt);
+
+        if (rawT < 1) {
+          rafId = requestAnimationFrame(tick);
+        } else {
+          // Step 3: Hold on destination for 1.1s, then hand off to Active Navigation
+          endHoldTimer = window.setTimeout(() => {
+            finishPreview();
+          }, 1100);
+        }
+      };
+
+      rafId = requestAnimationFrame(tick);
+    }, 1100);
+
+    return () => {
+      cancelled = true;
+      clearScheduled();
+      canvasContainer.removeEventListener("pointerdown", handlePointerSkip);
+      if (!finished) {
+        map.stop();
+        applyGhostRef.current(null);
+      }
+    };
+  }, [isPreviewingRoute, mapReady, routeData]);
+
+  // Next-Turn Floating MapLibre Marker (Hidden during Guided 3D Tour/Simulation to avoid duplicating the top turn card)
+  useEffect(() => {
+    const map = mapRef.current;
+    const nextStep = navProgress?.nextStep ?? null;
+    const shouldShow =
+      mapReady &&
+      Boolean(map) &&
+      isNavigating &&
+      !isGuidedTourMode &&
+      !isSimulatingWalk &&
+      !isPreviewingRoute &&
+      Boolean(navProgress) &&
+      !navProgress?.hasArrived &&
+      Boolean(nextStep) &&
+      (nextStep?.direction === "left" || nextStep?.direction === "right");
+
+    if (!shouldShow || !map || !navProgress || !nextStep) {
+      nextTurnMarkerRef.current?.remove();
+      nextTurnMarkerRef.current = null;
+      nextTurnCacheKeyRef.current = "";
+      return;
+    }
+
+    const roundedM = Math.max(
+      5,
+      Math.round(navProgress.distanceToNextTurnM / 5) * 5
+    );
+    const arrowGlyph = nextStep.direction === "left" ? "↰" : "↱";
+    const labelText = lang === "en" ? `In ${roundedM} m` : `อีก ${roundedM} ม.`;
+    const [lat, lng] = nextStep.point;
+    const cacheKey = `${lat.toFixed(6)},${lng.toFixed(6)}|${arrowGlyph}|${labelText}`;
+
+    const html = `
+      <div style="pointer-events:none;display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:9999px;background:#0F172A;color:#FFFFFF;font-size:12px;font-weight:700;line-height:1.2;border:2px solid #FFFFFF;box-shadow:0 4px 12px rgba(15,23,42,0.35);white-space:nowrap;">
+        <span style="font-size:15px;line-height:1;color:#38BDF8;">${arrowGlyph}</span>
+        <span>${labelText}</span>
+      </div>
+    `;
+
+    if (!nextTurnMarkerRef.current) {
+      const el = document.createElement("div");
+      el.className = "pointer-events-none";
+      el.innerHTML = html;
+      nextTurnMarkerRef.current = new maplibregl.Marker({
+        element: el,
+        anchor: "bottom",
+        offset: [0, -8],
+      })
+        .setLngLat([lng, lat])
+        .addTo(map);
+      nextTurnCacheKeyRef.current = cacheKey;
+    } else if (nextTurnCacheKeyRef.current !== cacheKey) {
+      nextTurnMarkerRef.current.getElement().innerHTML = html;
+      nextTurnMarkerRef.current.setLngLat([lng, lat]);
+      nextTurnCacheKeyRef.current = cacheKey;
+    }
+  }, [isNavigating, isGuidedTourMode, isSimulatingWalk, isPreviewingRoute, lang, mapReady, navProgress]);
+
+  // Ensure next-turn marker is always removed on component unmount
+  useEffect(() => {
+    return () => {
+      nextTurnMarkerRef.current?.remove();
+      nextTurnMarkerRef.current = null;
+      nextTurnCacheKeyRef.current = "";
+    };
+  }, []);
+
+  // Active Navigation 3D Camera Transitions (Enter = zoom 18.7, pitch 46, heading-up; 1400ms right after preview, 750ms otherwise)
   const prevIsNavigatingRef = useRef(false);
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
     if (isNavigating && !prevIsNavigatingRef.current) {
-      const navBearing = isSimulatingWalk
-        ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
-        : userHeadingDeg;
+      const livePose = latestLivePoseRef.current;
+      const startCoords = livePose?.coords ?? displayOriginCoords;
+      const navBearing =
+        livePose?.headingDeg ??
+        (isSimulatingWalk
+          ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
+          : userHeadingDeg);
+      const enterDuration = justFinishedPreviewRef.current ? 1200 : 550;
+      justFinishedPreviewRef.current = false;
+      chaseZoomRef.current = getDefaultChaseZoom();
+      const chase = getChaseCameraConfig(chaseZoomRef.current);
+      const lookAhead = offsetCoordsAlongBearing(
+        startCoords,
+        navBearing,
+        CHASE_LOOKAHEAD_METERS
+      );
+      recenterEasingUntilRef.current = performance.now() + enterDuration + 10;
+      lastChaseFrameAtRef.current = 0;
+      map.stop();
       map.easeTo({
-        center: [displayOriginCoords[1], displayOriginCoords[0]],
-        zoom: DEFAULT_NAV_ZOOM,
-        pitch: DEFAULT_NAV_PITCH,
+        center: [lookAhead[1], lookAhead[0]],
+        zoom: chase.zoom,
+        pitch: chase.pitch,
         bearing: navBearing,
-        padding: { top: 145, bottom: 135, left: 20, right: 20 },
-        duration: 750,
+        padding: chase.padding,
+        duration: enterDuration,
         essential: true,
       });
     } else if (!isNavigating && prevIsNavigatingRef.current) {
+      justFinishedPreviewRef.current = false;
+      latestLivePoseRef.current = null;
+      recenterEasingUntilRef.current = 0;
+      lastChaseFrameAtRef.current = 0;
+      chaseZoomRef.current = getDefaultChaseZoom();
+      syncAvatarGroundHalo(map, null);
       map.easeTo({
         zoom: 17.5,
         pitch: mapViewMode === "3d" ? DEFAULT_3D_PITCH : 0,
@@ -2187,16 +3514,30 @@ function Public3DMap({
   // Recenter button tap during Active Navigation
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !isNavigating || recenterTrigger <= 0) return;
-    const navBearing = isSimulatingWalk
-      ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
-      : userHeadingDeg;
+    if (!map || !mapReady || !isNavigating || isPreviewingRoute || recenterTrigger <= 0) return;
+    const livePose = latestLivePoseRef.current;
+    const targetCoords = livePose?.coords ?? displayOriginCoords;
+    const targetBearing =
+      livePose?.headingDeg ??
+      (isSimulatingWalk
+        ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
+        : userHeadingDeg);
+    chaseZoomRef.current = getDefaultChaseZoom();
+    const chase = getChaseCameraConfig(chaseZoomRef.current);
+    const lookAhead = offsetCoordsAlongBearing(
+      targetCoords,
+      targetBearing,
+      CHASE_LOOKAHEAD_METERS
+    );
+    recenterEasingUntilRef.current = performance.now() + 560;
+    lastChaseFrameAtRef.current = 0;
+    map.stop();
     map.easeTo({
-      center: [displayOriginCoords[1], displayOriginCoords[0]],
-      zoom: DEFAULT_NAV_ZOOM,
-      pitch: DEFAULT_NAV_PITCH,
-      bearing: navBearing,
-      padding: { top: 145, bottom: 135, left: 20, right: 20 },
+      center: [lookAhead[1], lookAhead[0]],
+      zoom: chase.zoom,
+      pitch: chase.pitch,
+      bearing: targetBearing,
+      padding: chase.padding,
       duration: 550,
       essential: true,
     });
@@ -2206,19 +3547,30 @@ function Public3DMap({
   // Smooth real-time camera follow while walking (simulation uses rAF jumpTo via liveControllerRef to avoid overlapping easeTo)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !followUser) return;
+    if (!map || !mapReady || !followUser || isPreviewingRoute) return;
     if (isNavigating) {
       // During walk simulation, 60fps requestAnimationFrame drives the camera via jumpTo without collision
       if (isSimulatingWalk) return;
       const now = performance.now();
-      if (now - lastNavCameraAtRef.current < 280) return;
+      if (
+        now < recenterEasingUntilRef.current ||
+        now - lastNavCameraAtRef.current < 280
+      ) {
+        return;
+      }
       lastNavCameraAtRef.current = now;
+      const chase = getChaseCameraConfig(chaseZoomRef.current);
+      const lookAhead = offsetCoordsAlongBearing(
+        displayOriginCoords,
+        userHeadingDeg,
+        CHASE_LOOKAHEAD_METERS
+      );
       map.easeTo({
-        center: [displayOriginCoords[1], displayOriginCoords[0]],
+        center: [lookAhead[1], lookAhead[0]],
         bearing: userHeadingDeg,
-        pitch: DEFAULT_NAV_PITCH,
-        zoom: Math.max(map.getZoom(), DEFAULT_NAV_ZOOM),
-        padding: { top: 145, bottom: 135, left: 20, right: 20 },
+        pitch: chase.pitch,
+        zoom: chase.zoom,
+        padding: chase.padding,
         duration: 280,
         essential: true,
       });
@@ -2231,6 +3583,7 @@ function Public3DMap({
     displayOriginCoords,
     followUser,
     isNavigating,
+    isPreviewingRoute,
     isSimulatingWalk,
     userHeadingDeg,
     mapReady,
@@ -2238,16 +3591,16 @@ function Public3DMap({
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !followUser || !headingUpMode || isNavigating) return;
+    if (!map || !mapReady || !followUser || !headingUpMode || isNavigating || isPreviewingRoute) return;
     map.jumpTo({
       bearing: userHeadingDeg,
     });
-  }, [userHeadingDeg, followUser, headingUpMode, isNavigating, mapReady]);
+  }, [userHeadingDeg, followUser, headingUpMode, isNavigating, isPreviewingRoute, mapReady]);
 
   // Smooth single-move camera focus when inspecting a building (centers cleanly above mobile Bottom Sheet & right of desktop card)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !focusedNode) return;
+    if (!map || !mapReady || !focusedNode || isPreviewingRouteRef.current) return;
     if (targetBuilding?.id === focusedNode.id) return;
     map.stop();
     const isDesktop =
@@ -2332,13 +3685,13 @@ function Public3DMap({
     const padding = isDesktop
       ? { top: 88, bottom: 56, left: 410, right: 72 }
       : {
-          top: 132,
-          bottom: Math.round(
-            (typeof window !== "undefined" ? window.innerHeight : 800) * 0.48
-          ),
-          left: 36,
-          right: 36,
-        };
+        top: 132,
+        bottom: Math.round(
+          (typeof window !== "undefined" ? window.innerHeight : 800) * 0.48
+        ),
+        left: 36,
+        right: 36,
+      };
 
     if (matched.length === 1) {
       const only = matched[0];
@@ -2548,7 +3901,7 @@ function Public3DMap({
       {indoorBuildingRoutes.length > 0 && (
         <div className="absolute top-3 left-3 z-[420] max-w-[min(360px,calc(100%-5.5rem))]">
           {activeIndoorRoute ? (
-            <div className="rounded-2xl bg-white/95 backdrop-blur border border-violet-200 shadow-lg p-2.5 space-y-2">
+            <div className="rounded-2xl bg-white/96 border border-violet-200 shadow-lg p-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-[10px] uppercase tracking-wide font-bold text-violet-700">
@@ -2576,11 +3929,10 @@ function Public3DMap({
                     key={floor || "unknown"}
                     type="button"
                     onClick={() => setIndoorFloor(floor)}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${
-                      floor === activeIndoorFloor
-                        ? "bg-violet-700 border-violet-700 text-white"
-                        : "bg-white border-slate-200 text-slate-700 hover:bg-violet-50"
-                    }`}
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${floor === activeIndoorFloor
+                      ? "bg-violet-700 border-violet-700 text-white"
+                      : "bg-white border-slate-200 text-slate-700 hover:bg-violet-50"
+                      }`}
                   >
                     {floor || "ชั้นไม่ระบุ"}
                   </button>
@@ -2598,7 +3950,7 @@ function Public3DMap({
               </p>
             </div>
           ) : (
-            <div className="rounded-2xl bg-white/95 backdrop-blur border border-slate-200 shadow-lg p-2 space-y-1.5">
+            <div className="rounded-2xl bg-white/96 border border-slate-200 shadow-lg p-2 space-y-1.5">
               {indoorBuildingRoutes.map((route) => (
                 <button
                   key={route.buildingId}
@@ -2620,6 +3972,30 @@ function Public3DMap({
         </div>
       )}
 
+      {/* 3D Route Preview Floating Status & Skip Button */}
+      {isPreviewingRoute && (
+        <>
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-[450] pointer-events-none px-3">
+            <div className="rounded-full bg-[#0F172A]/92 text-white px-4 py-2 shadow-lg border border-white/15 text-xs sm:text-sm font-semibold flex items-center gap-2 whitespace-nowrap">
+              <Navigation className="w-4 h-4 text-sky-400 shrink-0" />
+              <span>
+                {t("กำลังดูตัวอย่างเส้นทาง 3D...", "Previewing 3D route...")}
+              </span>
+            </div>
+          </div>
+          <div className="absolute bottom-7 left-1/2 -translate-x-1/2 z-[450]">
+            <button
+              type="button"
+              onClick={handleSkipPreview}
+              aria-label={t("ข้ามพรีวิวเส้นทางและเริ่มนำทาง", "Skip route preview and start navigation")}
+              className="min-h-[44px] px-6 rounded-full bg-[#0F172A]/95 hover:bg-slate-800 active:scale-95 text-white text-sm font-bold shadow-[0_10px_28px_rgba(15,23,42,0.38)] border border-white/20 flex items-center gap-2 transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+            >
+              <span>{t("ข้ามพรีวิว", "Skip preview")}</span>
+            </button>
+          </div>
+        </>
+      )}
+
       {/* Google-Maps-Style Active Turn-by-Turn Navigation HUD */}
       {isNavigating && navProgress && targetBuilding && (
         <ActiveNavigationOverlay
@@ -2628,6 +4004,10 @@ function Public3DMap({
             lang
           )}
           navProgress={navProgress}
+          nearbyHint={nearbyHint}
+          isGuidedTourMode={isGuidedTourMode}
+          tourSpeed={tourSpeed}
+          totalStepsCount={totalStepsCount}
           offPathDistanceM={offPathDistanceM}
           isAutoRerouting={isAutoRerouting}
           followUser={followUser}
@@ -2636,6 +4016,11 @@ function Public3DMap({
           onRecenter={onRecenterNavigation}
           onToggleVoice={onToggleVoice}
           onToggleSimulateWalk={onToggleSimulateWalk}
+          onChangeTourSpeed={onChangeTourSpeed}
+          onTourPrevStep={onTourPrevStep}
+          onTourNextStep={onTourNextStep}
+          onTourReplay={onTourReplay}
+          onSwitchToRealNavigation={onSwitchToRealNavigation}
           onEndNavigation={onEndNavigation}
         />
       )}
@@ -2643,7 +4028,7 @@ function Public3DMap({
       {/* Auto-Rerouting Status Pill (only shown when actively recalculating outside navigation HUD) */}
       {!isNavigating && isAutoRerouting && (
         <div className="absolute top-[116px] md:top-16 left-1/2 -translate-x-1/2 z-[400] pointer-events-none">
-          <div className="pointer-events-auto rounded-full bg-[#0F172A]/90 backdrop-blur text-white px-3.5 py-1.5 shadow-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
+          <div className="pointer-events-auto rounded-full bg-[#0F172A]/92 text-white px-3.5 py-1.5 shadow-md text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap">
             <Loader2 className="w-3.5 h-3.5 animate-spin text-sky-400 shrink-0" />
             <span>
               {t("กำลังคำนวณเส้นทางใหม่...", "Recalculating route...")}
@@ -2655,16 +4040,14 @@ function Public3DMap({
       {/* Top-Right Language Toggle + Apple Maps Style Frosted Glass Control Stack */}
       <div
         ref={controlsPopoverRef}
-        className={`pointer-events-none absolute right-3 md:right-3.5 z-[410] flex flex-col items-end gap-2.5 ${
-          isNavigating ? "top-40 sm:top-36" : "top-[120px] md:top-3.5"
-        }`}
+        className={`pointer-events-none absolute right-3 md:right-3.5 z-[410] flex flex-col items-end gap-2.5 ${isNavigating ? "top-40 sm:top-36" : "top-[120px] md:top-3.5"
+          }`}
       >
         {!isNavigating && <LanguageToggle />}
 
         <div
-          className={`pointer-events-auto relative rounded-2xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.12)] divide-y divide-slate-200/70 ${
-            isNavigating ? "bg-white/95" : "bg-white/92 backdrop-blur-xl"
-          }`}
+          className={`pointer-events-auto relative rounded-2xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.12)] divide-y divide-slate-200/70 ${isNavigating ? "bg-white/96" : "bg-white/96"
+            }`}
         >
           {/* 1) One-tap 3D / 2D Quick Mode Toggle (instant layer switch, zero reload) */}
           <button
@@ -2680,11 +4063,10 @@ function Public3DMap({
                 ? t("สลับเป็นแผนที่ 2D", "Switch to 2D Map")
                 : t("สลับเป็นแผนที่ 3D", "Switch to 3D Map")
             }
-            className={`w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer ${
-              mapViewMode === "3d"
-                ? "bg-[#0F766E] text-white"
-                : "text-slate-700 hover:bg-slate-100/80"
-            }`}
+            className={`w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer ${mapViewMode === "3d"
+              ? "bg-[#0F766E] text-white"
+              : "text-slate-700 hover:bg-slate-100/80"
+              }`}
           >
             {mapViewMode === "3d" ? "2D" : "3D"}
           </button>
@@ -2699,11 +4081,10 @@ function Public3DMap({
               "Layers & Display Settings"
             )}
             aria-expanded={controlsOpen}
-            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${
-              controlsOpen || mockGpsEnabled
-                ? "bg-teal-50 text-[#0F766E]"
-                : "text-slate-700 hover:bg-slate-100/80"
-            }`}
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${controlsOpen || mockGpsEnabled
+              ? "bg-teal-50 text-[#0F766E]"
+              : "text-slate-700 hover:bg-slate-100/80"
+              }`}
           >
             <Layers className="w-[18px] h-[18px]" />
           </button>
@@ -2715,17 +4096,16 @@ function Public3DMap({
             title={
               followUser && gpsAccuracyMeters !== null && gpsStatus === "ready"
                 ? `${t("ตำแหน่งฉัน", "My Location")} (±${formatDistance(
-                    gpsAccuracyMeters,
-                    lang
-                  )})`
+                  gpsAccuracyMeters,
+                  lang
+                )})`
                 : t("ตำแหน่งฉัน", "My Location")
             }
             aria-label={t("ตำแหน่งฉัน", "My Location")}
-            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${
-              followUser
-                ? "bg-teal-50 text-[#0F766E]"
-                : "text-slate-700 hover:bg-slate-100/80"
-            }`}
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${followUser
+              ? "bg-teal-50 text-[#0F766E]"
+              : "text-slate-700 hover:bg-slate-100/80"
+              }`}
           >
             <LocateFixed className="w-[18px] h-[18px]" />
           </button>
@@ -2737,32 +4117,28 @@ function Public3DMap({
             title={
               headingUpMode && followUser
                 ? t("ปิดโหมดหมุนตามทิศ", "Disable Heading-Up Mode")
-                : Math.abs(bearingDeg) > 2 && Math.abs(bearingDeg - 360) > 2
-                ? t("รีเซ็ตทิศเหนือ", "Reset North")
-                : t("หมุนแผนที่ตามทิศ", "Enable Heading-Up Mode")
+                : isRotated
+                  ? t("รีเซ็ตทิศเหนือ", "Reset North")
+                  : t("หมุนแผนที่ตามทิศ", "Enable Heading-Up Mode")
             }
             aria-label={t(
               "เข็มทิศ / หมุนแผนที่ตามทิศ",
               "Compass / Heading-Up Mode"
             )}
-            className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer ${
-              headingUpMode && followUser
-                ? "bg-teal-50 text-[#0F766E]"
-                : "text-slate-700 hover:bg-slate-100/80"
-            }`}
+            className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer ${headingUpMode && followUser
+              ? "bg-teal-50 text-[#0F766E]"
+              : "text-slate-700 hover:bg-slate-100/80"
+              }`}
           >
             <Compass
               ref={compassIconRef}
               className="w-[18px] h-[18px] transition-transform duration-150"
-              style={{ transform: `rotate(${-bearingDeg}deg)` }}
             />
           </button>
 
           {controlsOpen && (
             <div
-              className={`absolute top-0 md:top-[56px] right-12 z-20 w-[276px] rounded-2xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3 ${
-                isNavigating ? "bg-white/95" : "bg-white/96 backdrop-blur-xl"
-              }`}
+              className="absolute top-0 md:top-[56px] right-12 z-20 w-[276px] rounded-2xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3 bg-white/98"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-bold text-[#0F172A] truncate">
@@ -2786,11 +4162,10 @@ function Public3DMap({
                     onChangeMapViewMode("3d");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
-                    mapViewMode === "3d"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-white"
-                  }`}
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "3d"
+                    ? "bg-[#0F766E] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-white"
+                    }`}
                 >
                   <Box className="w-3.5 h-3.5 shrink-0" />
                   <span>3D</span>
@@ -2801,11 +4176,10 @@ function Public3DMap({
                     onChangeMapViewMode("satellite");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
-                    mapViewMode === "satellite"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-white"
-                  }`}
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "satellite"
+                    ? "bg-[#0F766E] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-white"
+                    }`}
                 >
                   <Globe className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{t("ดาวเทียม", "Satellite")}</span>
@@ -2816,11 +4190,10 @@ function Public3DMap({
                     onChangeMapViewMode("street");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${
-                    mapViewMode === "street"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-white"
-                  }`}
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "street"
+                    ? "bg-[#0F766E] text-white shadow-xs"
+                    : "text-slate-600 hover:bg-white"
+                    }`}
                 >
                   <MapIcon className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{t("แผนที่ 2D", "2D Map")}</span>
@@ -2832,11 +4205,10 @@ function Public3DMap({
                 <button
                   type="button"
                   onClick={() => setForceTranslucent((prev) => !prev)}
-                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    forceTranslucent
-                      ? "bg-[#0F766E] border-[#0F766E] text-white"
-                      : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                  }`}
+                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${forceTranslucent
+                    ? "bg-[#0F766E] border-[#0F766E] text-white"
+                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                    }`}
                 >
                   <Eye className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{t("โปร่งแสง", "Translucent")}</span>
@@ -2874,11 +4246,10 @@ function Public3DMap({
                     onToggleMockGps();
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                    mockGpsEnabled
-                      ? "bg-amber-500 border-amber-600 text-white"
-                      : "bg-white border-slate-200 text-slate-700 hover:bg-amber-50"
-                  }`}
+                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${mockGpsEnabled
+                    ? "bg-amber-500 border-amber-600 text-white"
+                    : "bg-white border-slate-200 text-slate-700 hover:bg-amber-50"
+                    }`}
                 >
                   <Navigation className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">
@@ -2895,7 +4266,7 @@ function Public3DMap({
 
       {/* Campus Building Info Card (when clicking a 3D building not yet linked in DB) */}
       {selectedCampusInfo && !mockGpsEnabled && (
-        <div className="absolute bottom-28 md:bottom-16 left-4 z-[430] max-w-sm w-full rounded-2xl bg-white/96 backdrop-blur border border-slate-200 shadow-xl p-4 space-y-2.5">
+        <div className="absolute bottom-28 md:bottom-16 left-4 z-[430] max-w-sm w-full rounded-2xl bg-white/98 border border-slate-200 shadow-xl p-4 space-y-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-start gap-2.5 min-w-0">
               <div
@@ -2951,7 +4322,7 @@ function Public3DMap({
       {/* Floating Mock GPS Simulator Bar */}
       {mockGpsEnabled && (
         <div className="absolute bottom-28 md:bottom-16 left-3 right-3 md:left-4 md:right-4 z-[420] flex justify-center pointer-events-none">
-          <div className="pointer-events-auto max-w-lg w-full rounded-2xl bg-white/96 backdrop-blur border border-amber-300 shadow-xl px-4 py-3 space-y-2.5">
+          <div className="pointer-events-auto max-w-lg w-full rounded-2xl bg-white/98 border border-amber-300 shadow-xl px-4 py-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold text-amber-800 min-w-0">
                 <Compass className="w-4 h-4 text-amber-600 shrink-0" />
@@ -3042,7 +4413,7 @@ function Public3DMap({
           className="absolute bottom-32 md:bottom-4 right-3 md:right-16 z-[400] flex flex-col items-end"
         >
           {legendOpen && (
-            <div className="mb-2 w-64 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-2 text-xs font-semibold text-slate-700">
+            <div className="mb-2 w-64 rounded-2xl bg-white/98 border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-2 text-xs font-semibold text-slate-700">
               <div className="flex items-center justify-between pb-1 border-b border-slate-100 gap-2">
                 <span className="text-[#0F172A] font-bold truncate">
                   {t("คำอธิบายสีแผนที่", "Map Color Legend")}
@@ -3124,11 +4495,10 @@ function Public3DMap({
               onClick={() => setLegendOpen((prev) => !prev)}
               title={t("คำอธิบายสี", "Color Legend")}
               aria-expanded={legendOpen}
-              className={`h-9 px-3 rounded-xl border shadow-[0_4px_14px_rgba(15,23,42,0.10)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
-                legendOpen
-                  ? "bg-[#0F766E] border-[#0F766E] text-white"
-                  : "bg-white/92 backdrop-blur-xl border-black/[0.08] text-slate-700 hover:bg-white"
-              }`}
+              className={`h-9 px-3 rounded-xl border shadow-[0_4px_14px_rgba(15,23,42,0.10)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${legendOpen
+                ? "bg-[#0F766E] border-[#0F766E] text-white"
+                : "bg-white/96 border-black/[0.08] text-slate-700 hover:bg-white"
+                }`}
             >
               <Info className="w-3.5 h-3.5 shrink-0" />
               <span>{t("คำอธิบายสี", "Color Legend")}</span>

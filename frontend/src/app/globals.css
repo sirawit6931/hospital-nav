@@ -157,12 +157,86 @@ h3,
   animation: focus-pin-bob 2.2s ease-in-out infinite;
 }
 
+/* GPU-composited 3D walking avatar limb animations (zero SMIL / drop-shadow re-rasterization) */
+@keyframes avatar-bob {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+  }
+  50% {
+    transform: translate3d(0, -2px, 0);
+  }
+}
+
+@keyframes avatar-leg-left {
+  0%, 100% {
+    transform: rotate(-18deg);
+  }
+  50% {
+    transform: rotate(18deg);
+  }
+}
+
+@keyframes avatar-leg-right {
+  0%, 100% {
+    transform: rotate(18deg);
+  }
+  50% {
+    transform: rotate(-18deg);
+  }
+}
+
+@keyframes avatar-arm-left {
+  0%, 100% {
+    transform: rotate(16deg);
+  }
+  50% {
+    transform: rotate(-16deg);
+  }
+}
+
+@keyframes avatar-arm-right {
+  0%, 100% {
+    transform: rotate(-16deg);
+  }
+  50% {
+    transform: rotate(16deg);
+  }
+}
+
+.avatar-3d-bob {
+  animation: avatar-bob 0.275s ease-in-out infinite;
+  will-change: transform;
+}
+
+.avatar-3d-leg-l {
+  transform-box: view-box;
+  transform-origin: 26px 42px;
+  animation: avatar-leg-left 0.55s ease-in-out infinite;
+}
+
+.avatar-3d-leg-r {
+  transform-box: view-box;
+  transform-origin: 34px 42px;
+  animation: avatar-leg-right 0.55s ease-in-out infinite;
+}
+
+.avatar-3d-arm-l {
+  transform-box: view-box;
+  transform-origin: 22px 28px;
+  animation: avatar-arm-left 0.55s ease-in-out infinite;
+}
+
+.avatar-3d-arm-r {
+  transform-box: view-box;
+  transform-origin: 38px 28px;
+  animation: avatar-arm-right 0.55s ease-in-out infinite;
+}
+
 /* MapLibre GL JS Apple Maps style frosted controls */
 .maplibregl-ctrl-group {
   border-radius: 16px !important;
   border: 1px solid rgba(15, 23, 42, 0.08) !important;
-  background: rgba(255, 255, 255, 0.92) !important;
-  backdrop-filter: blur(16px);
+  background: rgba(255, 255, 255, 0.96) !important;
   overflow: hidden;
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12) !important;
 }

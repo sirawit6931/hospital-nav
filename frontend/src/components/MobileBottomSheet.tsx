@@ -277,7 +277,7 @@ export default function MobileBottomSheet({
         maxHeight: `calc(100dvh - ${topClearancePx}px)`,
         transform: `translate3d(0, ${Math.round(currentTranslateY)}px, 0)`,
       }}
-      className={`fixed inset-x-0 bottom-0 z-[500] md:hidden bg-white/98 backdrop-blur-xl rounded-t-[24px] border-t border-black/[0.08] shadow-[0_-8px_32px_rgba(15,23,42,0.16)] flex flex-col overflow-hidden will-change-transform ${
+      className={`fixed inset-x-0 bottom-0 z-[500] md:hidden bg-white/98 rounded-t-[24px] border-t border-black/[0.08] shadow-[0_-8px_32px_rgba(15,23,42,0.16)] flex flex-col overflow-hidden will-change-transform ${
         isDragging
           ? ""
           : "transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]"

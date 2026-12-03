@@ -323,7 +323,7 @@ export default function FloatingSearchOverlay({
       >
         <form
           onSubmit={handleFormSubmit}
-          className="flex items-center h-12 rounded-2xl bg-white/95 backdrop-blur-xl border border-black/[0.08] shadow-[0_2px_10px_rgba(15,23,42,0.08),0_8px_24px_rgba(15,23,42,0.08)] pl-2 pr-2 transition-shadow focus-within:shadow-[0_4px_16px_rgba(15,118,110,0.16),0_10px_28px_rgba(15,23,42,0.10)] focus-within:border-[#0F766E]/40"
+          className="flex items-center h-12 rounded-2xl bg-white/96 border border-black/[0.08] shadow-[0_2px_10px_rgba(15,23,42,0.08),0_8px_24px_rgba(15,23,42,0.08)] pl-2 pr-2 transition-shadow focus-within:shadow-[0_4px_16px_rgba(15,118,110,0.16),0_10px_28px_rgba(15,23,42,0.10)] focus-within:border-[#0F766E]/40"
         >
           {/* Compact Hospital Logo Emblem (5 quick taps -> /admin/login) */}
           <button
@@ -413,7 +413,7 @@ export default function FloatingSearchOverlay({
         {dropdownOpen && (
           <div
             role="listbox"
-            className="absolute left-0 right-0 top-[calc(100%+6px)] z-[620] rounded-2xl bg-white/98 backdrop-blur-xl border border-black/[0.08] shadow-[0_14px_38px_rgba(15,23,42,0.16)] overflow-hidden"
+            className="absolute left-0 right-0 top-[calc(100%+6px)] z-[620] rounded-2xl bg-white/98 border border-black/[0.08] shadow-[0_14px_38px_rgba(15,23,42,0.16)] overflow-hidden"
           >
             {!hasTyped ? (
               <div className="p-3 space-y-2">
@@ -626,7 +626,7 @@ export default function FloatingSearchOverlay({
                     className={`h-9 px-3.5 rounded-full text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
                       isActive
                         ? "bg-[#0F766E] border-[#0F766E] text-white shadow-[0_4px_12px_rgba(15,118,110,0.28)]"
-                        : "bg-white/94 backdrop-blur-md border-black/[0.07] text-slate-700 shadow-[0_2px_8px_rgba(15,23,42,0.08)] hover:bg-white hover:text-[#0F172A]"
+                        : "bg-white/96 border-black/[0.07] text-slate-700 shadow-[0_2px_8px_rgba(15,23,42,0.08)] hover:bg-white hover:text-[#0F172A]"
                     }`}
                   >
                     <Icon

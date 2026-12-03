@@ -1,13 +1,19 @@
 "use client";
 
+import { useEffect, useState } from "react";
 import {
   Accessibility,
   AlertTriangle,
+  ArrowUp,
   ArrowUpDown,
   Building2,
   Clock,
+  Compass,
+  CornerUpLeft,
+  CornerUpRight,
   Info,
   Loader2,
+  LocateFixed,
   MapPin,
   Navigation,
   QrCode,
@@ -21,8 +27,13 @@ import {
   calculateBearing,
   calculateDistanceMeters,
   classifyBuilding,
-  type TurnStep,
 } from "@/lib/hospital";
+import {
+  findNearbyLandmark,
+  formatLandmarkWithColor,
+  loadNavigationLandmarks,
+  type NavigationLandmark,
+} from "@/lib/landmarks";
 import { useLanguage } from "@/contexts/LanguageContext";
 import {
   formatDistance,
@@ -36,25 +47,15 @@ import {
   type TranslationLang,
 } from "@/lib/hospitalTranslations";
 
-function bearingToCardinal(bearing: number, lang: TranslationLang): string {
-  if (lang === "en") {
-    if (bearing >= 337.5 || bearing < 22.5) return "north";
-    if (bearing < 67.5) return "northeast";
-    if (bearing < 112.5) return "east";
-    if (bearing < 157.5) return "southeast";
-    if (bearing < 202.5) return "south";
-    if (bearing < 247.5) return "southwest";
-    if (bearing < 292.5) return "west";
-    return "northwest";
-  }
-  if (bearing >= 337.5 || bearing < 22.5) return "ทิศเหนือ";
-  if (bearing < 67.5) return "ทิศตะวันออกเฉียงเหนือ";
-  if (bearing < 112.5) return "ทิศตะวันออก";
-  if (bearing < 157.5) return "ทิศตะวันออกเฉียงใต้";
-  if (bearing < 202.5) return "ทิศใต้";
-  if (bearing < 247.5) return "ทิศตะวันตกเฉียงใต้";
-  if (bearing < 292.5) return "ทิศตะวันตก";
-  return "ทิศตะวันตกเฉียงเหนือ";
+type TimelineStepKind = "start" | "left" | "right" | "straight" | "arrive";
+
+interface RouteTimelineStep {
+  stepNumber: number;
+  kind: TimelineStepKind;
+  title: string;
+  subtitle?: string;
+  distanceM?: number;
+  isDestination?: boolean;
 }
 
 function classifyTurn(
@@ -70,8 +71,9 @@ function classifyTurn(
 function buildLocalizedTurnByTurnSteps(
   route: RouteResponse,
   originLabel: string,
-  lang: TranslationLang
-): TurnStep[] {
+  lang: TranslationLang,
+  landmarks: NavigationLandmark[] = []
+): RouteTimelineStep[] {
   const isEn = lang === "en";
   const pts = route.path || [];
   const targetName = route.target_building
@@ -84,23 +86,21 @@ function buildLocalizedTurnByTurnSteps(
     return [
       {
         stepNumber: 1,
+        kind: "arrive",
         title: isEn
           ? `You are already at ${targetName}`
           : `คุณอยู่บริเวณ ${targetName} แล้ว`,
-        detail: route.target_building?.indoor_guide
+        subtitle: route.target_building?.indoor_guide
           ? translateMultiline(route.target_building.indoor_guide, lang)
           : isEn
-          ? "Check the directional signs at the building entrance"
-          : "ตรวจสอบป้ายบอกทางบริเวณทางเข้าอาคาร",
+          ? "Follow the signs at the building entrance"
+          : "ดูป้ายบอกทางบริเวณทางเข้าอาคาร",
         isDestination: true,
       },
     ];
   }
 
-  const steps: TurnStep[] = [];
-  const firstDist = Math.round(
-    calculateDistanceMeters(pts[0][0], pts[0][1], pts[1][0], pts[1][1])
-  );
+  const steps: RouteTimelineStep[] = [];
   const firstBearing = calculateBearing(
     pts[0][0],
     pts[0][1],
@@ -108,78 +108,139 @@ function buildLocalizedTurnByTurnSteps(
     pts[1][1]
   );
 
+  // Measure distance from start until the first turn (or end of route)
+  let firstLegDist = calculateDistanceMeters(
+    pts[0][0],
+    pts[0][1],
+    pts[1][0],
+    pts[1][1]
+  );
+  let prevBearing = firstBearing;
+  let firstTurnIdx = pts.length - 1;
+
+  for (let i = 1; i < pts.length - 1; i++) {
+    const nextBearing = calculateBearing(
+      pts[i][0],
+      pts[i][1],
+      pts[i + 1][0],
+      pts[i + 1][1]
+    );
+    const turn = classifyTurn(prevBearing, nextBearing);
+    if (turn !== "straight") {
+      firstTurnIdx = i;
+      break;
+    }
+    firstLegDist += calculateDistanceMeters(
+      pts[i][0],
+      pts[i][1],
+      pts[i + 1][0],
+      pts[i + 1][1]
+    );
+    prevBearing = nextBearing;
+  }
+
+  const cleanOrigin = originLabel.replace(/\s*\(GPS\)\s*$/i, "").trim();
   steps.push({
     stepNumber: 1,
-    title: isEn ? `Start from ${originLabel}` : `เริ่มต้นจาก ${originLabel}`,
-    detail: isEn
-      ? `Head ${bearingToCardinal(firstBearing, "en")} along the main walkway for about ${Math.max(10, firstDist)} m`
-      : `มุ่งหน้าไปทาง${bearingToCardinal(firstBearing, "th")} ตามทางเดินหลักประมาณ ${Math.max(10, firstDist)} เมตร`,
+    kind: "start",
+    title: isEn
+      ? `Start from ${cleanOrigin || "Current location"}`
+      : `เริ่มจาก${cleanOrigin || "ตำแหน่งปัจจุบัน"}`,
+    subtitle: isEn ? "Walk straight along the walkway" : "เดินตรงไปตามทางเดิน",
+    distanceM: Math.max(5, Math.round(firstLegDist)),
   });
 
-  if (pts.length >= 3) {
-    let accumulatedDist = 0;
-    let prevBearing = firstBearing;
-    let intermediateAdded = 0;
+  if (pts.length >= 3 && firstTurnIdx < pts.length - 1) {
+    let lastLandmarkId: string | null = null;
+    let curBearing = prevBearing;
+    let idx = firstTurnIdx;
 
-    for (let i = 1; i < pts.length - 1; i++) {
-      const segDist = calculateDistanceMeters(
-        pts[i][0],
-        pts[i][1],
-        pts[i + 1][0],
-        pts[i + 1][1]
-      );
+    while (idx < pts.length - 1) {
       const nextBearing = calculateBearing(
-        pts[i][0],
-        pts[i][1],
-        pts[i + 1][0],
-        pts[i + 1][1]
+        pts[idx][0],
+        pts[idx][1],
+        pts[idx + 1][0],
+        pts[idx + 1][1]
       );
-      const turn = classifyTurn(prevBearing, nextBearing);
-      accumulatedDist += segDist;
+      const turn = classifyTurn(curBearing, nextBearing);
 
-      const isLastSegment = i === pts.length - 2;
-      if (turn !== "straight" || isLastSegment) {
-        if (intermediateAdded < 3) {
-          const roundedMeters = Math.max(10, Math.round(accumulatedDist));
-          const title = isEn
-            ? turn === "right"
-              ? "Turn right along the hospital walkway"
-              : turn === "left"
-              ? "Turn left along the hospital walkway"
-              : "Continue straight along the hospital walkway"
-            : `${
-                turn === "right"
-                  ? "เลี้ยวขวา"
-                  : turn === "left"
-                  ? "เลี้ยวซ้าย"
-                  : "เดินตรงต่อไป"
-              } ตามแนวทางเดินในโรงพยาบาล`;
-
-          steps.push({
-            stepNumber: steps.length + 1,
-            title,
-            detail: isEn
-              ? `Continue ${bearingToCardinal(nextBearing, "en")} for about ${roundedMeters} m`
-              : `เดินต่อไปทาง${bearingToCardinal(nextBearing, "th")} ประมาณ ${roundedMeters} เมตร`,
-          });
-          intermediateAdded++;
-          accumulatedDist = 0;
+      // Accumulate distance until the next turn or destination
+      let legDist = calculateDistanceMeters(
+        pts[idx][0],
+        pts[idx][1],
+        pts[idx + 1][0],
+        pts[idx + 1][1]
+      );
+      let scanBearing = nextBearing;
+      let nextIdx = idx + 1;
+      while (nextIdx < pts.length - 1) {
+        const b = calculateBearing(
+          pts[nextIdx][0],
+          pts[nextIdx][1],
+          pts[nextIdx + 1][0],
+          pts[nextIdx + 1][1]
+        );
+        if (classifyTurn(scanBearing, b) !== "straight") {
+          break;
         }
+        legDist += calculateDistanceMeters(
+          pts[nextIdx][0],
+          pts[nextIdx][1],
+          pts[nextIdx + 1][0],
+          pts[nextIdx + 1][1]
+        );
+        scanBearing = b;
+        nextIdx++;
       }
-      prevBearing = nextBearing;
+
+      if (turn !== "straight") {
+        const lm: NavigationLandmark | null =
+          landmarks.length > 0
+            ? findNearbyLandmark(pts[idx], landmarks, lastLandmarkId, 40)
+            : null;
+        if (lm) {
+          lastLandmarkId = lm.id;
+        }
+
+        const baseTitle = isEn
+          ? turn === "right"
+            ? "Turn right"
+            : "Turn left"
+          : turn === "right"
+          ? "เลี้ยวขวา"
+          : "เลี้ยวซ้าย";
+
+        const subtitle = lm
+          ? isEn
+            ? `Near ${formatLandmarkWithColor(lm, "en")}`
+            : `ใกล้${formatLandmarkWithColor(lm, "th")}`
+          : undefined;
+
+        steps.push({
+          stepNumber: steps.length + 1,
+          kind: turn,
+          title: baseTitle,
+          subtitle,
+          distanceM: Math.max(5, Math.round(legDist)),
+        });
+      }
+
+      curBearing = scanBearing;
+      idx = nextIdx;
     }
   }
 
   steps.push({
     stepNumber: steps.length + 1,
-    title: isEn ? `Arrive at ${targetName}` : `ถึงจุดหมาย ${targetName}`,
-    detail: route.target_building?.indoor_guide
+    kind: "arrive",
+    title: isEn ? `Arrive at ${targetName}` : `ถึง${targetName}`,
+    subtitle: route.target_building?.indoor_guide
       ? isEn
-        ? "Enter the building and follow the indoor guide below"
-        : "เข้าสู่ตัวอาคารและปฏิบัติตามคำแนะนำการเดินภายในอาคารด้านล่าง"
+        ? "Enter and check indoor guide below"
+        : "เข้าสู่อาคารและดูคำแนะนำด้านล่าง"
       : isEn
-      ? "You have arrived at the destination building entrance"
-      : "ถึงบริเวณทางเข้าอาคารปลายทางเรียบร้อยแล้ว",
+      ? "Destination entrance ahead"
+      : "ถึงบริเวณทางเข้าอาคารปลายทาง",
     isDestination: true,
   });
 
@@ -203,6 +264,7 @@ interface RoutePanelProps {
   onPickTargetTab: () => void;
   onRetryRoute: () => void;
   onStartNavigation?: () => void;
+  onStartGuidedTour?: () => void;
   onEndNavigation?: () => void;
   compactHeaderOnly?: boolean;
 }
@@ -224,10 +286,22 @@ export default function RoutePanel({
   onPickTargetTab,
   onRetryRoute,
   onStartNavigation,
+  onStartGuidedTour,
   onEndNavigation,
   compactHeaderOnly = false,
 }: RoutePanelProps) {
   const { lang, t } = useLanguage();
+  const [landmarks, setLandmarks] = useState<NavigationLandmark[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    loadNavigationLandmarks().then((list) => {
+      if (active) setLandmarks(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const showQrNodeOption =
     qrOriginNode && !buildings.some((b) => b.id === qrOriginNode.id);
@@ -330,7 +404,7 @@ export default function RoutePanel({
   }
 
   const steps = routeData
-    ? buildLocalizedTurnByTurnSteps(routeData, originLabel, lang)
+    ? buildLocalizedTurnByTurnSteps(routeData, originLabel, lang, landmarks)
     : [];
   const targetBadge = routeData?.target_building
     ? classifyBuilding(routeData.target_building, categories)
@@ -454,94 +528,80 @@ export default function RoutePanel({
 
       {/* Active Route Summary & Turn-by-Turn Guidance */}
       {!isLoadingRoute && !routeError && routeData && (
-        <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-4 shadow-[0_1px_3px_rgba(15,23,42,0.05)]">
-          {/* Header summary */}
+        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-[0_1px_3px_rgba(15,23,42,0.05)]">
+          {/* 1. Clean Typographic Header (Apple / Google Maps style) */}
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-xs font-semibold text-[#0F766E] uppercase tracking-wide">
-                {t("เส้นทางเดินแนะนำ", "Recommended Walking Route")}
+              <p className="text-xs font-medium text-teal-700">
+                {t("เส้นทางเดินแนะนำ", "Recommended route")}
               </p>
-              <h3 className="font-heading text-[17px] font-bold text-[#0F172A] leading-snug mt-0.5">
+              <h3 className="font-heading text-lg font-bold text-slate-900 tracking-tight leading-snug mt-0.5">
                 {getBuildingName(routeData.target_building, lang)}
               </h3>
-              {targetBadge && (
-                <span
-                  className="inline-flex items-center gap-1.5 mt-1.5 px-2.5 py-0.5 rounded-md text-xs font-bold border max-w-full"
-                  style={{
-                    color: targetBadge.badgeStyle.text,
-                    backgroundColor: targetBadge.badgeStyle.bg,
-                    borderColor: targetBadge.badgeStyle.border,
-                  }}
-                >
-                  <span
-                    className="w-2 h-2 rounded-full shrink-0"
-                    style={{ backgroundColor: targetBadge.accentColor }}
-                  />
-                  <span className="truncate">
-                    {translateText(targetBadge.badgeLabel, lang)}
-                  </span>
-                </span>
-              )}
             </div>
 
-            <div className="shrink-0 rounded-xl bg-[#0F766E] text-white px-3.5 py-2 text-right shadow-sm">
-              <div className="flex items-center justify-end gap-1.5 font-heading text-base font-bold leading-none whitespace-nowrap">
-                <Clock className="w-4 h-4 shrink-0" />
-                <span>{formatMinutes(roundedMin, lang)}</span>
+            <div className="shrink-0 text-right pt-0.5">
+              <div className="font-heading text-xl font-bold text-teal-700 leading-none tabular-nums whitespace-nowrap">
+                {formatMinutes(roundedMin, lang)}
               </div>
-              <div className="text-xs text-teal-100 mt-1 font-medium whitespace-nowrap">
+              <div className="text-xs font-medium text-slate-500 mt-1 text-right tabular-nums whitespace-nowrap">
                 {formatDistance(roundedDist, lang)}
               </div>
             </div>
           </div>
 
-          {/* Real Edge Feature Badges from map_edges */}
-          <div className="flex flex-wrap gap-2">
-            {isWheelchairFriendly ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#DBEAFE] text-[#1D4ED8] text-xs font-semibold">
-                <Accessibility className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  {t("รองรับทางลาดรถเข็น", "Wheelchair accessible")}
+          {/* Compact Neutral Metadata Row */}
+          <div className="flex items-center flex-wrap gap-2 mt-2.5 text-xs text-slate-600">
+            {targetBadge && (
+              <span className="inline-flex items-center gap-1.5 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium max-w-full">
+                <span
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                  style={{ backgroundColor: targetBadge.accentColor }}
+                />
+                <span className="truncate">
+                  {translateText(targetBadge.badgeLabel, lang)}
                 </span>
               </span>
+            )}
+
+            {isWheelchairFriendly ? (
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
+                <Accessibility className="w-[13px] h-[13px] text-slate-500 shrink-0" />
+                <span>{t("ทางลาดรถเข็น", "Wheelchair accessible")}</span>
+              </span>
             ) : (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-100 text-amber-900 text-xs font-semibold">
-                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
+                <AlertTriangle className="w-[13px] h-[13px] text-amber-600 shrink-0" />
                 <span>
                   {t(
-                    "มีช่วงที่อาจไม่เหมาะกับรถเข็น",
-                    "Some sections may not be wheelchair accessible"
+                    "บางช่วงไม่เหมาะกับรถเข็น",
+                    "Limited wheelchair access"
                   )}
                 </span>
               </span>
             )}
 
             {hasCoveredWalkway && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-sky-50 border border-sky-200 text-sky-800 text-xs font-semibold">
-                <Umbrella className="w-3.5 h-3.5 shrink-0" />
-                <span>{t("ทางเชื่อมมีหลังคา", "Covered walkway")}</span>
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
+                <Umbrella className="w-[13px] h-[13px] text-slate-500 shrink-0" />
+                <span>{t("ทางมีหลังคา", "Covered")}</span>
               </span>
             )}
 
             {hasIndoorPassthrough && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-violet-50 border border-violet-200 text-violet-800 text-xs font-semibold">
-                <Building2 className="w-3.5 h-3.5 shrink-0" />
-                <span>
-                  {t(
-                    "ทางเดินผ่านชั้นล่างตึก",
-                    "Indoor ground-floor passthrough"
-                  )}
-                </span>
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
+                <Building2 className="w-[13px] h-[13px] text-slate-500 shrink-0" />
+                <span>{t("ผ่านชั้นล่างตึก", "Indoor path")}</span>
               </span>
             )}
           </div>
 
           {/* Closed Walkway Notice Banner (closure_reason from map_edges) */}
           {uniqueClosureReasons.length > 0 && (
-            <div className="rounded-xl bg-amber-50 border border-amber-200 p-3 flex items-start gap-2.5">
+            <div className="mt-3.5 rounded-xl bg-amber-50/90 border border-amber-200/80 p-3 flex items-start gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <div className="min-w-0 space-y-1">
-                <p className="text-xs font-bold text-amber-900">
+                <p className="text-xs font-semibold text-amber-900">
                   {t(
                     "แจ้งเตือนเส้นทางปิดปรับปรุง (ระบบเลี่ยงเส้นทางให้อัตโนมัติ)",
                     "Closed path notice (automatically rerouted)"
@@ -558,25 +618,55 @@ export default function RoutePanel({
             </div>
           )}
 
-          {/* Primary Start / End Active Navigation CTA */}
+          {/* 2. Balanced Action Buttons (Crisp rounded-xl) */}
           {onStartNavigation && (
-            <div>
+            <div className="mt-4">
               {isNavigating ? (
                 <button
                   type="button"
                   onClick={onEndNavigation}
-                  className="w-full h-11 px-4 rounded-full bg-[#DC2626] hover:bg-red-700 text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+                  className="w-full h-11 px-4 rounded-xl bg-red-600 hover:bg-red-700 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-500 focus-visible:ring-offset-2"
                 >
                   <X className="w-4 h-4 shrink-0" />
                   <span className="whitespace-nowrap">
                     {t("สิ้นสุดการนำทาง", "End Navigation")}
                   </span>
                 </button>
+              ) : onStartGuidedTour ? (
+                <div className="grid grid-cols-1 sm:grid-cols-[1.2fr_1fr] gap-2.5">
+                  <button
+                    type="button"
+                    onClick={onStartNavigation}
+                    aria-label={t("เริ่มนำทางด้วย GPS", "Start GPS Navigation")}
+                    className="w-full h-11 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
+                  >
+                    <Navigation className="w-4 h-4 shrink-0" />
+                    <span className="whitespace-nowrap">
+                      {t("เริ่มนำทาง", "Start Navigation")}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={onStartGuidedTour}
+                    aria-label={t(
+                      "จำลองเส้นทาง 3D เพื่อดูตัวอย่างการเดิน",
+                      "Start 3D route tour"
+                    )}
+                    className="w-full h-10 sm:h-11 px-3.5 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 text-sm font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2"
+                  >
+                    <Compass className="w-4 h-4 shrink-0 text-teal-700" />
+                    <span className="whitespace-nowrap">
+                      {t("จำลองเส้นทาง 3D", "3D Route Tour")}
+                    </span>
+                  </button>
+                </div>
               ) : (
                 <button
                   type="button"
                   onClick={onStartNavigation}
-                  className="w-full h-11 px-4 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-[0_4px_14px_rgba(15,118,110,0.28)] transition-colors cursor-pointer"
+                  aria-label={t("เริ่มนำทางด้วย GPS", "Start GPS Navigation")}
+                  className="w-full h-11 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
                 >
                   <Navigation className="w-4 h-4 shrink-0" />
                   <span className="whitespace-nowrap">
@@ -589,7 +679,7 @@ export default function RoutePanel({
 
           {/* Target Building Photo (if uploaded) */}
           {routeData.target_building.image_url && (
-            <div className="overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+            <div className="mt-4 overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src={routeData.target_building.image_url}
@@ -597,48 +687,89 @@ export default function RoutePanel({
                   `ภาพหน้าอาคาร ${routeData.target_building.name}`,
                   `Exterior photo of ${getBuildingName(routeData.target_building, lang)}`
                 )}
-                className="w-full h-40 object-cover"
+                className="w-full h-36 object-cover"
               />
             </div>
           )}
 
-          {/* Turn-by-Turn Guidance */}
-          <div className="space-y-2.5 pt-1">
-            <h4 className="font-heading text-sm font-bold text-[#0F172A]">
-              {t("ขั้นตอนการเดินไปยังปลายทาง", "Walking Directions")}
+          {/* 3. Scannable Step-by-Step Vertical Timeline */}
+          <div className="border-t border-slate-100 my-4" />
+          <div className="relative">
+            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-3">
+              {t("ขั้นตอนการเดินทาง", "Directions")}
             </h4>
-            <ol className="space-y-2.5">
-              {steps.map((step) => (
-                <li
-                  key={`step-${step.stepNumber}`}
-                  className="flex items-start gap-3"
-                >
-                  <span
-                    className={`w-7 h-7 rounded-full text-xs font-bold flex items-center justify-center shrink-0 mt-0.5 ${
-                      step.isDestination
-                        ? "bg-[#FFE4E6] text-[#BE123C] border border-rose-200"
-                        : "bg-[#CCFBF1] text-[#047857] border border-teal-200"
+            <ol className="relative">
+              {steps.map((step, idx) => {
+                const isLast = idx === steps.length - 1;
+                return (
+                  <li
+                    key={`step-${step.stepNumber}`}
+                    className={`relative flex items-start gap-3 ${
+                      isLast ? "pb-1" : "pb-4"
                     }`}
                   >
-                    {step.stepNumber}
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <p className="text-sm font-bold text-[#0F172A] leading-snug">
-                      {step.title}
-                    </p>
-                    <p className="text-[13px] text-slate-600 mt-0.5 leading-relaxed">
-                      {step.detail}
-                    </p>
-                  </div>
-                </li>
-              ))}
+                    {/* Vertical connector line between icons */}
+                    {!isLast && (
+                      <span
+                        aria-hidden="true"
+                        className="absolute left-4 top-8 bottom-0 -translate-x-1/2 w-px bg-slate-200"
+                      />
+                    )}
+
+                    {/* Left maneuver icon */}
+                    <span
+                      className={`relative z-10 w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
+                        step.kind === "arrive"
+                          ? "bg-teal-50 text-teal-700"
+                          : "bg-slate-100 text-slate-700"
+                      }`}
+                    >
+                      {step.kind === "start" ? (
+                        <LocateFixed className="w-4 h-4" />
+                      ) : step.kind === "left" ? (
+                        <CornerUpLeft className="w-4 h-4" />
+                      ) : step.kind === "right" ? (
+                        <CornerUpRight className="w-4 h-4" />
+                      ) : step.kind === "arrive" ? (
+                        <MapPin className="w-4 h-4" />
+                      ) : (
+                        <ArrowUp className="w-4 h-4" />
+                      )}
+                    </span>
+
+                    {/* Middle concise text */}
+                    <div className="min-w-0 flex-1 pt-0.5">
+                      <p className="text-sm font-medium text-slate-900 leading-snug">
+                        {step.title}
+                      </p>
+                      {step.subtitle && (
+                        <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                          {step.subtitle}
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Right tabular distance */}
+                    {typeof step.distanceM === "number" && step.distanceM > 0 && (
+                      <span className="text-xs font-medium text-slate-400 tabular-nums shrink-0 pt-1 whitespace-nowrap">
+                        {formatDistance(step.distanceM, lang)}
+                      </span>
+                    )}
+                  </li>
+                );
+              })}
             </ol>
+            {/* Subtle bottom scroll fade so clipped edge looks intentional */}
+            <div
+              aria-hidden="true"
+              className="pointer-events-none sticky bottom-0 h-5 -mt-3 bg-gradient-to-t from-white to-transparent"
+            />
           </div>
 
           {/* Specific Walkway Notes from traversed edges */}
           {edgeHighlights.length > 0 && (
-            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 space-y-1.5">
-              <p className="text-xs font-bold text-slate-700">
+            <div className="mt-4 rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-1.5">
+              <p className="text-xs font-semibold text-slate-700">
                 {t("หมายเหตุจุดสำคัญระหว่างทาง", "Notes Along the Way")}
               </p>
               <ul className="space-y-1.5">
@@ -652,13 +783,13 @@ export default function RoutePanel({
                     </span>
                     <span className="shrink-0 flex items-center gap-1">
                       {edge.is_covered && (
-                        <span className="px-1.5 py-0.5 rounded bg-sky-100 text-sky-800 text-[10px] font-bold whitespace-nowrap">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-700 text-[10px] font-medium whitespace-nowrap">
                           {t("มีหลังคา", "Covered")}
                         </span>
                       )}
                       {edge.is_indoor_passthrough && (
-                        <span className="px-1.5 py-0.5 rounded bg-violet-100 text-violet-800 text-[10px] font-bold whitespace-nowrap">
-                          {t("ผ่านชั้นล่างตึก", "Indoor passthrough")}
+                        <span className="px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-700 text-[10px] font-medium whitespace-nowrap">
+                          {t("ผ่านชั้นล่างตึก", "Indoor")}
                         </span>
                       )}
                     </span>
@@ -670,9 +801,9 @@ export default function RoutePanel({
 
           {/* Structured Departments inside Target Building */}
           {targetDepts.length > 0 && (
-            <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F172A]">
-                <Building2 className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
+            <div className="mt-4 rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
+                <Building2 className="w-3.5 h-3.5 text-teal-700 shrink-0" />
                 <span>
                   {t(
                     `แผนกและคลินิกภายในอาคารนี้ (${targetDepts.length})`,
@@ -687,7 +818,7 @@ export default function RoutePanel({
                     className="rounded-lg bg-white border border-slate-100 px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs"
                   >
                     <div className="min-w-0">
-                      <p className="font-semibold text-slate-800">
+                      <p className="font-medium text-slate-800">
                         {getDepartmentName(dept, lang)}
                       </p>
                       {dept.operating_hours && (
@@ -698,7 +829,7 @@ export default function RoutePanel({
                       )}
                     </div>
                     {dept.floor && (
-                      <span className="shrink-0 whitespace-nowrap px-2 py-0.5 rounded bg-teal-50 border border-teal-200 text-[11px] font-bold text-[#0F766E]">
+                      <span className="shrink-0 whitespace-nowrap px-2 py-0.5 rounded bg-slate-100 text-[11px] font-medium text-slate-700">
                         {translateFloor(dept.floor, lang)}
                       </span>
                     )}

@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import { api, extractApiError, type AuditLog } from "@/lib/api";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useAdminToast } from "@/components/providers/AdminToastProvider";
 
 function getActionBadgeClass(actionType: string): string {
   switch (actionType) {
@@ -73,18 +74,7 @@ export default function AdminHistoryPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [searchText, setSearchText] = useState("");
   const [selectedDate, setSelectedDate] = useState("");
-
-  const [toast, setToast] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
-
-  const showToast = useCallback((type: "success" | "error", text: string) => {
-    setToast({ type, text });
-    setTimeout(() => {
-      setToast((prev) => (prev?.text === text ? null : prev));
-    }, 4000);
-  }, []);
+  const { showToast } = useAdminToast();
 
   const fetchLogs = useCallback(async () => {
     setIsLoading(true);
@@ -131,23 +121,7 @@ export default function AdminHistoryPage() {
   };
 
   return (
-    <div className="h-full min-h-0 overflow-hidden bg-[#F8FAFC] pb-20 md:pb-8 flex flex-col">
-      {toast && (
-        <div
-          className={`fixed top-4 right-4 z-[900] max-w-sm rounded-2xl px-4 py-3 shadow-lg border flex items-center gap-2.5 text-sm font-semibold ${toast.type === "success"
-              ? "bg-white border-teal-200 text-[#0F766E]"
-              : "bg-rose-50 border-rose-200 text-[#BE123C]"
-            }`}
-        >
-          {toast.type === "success" ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-          ) : (
-            <ShieldAlert className="w-4 h-4 shrink-0" />
-          )}
-          <span>{toast.text}</span>
-        </div>
-      )}
-
+    <div className="h-full min-h-0 overflow-hidden bg-slate-50/70 pb-20 md:pb-8 flex flex-col">
       <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 flex-1 min-h-0 flex flex-col">
         {/* Header */}
         <div className="flex items-center justify-between gap-3 shrink-0">

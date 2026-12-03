@@ -580,7 +580,7 @@ export default function BuildingCard({
                 className="min-h-[44px] px-5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold inline-flex items-center gap-2 shadow-sm cursor-pointer whitespace-nowrap shrink-0"
               >
                 <Navigation className="w-4 h-4 shrink-0" />
-                <span>{t("ดูเส้นทาง / นำทาง", "Directions")}</span>
+                <span>{t("ดูเส้นทาง", "Directions")}</span>
               </button>
             </div>
           </div>

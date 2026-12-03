@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { api, type AdminMeResponse } from "@/lib/api";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { AdminToastProvider } from "@/components/providers/AdminToastProvider";
 import { useUnsavedChanges } from "@/components/providers/UnsavedChangesProvider";
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
@@ -279,7 +280,7 @@ export default function AdminLayout({
     ADMIN_NAV_ITEMS.find((item) => isActiveRoute(item)) ?? ADMIN_NAV_ITEMS[0];
 
   const renderSidebarLinks = (collapsed: boolean) => (
-    <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-1">
+    <nav className="flex-1 overflow-y-auto px-2.5 py-3 space-y-0.5">
       {ADMIN_NAV_ITEMS.map((item) => {
         const Icon = item.icon;
         const active = isActiveRoute(item);
@@ -289,12 +290,17 @@ export default function AdminLayout({
             href={item.href}
             onClick={(e) => handleGuardedNavigate(e, item.href)}
             title={collapsed ? item.label : undefined}
-            className={`min-h-[44px] px-3 rounded-xl flex items-center gap-3 text-sm font-semibold transition-colors ${active
-                ? "bg-[#0F766E] text-white shadow-xs"
-                : "text-slate-700 hover:bg-slate-100 hover:text-[#0F172A]"
+            className={`group min-h-[38px] px-2.5 rounded-lg flex items-center gap-2.5 text-sm transition-colors ${active
+                ? "bg-teal-50/90 text-teal-800 font-semibold"
+                : "text-slate-600 font-medium hover:bg-slate-100/80 hover:text-slate-900"
               } ${collapsed ? "justify-center px-0" : ""}`}
           >
-            <Icon className="w-4 h-4 shrink-0" />
+            <Icon
+              className={`w-4 h-4 shrink-0 ${active
+                  ? "text-teal-700"
+                  : "text-slate-400 group-hover:text-slate-600"
+                }`}
+            />
             {!collapsed && <span className="truncate">{item.label}</span>}
           </Link>
         );
@@ -303,14 +309,15 @@ export default function AdminLayout({
   );
 
   return (
-    <div className="h-dvh w-full flex flex-col md:flex-row overflow-hidden bg-[#F8FAFC]">
+    <AdminToastProvider>
+      <div className="h-dvh w-full flex flex-col md:flex-row overflow-hidden bg-slate-50/70">
       {/* Desktop Collapsible Sidebar (hidden when full-screen map mode is active) */}
       {!sidebarHidden && (
         <aside
-          className={`hidden md:flex shrink-0 h-full flex-col bg-white border-r border-slate-200 transition-all duration-200 ${sidebarCollapsed ? "w-[72px]" : "w-64"
+          className={`hidden md:flex shrink-0 h-full flex-col bg-white border-r border-slate-200/80 transition-all duration-200 ${sidebarCollapsed ? "w-[72px]" : "w-60"
             }`}
         >
-          <div className="shrink-0 h-16 px-3 border-b border-slate-200 flex items-center justify-between gap-2">
+          <div className="shrink-0 h-14 px-3 border-b border-slate-200/80 flex items-center justify-between gap-2">
             <Link
               href="/admin"
               onClick={(e) => handleGuardedNavigate(e, "/admin")}
@@ -364,16 +371,16 @@ export default function AdminLayout({
 
           {renderSidebarLinks(sidebarCollapsed)}
 
-          <div className="shrink-0 p-2.5 border-t border-slate-200 space-y-1.5">
+          <div className="shrink-0 p-2.5 border-t border-slate-200/80 space-y-1">
             <a
               href="/"
               target="_blank"
               rel="noopener noreferrer"
               title={sidebarCollapsed ? "เปิดหน้าผู้ใช้ทั่วไป (แท็บใหม่)" : undefined}
-              className={`min-h-[40px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-200 text-xs font-semibold text-slate-700 flex items-center gap-2.5 transition-colors ${sidebarCollapsed ? "justify-center px-0" : ""
+              className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors ${sidebarCollapsed ? "justify-center px-0" : ""
                 }`}
             >
-              <ExternalLink className="w-4 h-4 text-[#0F766E] shrink-0" />
+              <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
               {!sidebarCollapsed && <span>เปิดหน้าแผนที่ผู้ใช้</span>}
             </a>
 
@@ -381,7 +388,7 @@ export default function AdminLayout({
               type="button"
               onClick={handleLogoutClick}
               title={sidebarCollapsed ? "ออกจากระบบ" : undefined}
-              className={`w-full min-h-[40px] px-3 rounded-xl border border-rose-200 bg-[#FFE4E6]/60 hover:bg-[#FFE4E6] text-xs font-bold text-[#BE123C] flex items-center gap-2.5 transition-colors cursor-pointer ${sidebarCollapsed ? "justify-center px-0" : ""
+              className={`w-full min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer ${sidebarCollapsed ? "justify-center px-0" : ""
                 }`}
             >
               <LogOut className="w-4 h-4 shrink-0" />
@@ -456,20 +463,20 @@ export default function AdminLayout({
               </button>
             </div>
             {renderSidebarLinks(false)}
-            <div className="p-3 border-t border-slate-200 space-y-2">
+            <div className="p-2.5 border-t border-slate-200/80 space-y-1">
               <a
                 href="/"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-h-[42px] px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 flex items-center gap-2"
+                className="min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors"
               >
-                <ExternalLink className="w-4 h-4 text-[#0F766E]" />
+                <ExternalLink className="w-4 h-4 text-slate-400" />
                 <span>เปิดหน้าแผนที่ผู้ใช้</span>
               </a>
               <button
                 type="button"
                 onClick={handleLogoutClick}
-                className="w-full min-h-[42px] px-3 rounded-xl border border-rose-200 bg-[#FFE4E6]/70 text-xs font-bold text-[#BE123C] flex items-center gap-2 cursor-pointer"
+                className="w-full min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer"
               >
                 <LogOut className="w-4 h-4" />
                 <span>ออกจากระบบ</span>
@@ -498,9 +505,9 @@ export default function AdminLayout({
                 key={item.href}
                 href={item.href}
                 onClick={(e) => handleGuardedNavigate(e, item.href)}
-                className={`min-h-[50px] rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-bold transition-colors ${active
-                    ? "bg-[#CCFBF1] text-[#0F766E]"
-                    : "text-slate-600 hover:bg-slate-50"
+                className={`min-h-[48px] rounded-lg flex flex-col items-center justify-center gap-0.5 text-[11px] transition-colors ${active
+                    ? "bg-teal-50/90 text-teal-800 font-semibold"
+                    : "text-slate-500 font-medium hover:bg-slate-50"
                   }`}
               >
                 <Icon className="w-5 h-5" />
@@ -510,6 +517,7 @@ export default function AdminLayout({
           })}
         </nav>
       )}
-    </div>
+      </div>
+    </AdminToastProvider>
   );
 }

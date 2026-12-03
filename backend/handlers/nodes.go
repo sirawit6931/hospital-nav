@@ -224,9 +224,6 @@ func CreateNode(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	if rejectIfVersionLive(c, versionID) {
-		return
-	}
 
 	var req nodeRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -246,6 +243,13 @@ func CreateNode(c *gin.Context) {
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	// Allow creating buildings directly from Admin Directory even on LIVE version;
+	// keep walkway/routing graph nodes protected by Draft mode.
+	if !req.IsBuilding && nodeType != "building" {
+		if rejectIfVersionLive(c, versionID) {
+			return
+		}
 	}
 	validBuilding, err := validateBuildingNodeID(config.DB, versionID, req.BuildingNodeID, 0)
 	if err != nil {
@@ -391,13 +395,19 @@ func UpdateNode(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch existing node"})
 		return
 	}
-	if rejectIfVersionLive(c, before.VersionID) {
-		return
-	}
 	nodeType, err := normalizeNodeType(req.NodeType, req.IsBuilding)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
+	}
+	// Allow updating building directory info & photos directly on LIVE version when coordinates are unchanged;
+	// keep map-geometry edits (moving pins or editing walkway nodes) protected by Draft mode.
+	isGeometryMove := math.Abs(*req.Lat-before.Lat) > 1e-7 || math.Abs(*req.Lng-before.Lng) > 1e-7
+	isBuildingRecord := before.IsBuilding && nodeType == "building"
+	if !isBuildingRecord || isGeometryMove {
+		if rejectIfVersionLive(c, before.VersionID) {
+			return
+		}
 	}
 	validBuilding, err := validateBuildingNodeID(config.DB, before.VersionID, req.BuildingNodeID, uint(id))
 	if err != nil {
@@ -637,8 +647,12 @@ func DeleteNode(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to fetch node"})
 		return
 	}
-	if rejectIfVersionLive(c, before.VersionID) {
-		return
+	// Allow deleting buildings from Admin Directory even on LIVE version;
+	// keep walkway/routing graph nodes protected by Draft mode.
+	if !before.IsBuilding {
+		if rejectIfVersionLive(c, before.VersionID) {
+			return
+		}
 	}
 
 	err = config.DB.Transaction(func(tx *gorm.DB) error {

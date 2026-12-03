@@ -41,6 +41,7 @@ import {
   translateText,
   type TranslationLang,
 } from "@/lib/hospitalTranslations";
+import BuildingPhotoGalleryModal from "./BuildingPhotoGalleryModal";
 
 interface BuildingDetailViewProps {
   building: MapNode;
@@ -118,22 +119,6 @@ export default function BuildingDetailView({
   // Clamp activeIdx safely if image count changes
   const safeIdx =
     images.length > 0 ? Math.max(0, Math.min(activeIdx, images.length - 1)) : 0;
-
-  // Keyboard controls inside Fullscreen Lightbox
-  useEffect(() => {
-    if (!lightboxOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setLightboxOpen(false);
-      } else if (e.key === "ArrowRight" && images.length > 1) {
-        setActiveIdx((prev) => (prev + 1) % images.length);
-      } else if (e.key === "ArrowLeft" && images.length > 1) {
-        setActiveIdx((prev) => (prev - 1 + images.length) % images.length);
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [lightboxOpen, images.length]);
 
   const handlePrevImage = (e?: React.MouseEvent) => {
     e?.stopPropagation();
@@ -258,7 +243,7 @@ export default function BuildingDetailView({
           onTouchStart={handleTouchStart}
           onTouchEnd={handleTouchEnd}
         >
-          {/* Floating Translucent Back & Close Buttons */}
+          {/* Floating Icon-Only Back & Close Buttons */}
           <div className="absolute top-3 left-3 right-3 z-20 flex items-center justify-between pointer-events-none">
             {onBack ? (
               <button
@@ -266,9 +251,20 @@ export default function BuildingDetailView({
                 onClick={onBack}
                 aria-label={t("ย้อนกลับ", "Back")}
                 title={t("ย้อนกลับ", "Back")}
-                className="pointer-events-auto w-9 h-9 rounded-full bg-white/90 hover:bg-white backdrop-blur-md border border-black/[0.08] shadow-sm text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                className={`pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full bg-transparent border-0 shadow-none hover:scale-105 transition cursor-pointer ${
+                  images.length > 0
+                    ? "text-white hover:bg-black/20"
+                    : "text-slate-700 hover:bg-slate-200/70"
+                }`}
               >
-                <ChevronLeft className="w-5 h-5" />
+                <ChevronLeft
+                  strokeWidth={2.25}
+                  className={`w-5 h-5 ${
+                    images.length > 0
+                      ? "drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                      : ""
+                  }`}
+                />
               </button>
             ) : (
               <span />
@@ -279,14 +275,28 @@ export default function BuildingDetailView({
               onClick={onClose}
               aria-label={t("ปิดรายละเอียดอาคาร", "Close building details")}
               title={t("ปิด", "Close")}
-              className="pointer-events-auto w-9 h-9 rounded-full bg-white/90 hover:bg-white backdrop-blur-md border border-black/[0.08] shadow-sm text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+              className={`pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full bg-transparent border-0 shadow-none hover:scale-105 transition cursor-pointer ${
+                images.length > 0
+                  ? "text-white hover:bg-black/20"
+                  : "text-slate-700 hover:bg-slate-200/70"
+              }`}
             >
-              <X className="w-4 h-4" />
+              <X
+                strokeWidth={2.25}
+                className={`w-5 h-5 ${
+                  images.length > 0
+                    ? "drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                    : ""
+                }`}
+              />
             </button>
           </div>
 
           {images.length > 0 ? (
             <>
+              {/* Subtle top gradient scrim for icon legibility */}
+              <div className="absolute inset-x-0 top-0 h-16 pointer-events-none bg-gradient-to-b from-black/30 via-transparent to-transparent z-10" />
+
               {/* Hero Photo (click to open Fullscreen Lightbox) */}
               <button
                 type="button"
@@ -316,20 +326,45 @@ export default function BuildingDetailView({
                     type="button"
                     onClick={handlePrevImage}
                     aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                    className="absolute left-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-white/90 hover:bg-white backdrop-blur-md shadow-md text-slate-800 flex items-center justify-center transition-colors cursor-pointer"
+                    className="absolute left-2 top-1/2 -translate-y-1/2 z-20 w-9 h-9 flex items-center justify-center rounded-full bg-transparent border-0 shadow-none text-white hover:bg-black/20 hover:scale-105 transition cursor-pointer"
                   >
-                    <ChevronLeft className="w-4 h-4" />
+                    <ChevronLeft
+                      strokeWidth={2.25}
+                      className="w-5 h-5 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                    />
                   </button>
                   <button
                     type="button"
                     onClick={handleNextImage}
                     aria-label={t("รูปถัดไป", "Next photo")}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 z-20 w-8 h-8 rounded-full bg-white/90 hover:bg-white backdrop-blur-md shadow-md text-slate-800 flex items-center justify-center transition-colors cursor-pointer"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 z-20 w-9 h-9 flex items-center justify-center rounded-full bg-transparent border-0 shadow-none text-white hover:bg-black/20 hover:scale-105 transition cursor-pointer"
                   >
-                    <ChevronRight className="w-4 h-4" />
+                    <ChevronRight
+                      strokeWidth={2.25}
+                      className="w-5 h-5 drop-shadow-[0_1px_4px_rgba(0,0,0,0.85)]"
+                    />
                   </button>
                 </>
               )}
+
+              {/* Bottom-Left "ดูรูปทั้งหมด" Badge (Google Maps Style) */}
+              <button
+                type="button"
+                onClick={() => setLightboxOpen(true)}
+                aria-label={t(
+                  `ดูรูปทั้งหมด (${images.length})`,
+                  `See all photos (${images.length})`
+                )}
+                className="absolute bottom-2.5 left-3 z-20 px-2.5 py-1 rounded-full bg-slate-900/75 hover:bg-slate-900/90 backdrop-blur-xs text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+              >
+                <ImageIcon className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  {t(
+                    `ดูรูปทั้งหมด (${images.length})`,
+                    `See all photos (${images.length})`
+                  )}
+                </span>
+              </button>
 
               {/* Bottom-Right Image Counter & Expand Pill */}
               <div className="absolute bottom-2.5 right-3 z-20 flex items-center gap-1.5">
@@ -377,7 +412,10 @@ export default function BuildingDetailView({
               <button
                 key={`${building.id}-hero-thumb-${idx}`}
                 type="button"
-                onClick={() => setActiveIdx(idx)}
+                onClick={() => {
+                  setActiveIdx(idx);
+                  setLightboxOpen(true);
+                }}
                 aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
                 className={`relative w-16 h-12 rounded-xl overflow-hidden shrink-0 border-2 transition-all cursor-pointer ${
                   idx === safeIdx
@@ -451,7 +489,7 @@ export default function BuildingDetailView({
             >
               <Navigation className="w-4 h-4 shrink-0" />
               <span className="truncate">
-                {t("ดูเส้นทาง / นำทาง", "Start Navigation")}
+                {t("ดูเส้นทาง", "Directions")}
               </span>
             </button>
 
@@ -602,115 +640,15 @@ export default function BuildingDetailView({
         </div>
       </div>
 
-      {/* ================= 3. FULLSCREEN IMAGE LIGHTBOX ================= */}
-      {lightboxOpen && images.length > 0 && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={t(
-            `ภาพขนาดเต็ม ${buildingName}`,
-            `Fullscreen photo of ${buildingName}`
-          )}
-          className="fixed inset-0 z-[1500] bg-slate-950/95 backdrop-blur-md flex flex-col items-center justify-center p-4"
-          onClick={() => setLightboxOpen(false)}
-          onTouchStart={handleTouchStart}
-          onTouchEnd={handleTouchEnd}
-        >
-          {/* Top Bar */}
-          <div
-            className="fixed top-4 left-4 right-4 flex items-center justify-between gap-3 z-20"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="min-w-0 text-white">
-              <p className="font-heading text-sm sm:text-base font-bold truncate">
-                {buildingName}
-              </p>
-              {images.length > 1 && (
-                <p className="text-xs text-slate-300 tabular-nums">
-                  {t(
-                    `รูปที่ ${safeIdx + 1} จาก ${images.length}`,
-                    `Photo ${safeIdx + 1} of ${images.length}`
-                  )}
-                </p>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => setLightboxOpen(false)}
-              aria-label={t("ปิดภาพขนาดเต็ม", "Close fullscreen photo")}
-              className="w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
-            >
-              <X className="w-5 h-5" />
-            </button>
-          </div>
-
-          {/* Main Fullscreen Image */}
-          <div
-            className="relative max-w-4xl w-full max-h-[80dvh] flex items-center justify-center"
-            onClick={(e) => e.stopPropagation()}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={images[safeIdx]}
-              alt={t(
-                `${buildingName} ภาพเต็ม ${safeIdx + 1}`,
-                `${buildingName} fullscreen photo ${safeIdx + 1}`
-              )}
-              className="max-w-full max-h-[78dvh] rounded-2xl object-contain shadow-2xl"
-            />
-
-            {images.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  onClick={handlePrevImage}
-                  aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                  className="absolute left-2 sm:-left-14 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center transition-colors cursor-pointer"
-                >
-                  <ChevronLeft className="w-6 h-6" />
-                </button>
-                <button
-                  type="button"
-                  onClick={handleNextImage}
-                  aria-label={t("รูปถัดไป", "Next photo")}
-                  className="absolute right-2 sm:-right-14 top-1/2 -translate-y-1/2 w-11 h-11 rounded-full bg-white/15 hover:bg-white/30 text-white flex items-center justify-center transition-colors cursor-pointer"
-                >
-                  <ChevronRight className="w-6 h-6" />
-                </button>
-              </>
-            )}
-          </div>
-
-          {/* Bottom Thumbnail Dots / Strip */}
-          {images.length > 1 && (
-            <div
-              className="fixed bottom-5 left-1/2 -translate-x-1/2 flex items-center gap-2 px-3 py-2 rounded-2xl bg-white/10 backdrop-blur-md max-w-[90vw] overflow-x-auto no-scrollbar"
-              onClick={(e) => e.stopPropagation()}
-            >
-              {images.map((url, idx) => (
-                <button
-                  key={`lb-thumb-${idx}`}
-                  type="button"
-                  onClick={() => setActiveIdx(idx)}
-                  aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
-                  className={`w-12 h-9 rounded-lg overflow-hidden shrink-0 border-2 transition-all cursor-pointer ${
-                    idx === safeIdx
-                      ? "border-white scale-105"
-                      : "border-transparent opacity-55 hover:opacity-90"
-                  }`}
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={url}
-                    alt={t(`รูปที่ ${idx + 1}`, `Photo ${idx + 1}`)}
-                    className="w-full h-full object-cover"
-                  />
-                </button>
-              ))}
-            </div>
-          )}
-        </div>
-      )}
+      {/* ================= 3. GOOGLE MAPS PHOTO GALLERY PORTAL ================= */}
+      <BuildingPhotoGalleryModal
+        isOpen={lightboxOpen}
+        images={images}
+        activeIndex={safeIdx}
+        buildingName={buildingName}
+        onChangeIndex={setActiveIdx}
+        onClose={() => setLightboxOpen(false)}
+      />
     </>
   );
 }

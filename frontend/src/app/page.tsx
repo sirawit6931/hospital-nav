@@ -31,6 +31,7 @@ import {
   classifyBuilding,
   computeCompassHeadingFromOrientation,
   interpolateAlongPolyline,
+  smoothPathWithFillets,
   snapToPolyline,
   type FilterCategoryId,
   type FilterChipOption,
@@ -43,6 +44,11 @@ import {
   stopThaiNavigationSpeech,
 } from "@/lib/navigation";
 import { rankBuildingsByQuery } from "@/lib/search";
+import {
+  loadNavigationLandmarks,
+  nearbyHintText,
+  type NavigationLandmark,
+} from "@/lib/landmarks";
 import { LanguageProvider, useLanguage } from "@/contexts/LanguageContext";
 import {
   formatDistance,
@@ -172,13 +178,42 @@ function HomePageContent() {
   const [isMockWalking, setIsMockWalking] = useState(false);
   const [mockWalkProgress, setMockWalkProgress] = useState(0);
 
-  // Active Turn-by-Turn Navigation Mode (Google Maps style)
+  // Active Turn-by-Turn Navigation Mode (Google Maps style) + Separate Guided 3D Tour Mode
   const [isNavigating, setIsNavigating] = useState(false);
+  const [isGuidedTourMode, setIsGuidedTourMode] = useState(false);
+  const [tourSpeed, setTourSpeed] = useState<1 | 2 | 3>(1);
+  const [isPreviewingRoute, setIsPreviewingRoute] = useState(false);
+  const [landmarks, setLandmarks] = useState<NavigationLandmark[]>([]);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [isSimulatingWalk, setIsSimulatingWalk] = useState(false);
   const [recenterTrigger, setRecenterTrigger] = useState(0);
   const simDistanceRef = useRef<number>(0);
   const spokenKeysRef = useRef<Set<string>>(new Set());
+  const isGuidedTourModeRef = useRef<boolean>(false);
+  const tourSpeedRef = useRef<1 | 2 | 3>(1);
+  const preTourCoordsRef = useRef<[number, number] | null>(null);
+
+  useEffect(() => {
+    isGuidedTourModeRef.current = isGuidedTourMode;
+  }, [isGuidedTourMode]);
+
+  useEffect(() => {
+    tourSpeedRef.current = tourSpeed;
+  }, [tourSpeed]);
+
+  useEffect(() => {
+    let active = true;
+    loadNavigationLandmarks().then((list) => {
+      if (active) setLandmarks(list);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const effectiveIsPreviewingRoute =
+    isPreviewingRoute &&
+    Boolean(routeData?.path && routeData.path.length >= 2);
 
   // Imperative 60fps MapLibre pose controller & live refs (eliminates React re-render storm during navigation)
   const mapControllerRef = useRef<Public3DMapLiveController | null>(null);
@@ -261,10 +296,16 @@ function HomePageContent() {
         lang,
         routeData?.target_building
           ? getBuildingName(routeData.target_building, lang)
-          : undefined
+          : undefined,
+        landmarks
       ),
-    [routeData, lang]
+    [routeData, lang, landmarks]
   );
+
+  const navStepsRef = useRef(navSteps);
+  useEffect(() => {
+    navStepsRef.current = navSteps;
+  }, [navSteps]);
 
   const navProgress = useMemo(() => {
     if (!routeData?.path || routeData.path.length === 0 || navSteps.length === 0) {
@@ -277,6 +318,26 @@ function HomePageContent() {
       ARRIVAL_THRESHOLD_METERS
     );
   }, [rawOriginCoords, routeData, navSteps]);
+
+  const effectiveNearbyHeading =
+    navProgress?.currentSegmentBearingDeg ?? userHeadingDeg;
+
+  const nearbyHint = useMemo(() => {
+    if (!isNavigating || landmarks.length === 0) return null;
+    return nearbyHintText(
+      displayOriginCoords,
+      effectiveNearbyHeading,
+      landmarks,
+      lang,
+      70
+    );
+  }, [
+    isNavigating,
+    displayOriginCoords,
+    effectiveNearbyHeading,
+    landmarks,
+    lang,
+  ]);
 
   // 2. Real-time distance to destination building
   const distanceToTargetMeters = useMemo(() => {
@@ -371,6 +432,11 @@ function HomePageContent() {
   }, []);
 
   const applyLiveGpsPosition = useCallback((pos: GeolocationPosition) => {
+    // Do not let live GPS teleport the 3D avatar during Guided 3D Tour
+    if (isGuidedTourModeRef.current) {
+      return;
+    }
+
     const rawLat = pos.coords.latitude;
     const rawLng = pos.coords.longitude;
     const accuracy =
@@ -983,7 +1049,8 @@ function HomePageContent() {
       setHasArrivedCurrentTarget(true);
       setIsMockWalking(false);
       setIsSimulatingWalk(false);
-      if (dismissedArrivalKeyRef.current !== arrivalKey) {
+      // In Guided 3D Tour mode, show the Replay / Start Real Navigation bar instead of the real ArrivalModal
+      if (!isGuidedTourMode && dismissedArrivalKeyRef.current !== arrivalKey) {
         setShowArrivalModal(true);
       }
     } else {
@@ -993,7 +1060,7 @@ function HomePageContent() {
         dismissedArrivalKeyRef.current = null;
       }
     }
-  }, [distanceToTargetMeters, targetBuilding]);
+  }, [distanceToTargetMeters, targetBuilding, isGuidedTourMode]);
 
   // Mock GPS Auto-Walk Playback along active Polyline
   useEffect(() => {
@@ -1018,22 +1085,74 @@ function HomePageContent() {
     return () => clearInterval(timer);
   }, [mockGpsEnabled, isMockWalking, routeData]);
 
-  // Active Navigation: Silky 60fps requestAnimationFrame Simulate Walk (1.4 m/s)
-  // Drives MapLibre marker & camera directly via mapControllerRef (0 React re-renders per frame);
-  // Throttles React UI state (ETA / remaining meters / turns) to >= 1m change or >= 300ms.
+  // Guided 3D Walkthrough: Silky 60fps requestAnimationFrame (4.0 m/s base * 1x/2x/3x, slows down 5-8m before turns)
+  // Drives MapLibre 3D avatar & 58° follow camera directly via mapControllerRef (0 React setState per frame);
+  // Commits React UI state ONLY when active step changes or distance moves >= 1.5m.
   useEffect(() => {
     if (!isNavigating || !isSimulatingWalk || !routeData?.path || routeData.path.length < 2) {
       return;
     }
     const path = routeData.path;
+    const smoothedPath = smoothPathWithFillets(path, 3.0, 6);
     const totalDistM = Math.max(1, routeData.total_distance_m ?? 1);
-    const speedMps = 1.4; // realistic walking speed (m/s)
+    const baseSpeedMps = 4.0;
+
+    // Precompute cumulative distances on the corner-filleted path for exact O(N) look-ahead sampling
+    const smoothCumDists: number[] = [0];
+    for (let i = 1; i < smoothedPath.length; i++) {
+      smoothCumDists.push(
+        smoothCumDists[i - 1] +
+          calculateDistanceMeters(
+            smoothedPath[i - 1][0],
+            smoothedPath[i - 1][1],
+            smoothedPath[i][0],
+            smoothedPath[i][1]
+          )
+      );
+    }
+    const smoothTotalDistM = Math.max(
+      1,
+      smoothCumDists[smoothCumDists.length - 1] || totalDistM
+    );
+
+    const sampleSmoothedAtDist = (distM: number): [number, number] => {
+      if (smoothedPath.length === 0) return path[0];
+      if (smoothedPath.length === 1 || distM <= 0) return smoothedPath[0];
+      if (distM >= smoothTotalDistM) {
+        return smoothedPath[smoothedPath.length - 1];
+      }
+      for (let i = 0; i < smoothCumDists.length - 1; i++) {
+        const d0 = smoothCumDists[i];
+        const d1 = smoothCumDists[i + 1];
+        if (distM <= d1) {
+          const span = d1 - d0;
+          const frac = span > 1e-6 ? (distM - d0) / span : 0;
+          return [
+            smoothedPath[i][0] +
+              (smoothedPath[i + 1][0] - smoothedPath[i][0]) * frac,
+            smoothedPath[i][1] +
+              (smoothedPath[i + 1][1] - smoothedPath[i][1]) * frac,
+          ];
+        }
+      }
+      return smoothedPath[smoothedPath.length - 1];
+    };
 
     let rafId = 0;
     let lastFrameAt = performance.now();
-    let lastUiCommitAt = 0;
-    let lastCommittedMeter = Math.floor(simDistanceRef.current);
+    let lastUiCommitAt = lastFrameAt;
+    let lastUiCommitDist = simDistanceRef.current;
+    let lastCommittedStepIdx = -1;
     let cancelled = false;
+
+    const getStepIndexAtDist = (distM: number): number => {
+      const steps = navStepsRef.current;
+      if (steps.length === 0) return 0;
+      for (let s = 0; s < steps.length - 1; s++) {
+        if (distM < steps[s].turnDistanceM - 2) return s;
+      }
+      return steps.length - 1;
+    };
 
     const tick = (now: number) => {
       if (cancelled) return;
@@ -1041,9 +1160,26 @@ function HomePageContent() {
       lastFrameAt = now;
 
       const prevDist = simDistanceRef.current;
-      const nextDist = Math.min(totalDistM, prevDist + speedMps * dtSec);
-      const prevCoord = interpolateAlongPolyline(path, prevDist / totalDistM);
-      const nextCoord = interpolateAlongPolyline(path, nextDist / totalDistM);
+      // Slow down slightly when approaching a turn (within 8m) so the user clearly sees the junction
+      let turnSlowdown = 1.0;
+      const steps = navStepsRef.current;
+      for (let s = 1; s < steps.length; s++) {
+        const st = steps[s];
+        if (st.direction === "left" || st.direction === "right") {
+          const distToTurn = st.startDistanceM - prevDist;
+          if (distToTurn > 0 && distToTurn <= 8) {
+            turnSlowdown = 0.45;
+            break;
+          }
+        }
+      }
+
+      const effectiveSpeedMps = baseSpeedMps * tourSpeedRef.current * turnSlowdown;
+      const nextDist = Math.min(totalDistM, prevDist + effectiveSpeedMps * dtSec);
+      const prevSmoothDist = (prevDist / totalDistM) * smoothTotalDistM;
+      const nextSmoothDist = (nextDist / totalDistM) * smoothTotalDistM;
+      const prevCoord = sampleSmoothedAtDist(prevSmoothDist);
+      const nextCoord = sampleSmoothedAtDist(nextSmoothDist);
       simDistanceRef.current = nextDist;
 
       if (nextCoord) {
@@ -1067,22 +1203,49 @@ function HomePageContent() {
           }
         }
 
-        // 1. Direct 60fps imperative MapLibre marker + jumpTo camera update (ZERO React setState!)
+        // Look-ahead bearing (~10m ahead along smoothed path) so the game chase-cam sweeps into corners early
+        const aheadCoord = sampleSmoothedAtDist(
+          Math.min(smoothTotalDistM, nextSmoothDist + 10)
+        );
+        let cameraBearing = heading;
+        if (
+          calculateDistanceMeters(
+            nextCoord[0],
+            nextCoord[1],
+            aheadCoord[0],
+            aheadCoord[1]
+          ) >= 0.5
+        ) {
+          cameraBearing = calculateBearing(
+            nextCoord[0],
+            nextCoord[1],
+            aheadCoord[0],
+            aheadCoord[1]
+          );
+        }
+        const turnDelta = ((cameraBearing - heading + 540) % 360) - 180;
+        const turnLeanDeg = Math.max(-9, Math.min(9, turnDelta * 0.22));
+
+        // 1. Direct 60fps imperative MapLibre 3D avatar + critically-damped chase-cam jumpTo update (ZERO React setState!)
         mapControllerRef.current?.updateLivePose(nextCoord, heading, {
           followCamera: followUserRef.current,
           useJumpTo: true,
+          dtSec,
+          cameraBearing,
+          turnLeanDeg,
         });
 
-        // 2. Throttle React UI text updates (distance / ETA / next turn / voice) to >= 1m OR >= 300ms
-        const currentMeter = Math.floor(nextDist);
+        // 2. Commit React UI state ONLY on step transition, >= 3m + >= 300ms elapsed, or arrival
+        const curStepIdx = getStepIndexAtDist(nextDist);
         const arrived = nextDist >= totalDistM;
         if (
           arrived ||
-          (currentMeter !== lastCommittedMeter && now - lastUiCommitAt >= 300) ||
-          now - lastUiCommitAt >= 500
+          curStepIdx !== lastCommittedStepIdx ||
+          (now - lastUiCommitAt >= 300 && Math.abs(nextDist - lastUiCommitDist) >= 3.0)
         ) {
-          lastCommittedMeter = currentMeter;
+          lastCommittedStepIdx = curStepIdx;
           lastUiCommitAt = now;
+          lastUiCommitDist = nextDist;
           setUserGpsCoords(nextCoord);
           setUserHeadingDeg(heading);
         }
@@ -1103,9 +1266,17 @@ function HomePageContent() {
     };
   }, [isNavigating, isSimulatingWalk, routeData]);
 
-  // Active Navigation: Voice Guidance (speaks once per approaching turn <= 15m & on arrival in TH / EN)
+  // Active Navigation / Guided Tour Voice Guidance (auto-suppressed at 3x tour speed; cancels prior speech before speaking)
   useEffect(() => {
-    if (!isNavigating || !voiceEnabled || !navProgress || !routeData) return;
+    if (
+      !isNavigating ||
+      !voiceEnabled ||
+      (isGuidedTourMode && tourSpeed === 3) ||
+      !navProgress ||
+      !routeData
+    ) {
+      return;
+    }
 
     const routeKey = `${routeData.target_building.id}-${routeData.path.length}-${Math.round(
       routeData.total_distance_m
@@ -1148,7 +1319,7 @@ function HomePageContent() {
         );
       }
     }
-  }, [isNavigating, voiceEnabled, navProgress, routeData, lang]);
+  }, [isNavigating, isGuidedTourMode, tourSpeed, voiceEnabled, navProgress, routeData, lang]);
 
   // Cleanup voice synthesis on unmount
   useEffect(() => {
@@ -1157,12 +1328,40 @@ function HomePageContent() {
     };
   }, []);
 
+  const beginActiveNavigation = useCallback(() => {
+    setIsPreviewingRoute(false);
+    setIsGuidedTourMode(false);
+    setIsSimulatingWalk(false);
+    if (!routeData || !targetBuilding) return;
+
+    setFollowUser(true);
+    setHeadingUpMode(true);
+    setIsNavigating(true);
+
+    const firstInstruction =
+      navSteps[0]?.instruction ||
+      t("เดินตรงไปตามเส้นทาง", "Continue straight along the route");
+    const targetDisplayName = getBuildingName(routeData.target_building, lang);
+    const startKey = `${routeData.target_building.id}-start`;
+    spokenKeysRef.current.add(startKey);
+    speakNavigation(
+      lang === "en"
+        ? `Starting navigation to ${targetDisplayName}. ${firstInstruction}`
+        : `เริ่มนำทางไปยัง ${targetDisplayName} ${firstInstruction}`,
+      voiceEnabled,
+      lang
+    );
+  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t]);
+
+  // Primary "Start Navigation" — enters Real GPS Navigation immediately (directional arrow, clean HUD)
   const handleStartNavigation = useCallback(() => {
     if (!routeData || !targetBuilding) return;
     requestCompassPermission();
     dismissedArrivalKeyRef.current = null;
     setShowArrivalModal(false);
     setHasArrivedCurrentTarget(false);
+    setIsPreviewingRoute(false);
+    setIsGuidedTourMode(false);
     setIsMockWalking(false);
     setIsSimulatingWalk(false);
     setMockGpsEnabled(false);
@@ -1207,7 +1406,160 @@ function HomePageContent() {
     requestCompassPermission,
   ]);
 
+  // Secondary "3D Guided Tour" — separate walkthrough mode with 3D standing avatar, speed control, and step skipping
+  const handleStartGuidedTour = useCallback(() => {
+    if (!routeData || !targetBuilding || routeData.path.length < 2) return;
+    preTourCoordsRef.current = liveCoordsRef.current;
+    dismissedArrivalKeyRef.current = null;
+    setShowArrivalModal(false);
+    setHasArrivedCurrentTarget(false);
+    setIsPreviewingRoute(false);
+    setIsMockWalking(false);
+    setMockGpsEnabled(false);
+    spokenKeysRef.current.clear();
+
+    const startPt = routeData.path[0];
+    const nextPt = routeData.path[1];
+    const initialBearing = calculateBearing(
+      startPt[0],
+      startPt[1],
+      nextPt[0],
+      nextPt[1]
+    );
+
+    simDistanceRef.current = 0;
+    liveCoordsRef.current = startPt;
+    liveHeadingRef.current = initialBearing;
+    setOriginMode("gps");
+    setOriginBuildingId(null);
+    setUserGpsCoords(startPt);
+    setUserHeadingDeg(initialBearing);
+
+    setTourSpeed(1);
+    setIsGuidedTourMode(true);
+    setIsSimulatingWalk(true);
+    setPanelView("route");
+    setSheetDetent("peek");
+    setFollowUser(true);
+    setHeadingUpMode(true);
+    setIsNavigating(true);
+
+    const firstInstruction =
+      navSteps[0]?.instruction ||
+      t("เดินตรงไปตามเส้นทาง", "Continue straight along the route");
+    const targetDisplayName = getBuildingName(routeData.target_building, lang);
+    speakNavigation(
+      lang === "en"
+        ? `3D guided tour to ${targetDisplayName}. ${firstInstruction}`
+        : `จำลองเส้นทางไปยัง ${targetDisplayName} ${firstInstruction}`,
+      voiceEnabled,
+      lang
+    );
+  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t]);
+
+  const handleSwitchToRealNavigation = useCallback(() => {
+    if (!routeData || !targetBuilding) return;
+    requestCompassPermission();
+    stopThaiNavigationSpeech();
+    spokenKeysRef.current.clear();
+
+    const restored = preTourCoordsRef.current;
+    preTourCoordsRef.current = null;
+    if (restored) {
+      liveCoordsRef.current = restored;
+      setUserGpsCoords(restored);
+    }
+
+    setIsGuidedTourMode(false);
+    setIsSimulatingWalk(false);
+    setIsPreviewingRoute(false);
+    setFollowUser(true);
+    setHeadingUpMode(true);
+    setIsNavigating(true);
+
+    const firstInstruction =
+      navSteps[0]?.instruction ||
+      t("เดินตรงไปตามเส้นทาง", "Continue straight along the route");
+    const targetDisplayName = getBuildingName(routeData.target_building, lang);
+    speakNavigation(
+      lang === "en"
+        ? `Starting real navigation to ${targetDisplayName}. ${firstInstruction}`
+        : `เริ่มนำทางจริงไปยัง ${targetDisplayName} ${firstInstruction}`,
+      voiceEnabled,
+      lang
+    );
+  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, requestCompassPermission]);
+
+  const handleChangeTourSpeed = useCallback((nextSpeed: 1 | 2 | 3) => {
+    setTourSpeed(nextSpeed);
+    if (nextSpeed === 3) {
+      stopThaiNavigationSpeech();
+    }
+  }, []);
+
+  const jumpTourToStep = useCallback(
+    (targetStepIndex: number) => {
+      if (!routeData?.path || routeData.path.length < 2 || navSteps.length === 0) {
+        return;
+      }
+      const clampedIdx = Math.max(0, Math.min(navSteps.length - 1, targetStepIndex));
+      const step = navSteps[clampedIdx];
+      const totalDistM = Math.max(1, routeData.total_distance_m ?? 1);
+      const targetDist = Math.min(totalDistM, Math.max(0, step.startDistanceM));
+
+      simDistanceRef.current = targetDist;
+      const coord =
+        interpolateAlongPolyline(routeData.path, targetDist / totalDistM) ??
+        step.point;
+      const heading = step.bearingDeg;
+
+      liveCoordsRef.current = coord;
+      liveHeadingRef.current = heading;
+      setUserGpsCoords(coord);
+      setUserHeadingDeg(heading);
+      setFollowUser(true);
+
+      mapControllerRef.current?.updateLivePose(coord, heading, {
+        followCamera: true,
+        useJumpTo: false,
+      });
+
+      if (clampedIdx >= navSteps.length - 1) {
+        setIsSimulatingWalk(false);
+      }
+
+      if (voiceEnabled && tourSpeedRef.current < 3) {
+        speakNavigation(step.instruction, true, lang);
+      }
+    },
+    [routeData, navSteps, voiceEnabled, lang]
+  );
+
+  const handleTourPrevStep = useCallback(() => {
+    const cur = navProgressRef.current?.activeStepIndex ?? 0;
+    jumpTourToStep(cur - 1);
+  }, [jumpTourToStep]);
+
+  const handleTourNextStep = useCallback(() => {
+    const cur = navProgressRef.current?.activeStepIndex ?? 0;
+    jumpTourToStep(cur + 1);
+  }, [jumpTourToStep]);
+
+  const handleTourReplay = useCallback(() => {
+    spokenKeysRef.current.clear();
+    jumpTourToStep(0);
+    setIsSimulatingWalk(true);
+  }, [jumpTourToStep]);
+
   const handleEndNavigation = useCallback(() => {
+    if (isGuidedTourModeRef.current && preTourCoordsRef.current) {
+      const restored = preTourCoordsRef.current;
+      preTourCoordsRef.current = null;
+      liveCoordsRef.current = restored;
+      setUserGpsCoords(restored);
+    }
+    setIsPreviewingRoute(false);
+    setIsGuidedTourMode(false);
     setIsNavigating(false);
     setIsSimulatingWalk(false);
     setFollowUser(false);
@@ -1780,10 +2132,11 @@ function HomePageContent() {
       }
     },
     onStartNavigation: handleStartNavigation,
+    onStartGuidedTour: handleStartGuidedTour,
     onEndNavigation: handleEndNavigation,
   };
 
-  const hasLeftPanelOpen = !isNavigating && panelView !== "none";
+  const hasLeftPanelOpen = !isNavigating && !effectiveIsPreviewingRoute && panelView !== "none";
 
   const mapBuildings = useMemo(
     () => (allBuildings.length > 0 ? allBuildings : buildings),
@@ -1819,7 +2172,18 @@ function HomePageContent() {
     targetBuilding,
     routeData,
     isNavigating,
+    isGuidedTourMode,
+    tourSpeed,
+    totalStepsCount: navSteps.length,
+    isPreviewingRoute: effectiveIsPreviewingRoute,
+    onPreviewFinished: beginActiveNavigation,
     navProgress,
+    nearbyHint,
+    onChangeTourSpeed: handleChangeTourSpeed,
+    onTourPrevStep: handleTourPrevStep,
+    onTourNextStep: handleTourNextStep,
+    onTourReplay: handleTourReplay,
+    onSwitchToRealNavigation: handleSwitchToRealNavigation,
     voiceEnabled,
     isSimulatingWalk,
     recenterTrigger,
@@ -2045,7 +2409,7 @@ function HomePageContent() {
       <main className="fixed inset-0 z-0">{activeMapElement}</main>
 
       {/* ================= LAYER 1: FLOATING SEARCH BAR + QUICK POI CHIPS ================= */}
-      {!isNavigating && (
+      {!isNavigating && !effectiveIsPreviewingRoute && (
         <div className="fixed top-3 left-3 right-3 md:top-3.5 md:left-4 md:right-[124px] z-[510] pointer-events-none space-y-2">
           {previewVersionId && (
             <div className="pointer-events-auto max-w-[380px] rounded-xl bg-amber-500 text-white px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-bold shadow-md">
@@ -2101,9 +2465,9 @@ function HomePageContent() {
       )}
 
       {/* ================= LAYER 2: DESKTOP FLOATING SIDE CARD (Apple / Google Maps style) ================= */}
-      {!isNavigating && panelView !== "none" && (
+      {!isNavigating && !effectiveIsPreviewingRoute && panelView !== "none" && (
         <aside className="hidden md:flex fixed top-[72px] left-4 bottom-4 z-[500] w-[380px] flex-col pointer-events-none">
-          <div className="pointer-events-auto rounded-[20px] bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_8px_32px_rgba(15,23,42,0.14)] flex flex-col max-h-full overflow-hidden">
+          <div className="pointer-events-auto rounded-[20px] bg-white/98 border border-black/[0.08] shadow-[0_8px_32px_rgba(15,23,42,0.14)] flex flex-col max-h-full overflow-hidden">
             {/* Clean Floating Card Header (omitted in "detail" view because BuildingDetailView has Google Maps edge-to-edge hero image with floating Back/Close buttons) */}
             {panelView !== "detail" && (
               <div className="shrink-0 px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
@@ -2154,7 +2518,7 @@ function HomePageContent() {
       )}
 
       {/* ================= LAYER 3: MOBILE 3-DETENT DRAGGABLE BOTTOM SHEET ================= */}
-      {!isNavigating && (
+      {!isNavigating && !effectiveIsPreviewingRoute && (
         <MobileBottomSheet
           detent={sheetDetent}
           onChangeDetent={(next) => {

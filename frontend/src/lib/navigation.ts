@@ -1,5 +1,10 @@
 import type { RouteResponse } from "./api";
 import { calculateBearing, calculateDistanceMeters } from "./hospital";
+import {
+  findNearbyLandmark,
+  formatLandmarkWithColor,
+  type NavigationLandmark,
+} from "./landmarks";
 
 export type NavDirectionKind = "straight" | "left" | "right" | "arrive";
 
@@ -30,28 +35,6 @@ export interface ActiveNavigationProgress {
   nextStep: NavigationStep | null;
   distanceToNextTurnM: number;
   hasArrived: boolean;
-}
-
-function bearingToThaiCardinal(bearing: number): string {
-  if (bearing >= 337.5 || bearing < 22.5) return "ทิศเหนือ";
-  if (bearing < 67.5) return "ทิศตะวันออกเฉียงเหนือ";
-  if (bearing < 112.5) return "ทิศตะวันออก";
-  if (bearing < 157.5) return "ทิศตะวันออกเฉียงใต้";
-  if (bearing < 202.5) return "ทิศใต้";
-  if (bearing < 247.5) return "ทิศตะวันตกเฉียงใต้";
-  if (bearing < 292.5) return "ทิศตะวันตก";
-  return "ทิศตะวันตกเฉียงเหนือ";
-}
-
-function bearingToEnglishCardinal(bearing: number): string {
-  if (bearing >= 337.5 || bearing < 22.5) return "north";
-  if (bearing < 67.5) return "northeast";
-  if (bearing < 112.5) return "east";
-  if (bearing < 157.5) return "southeast";
-  if (bearing < 202.5) return "south";
-  if (bearing < 247.5) return "southwest";
-  if (bearing < 292.5) return "west";
-  return "northwest";
 }
 
 export type NavigationLang = "th" | "en";
@@ -93,7 +76,8 @@ export function computeCumulativeDistances(
 export function buildActiveNavigationSteps(
   route: RouteResponse | null,
   lang: NavigationLang = "th",
-  targetNameOverride?: string
+  targetNameOverride?: string,
+  landmarks?: NavigationLandmark[]
 ): NavigationStep[] {
   const pts = route?.path ?? [];
   const isEn = lang === "en";
@@ -176,6 +160,7 @@ export function buildActiveNavigationSteps(
   }
 
   const steps: NavigationStep[] = [];
+  let lastLandmarkId: string | null = null;
   for (let m = 0; m < maneuvers.length; m++) {
     const curr = maneuvers[m];
     const nextDist =
@@ -184,32 +169,51 @@ export function buildActiveNavigationSteps(
     let title: string;
     let instruction: string;
     if (isEn) {
-      const cardinal = bearingToEnglishCardinal(curr.bearingAfter);
       title = "Continue straight";
-      instruction = `Walk straight heading ${cardinal}`;
+      instruction = "Continue straight along the walkway";
       if (curr.direction === "left") {
         title = "Turn left";
-        instruction = `Turn left, heading ${cardinal}`;
+        instruction = "Turn left";
       } else if (curr.direction === "right") {
         title = "Turn right";
-        instruction = `Turn right, heading ${cardinal}`;
+        instruction = "Turn right";
       } else if (m === 0) {
         title = "Head straight ahead";
-        instruction = `Head ${cardinal} along the hospital walkway`;
+        instruction = "Walk straight ahead along the walkway";
       }
     } else {
-      const cardinal = bearingToThaiCardinal(curr.bearingAfter);
       title = "เดินตรงไปตามทางเดิน";
-      instruction = `เดินตรงไปทาง${cardinal}`;
+      instruction = "เดินตรงไปตามทางเดิน";
       if (curr.direction === "left") {
         title = "เลี้ยวซ้าย";
-        instruction = `เลี้ยวซ้าย มุ่งหน้าไปทาง${cardinal}`;
+        instruction = "เลี้ยวซ้าย";
       } else if (curr.direction === "right") {
         title = "เลี้ยวขวา";
-        instruction = `เลี้ยวขวา มุ่งหน้าไปทาง${cardinal}`;
+        instruction = "เลี้ยวขวา";
       } else if (m === 0) {
         title = "เดินตรงไปข้างหน้า";
-        instruction = `มุ่งหน้าไปทาง${cardinal} ตามทางเดินในโรงพยาบาล`;
+        instruction = "เดินตรงไปตามทางเดิน";
+      }
+    }
+
+    // Append nearby building landmark (name + wall color) at turn points without repeating the previous landmark
+    if (
+      landmarks &&
+      landmarks.length > 0 &&
+      (curr.direction === "left" || curr.direction === "right")
+    ) {
+      const lm = findNearbyLandmark(
+        pts[curr.ptIndex],
+        landmarks,
+        lastLandmarkId,
+        40
+      );
+      if (lm) {
+        lastLandmarkId = lm.id;
+        const phrase = formatLandmarkWithColor(lm, isEn ? "en" : "th");
+        instruction = isEn
+          ? `${instruction} near ${phrase}`
+          : `${instruction} ใกล้${phrase}`;
       }
     }
 

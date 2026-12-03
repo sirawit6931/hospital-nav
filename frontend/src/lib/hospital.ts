@@ -554,11 +554,147 @@ export function buildDirectionalUserMarkerHTML(
           stroke="#FFFFFF"
           stroke-width="3"
           stroke-linejoin="round"
-          style="filter:drop-shadow(0 2px 5px rgba(15,23,42,0.45));"
         />
         <!-- Center anchor dot -->
         <circle cx="32" cy="32" r="2.8" fill="#FFFFFF" />
       </svg>
+    </div>
+  `;
+}
+
+/**
+ * Pre-processes a [lat, lng][] polyline by replacing sharp corners (>= 12 deg)
+ * with smooth quadratic Bezier fillets of `filletRadiusM` meters so 3D characters
+ * and route ribbons glide naturally around 90-degree turns instead of snapping.
+ */
+export function smoothPathWithFillets(
+  path: [number, number][],
+  filletRadiusM = 3.0,
+  arcSegments = 6
+): [number, number][] {
+  if (path.length < 3 || filletRadiusM <= 0) return path;
+
+  const out: [number, number][] = [path[0]];
+
+  for (let i = 1; i < path.length - 1; i++) {
+    const prev = path[i - 1];
+    const curr = path[i];
+    const next = path[i + 1];
+
+    const lenIn = calculateDistanceMeters(prev[0], prev[1], curr[0], curr[1]);
+    const lenOut = calculateDistanceMeters(curr[0], curr[1], next[0], next[1]);
+
+    if (lenIn < 1.2 || lenOut < 1.2) {
+      out.push(curr);
+      continue;
+    }
+
+    const inBearing = calculateBearing(prev[0], prev[1], curr[0], curr[1]);
+    const outBearing = calculateBearing(curr[0], curr[1], next[0], next[1]);
+    const turnDelta = Math.abs(((outBearing - inBearing + 540) % 360) - 180);
+
+    if (turnDelta < 12) {
+      out.push(curr);
+      continue;
+    }
+
+    const radius = Math.min(filletRadiusM, lenIn * 0.42, lenOut * 0.42);
+    const tIn = radius / lenIn;
+    const tOut = radius / lenOut;
+
+    const pA: [number, number] = [
+      curr[0] + (prev[0] - curr[0]) * tIn,
+      curr[1] + (prev[1] - curr[1]) * tIn,
+    ];
+    const pB: [number, number] = [
+      curr[0] + (next[0] - curr[0]) * tOut,
+      curr[1] + (next[1] - curr[1]) * tOut,
+    ];
+
+    for (let s = 0; s <= arcSegments; s++) {
+      const t = s / arcSegments;
+      const omt = 1 - t;
+      const lat = omt * omt * pA[0] + 2 * omt * t * curr[0] + t * t * pB[0];
+      const lng = omt * omt * pA[1] + 2 * omt * t * curr[1] + t * t * pB[1];
+      out.push([lat, lng]);
+    }
+  }
+
+  out.push(path[path.length - 1]);
+  return out;
+}
+
+/**
+ * Renders an upright 3D-shaded walking character SVG for the Guided 3D Walkthrough / Simulation mode.
+ * Wrapped inside `.walking-person-scale-root` (transform-origin: bottom center) so world-scale zoom
+ * transforms never conflict with MapLibre's outer marker positioning transform.
+ */
+export function build3DWalkingPersonMarkerHTML(isPaused = false): string {
+  const bobClass = isPaused ? "" : "avatar-3d-bob";
+  const legLeftClass = isPaused ? "" : "avatar-3d-leg-l";
+  const legRightClass = isPaused ? "" : "avatar-3d-leg-r";
+  const armLeftClass = isPaused ? "" : "avatar-3d-arm-l";
+  const armRightClass = isPaused ? "" : "avatar-3d-arm-r";
+
+  return `
+    <div style="width:64px;height:72px;display:flex;align-items:flex-end;justify-content:center;pointer-events:none;">
+      <div class="walking-person-scale-root" style="width:64px;height:72px;display:flex;align-items:flex-end;justify-content:center;transform-origin:bottom center;will-change:transform;">
+        <div class="walking-person-lean-root" style="width:64px;height:72px;display:flex;align-items:flex-end;justify-content:center;transform-origin:bottom center;transition:transform 140ms ease-out;will-change:transform;">
+          <svg width="64" height="72" viewBox="0 0 60 68" fill="none" xmlns="http://www.w3.org/2000/svg" style="overflow:visible;">
+            <defs>
+              <linearGradient id="avatar-shirt-3d" x1="20" y1="22" x2="40" y2="44" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#14B8A6" />
+                <stop offset="55%" stop-color="#0F766E" />
+                <stop offset="100%" stop-color="#115E59" />
+              </linearGradient>
+              <linearGradient id="avatar-head-3d" x1="24" y1="8" x2="36" y2="22" gradientUnits="userSpaceOnUse">
+                <stop offset="0%" stop-color="#FDE68A" />
+                <stop offset="100%" stop-color="#F59E0B" />
+              </linearGradient>
+              <radialGradient id="avatar-ground-glow" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#14B8A6" stop-opacity="0.55" />
+                <stop offset="65%" stop-color="#0EA5E9" stop-opacity="0.22" />
+                <stop offset="100%" stop-color="#0F766E" stop-opacity="0" />
+              </radialGradient>
+            </defs>
+            <!-- Grounded glowing ring & crisp 3D contact shadow under feet -->
+            <ellipse cx="30" cy="61" rx="22" ry="8.5" fill="url(#avatar-ground-glow)" />
+            <ellipse cx="30" cy="61" rx="14.5" ry="5.5" stroke="#5EEAD4" stroke-opacity="0.7" stroke-width="1.3" fill="none" />
+            <ellipse cx="30" cy="61" rx="10.5" ry="4.2" fill="rgba(15,23,42,0.42)" />
+            <!-- Standing 3D Character Group -->
+            <g class="${bobClass}">
+              <!-- Left Leg -->
+              <g class="${legLeftClass}">
+                <rect x="23" y="40" width="6" height="17" rx="3" fill="#1E293B" stroke="#FFFFFF" stroke-width="1.3" />
+                <ellipse cx="26" cy="57.5" rx="4.2" ry="2.4" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.1" />
+              </g>
+              <!-- Right Leg -->
+              <g class="${legRightClass}">
+                <rect x="31" y="40" width="6" height="17" rx="3" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.3" />
+                <ellipse cx="34" cy="57.5" rx="4.2" ry="2.4" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.1" />
+              </g>
+              <!-- Left Arm -->
+              <g class="${armLeftClass}">
+                <rect x="16.5" y="25" width="5.5" height="14.5" rx="2.75" fill="#0F766E" stroke="#FFFFFF" stroke-width="1.2" />
+                <circle cx="19.25" cy="39.5" r="2.2" fill="#FDE68A" />
+              </g>
+              <!-- Right Arm -->
+              <g class="${armRightClass}">
+                <rect x="38" y="25" width="5.5" height="14.5" rx="2.75" fill="#115E59" stroke="#FFFFFF" stroke-width="1.2" />
+                <circle cx="40.75" cy="39.5" r="2.2" fill="#FDE68A" />
+              </g>
+              <!-- 3D Shaded Torso / Backpack silhouette -->
+              <rect x="21" y="23" width="18" height="20" rx="6" fill="url(#avatar-shirt-3d)" stroke="#FFFFFF" stroke-width="2" />
+              <!-- Subtle 3D chest/backpack strap highlight -->
+              <path d="M25 25.5 H35" stroke="#99F6E4" stroke-width="2" stroke-linecap="round" stroke-opacity="0.75" />
+              <!-- 3D Head -->
+              <circle cx="30" cy="14.5" r="7.2" fill="url(#avatar-head-3d)" stroke="#FFFFFF" stroke-width="2" />
+              <!-- Hair crown (top-back 3D cap) -->
+              <path d="M23.3 13.5 C23.3 8.8, 36.7 8.8, 36.7 13.5 C34.5 11.2, 25.5 11.2, 23.3 13.5 Z" fill="#1E293B" />
+            </g>
+          </svg>
+        </div>
+      </div>
     </div>
   `;
 }

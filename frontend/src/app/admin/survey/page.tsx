@@ -3,6 +3,7 @@
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useAdminToast } from "@/components/providers/AdminToastProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -158,10 +159,7 @@ export default function AdminSurveyPage() {
   const [categories, setCategories] = useState<Category[]>([]);
   const [pinnedNodes, setPinnedNodes] = useState<MapNode[]>([]);
   const [savedSurveys, setSavedSurveys] = useState<SurveyTrack[]>([]);
-  const [statusToast, setStatusToast] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
+  const { showToast: notify } = useAdminToast();
 
   const recordStateRef = useRef<RecordState>("idle");
   const strictFilterRef = useRef<boolean>(true);
@@ -169,13 +167,6 @@ export default function AdminSurveyPage() {
   const gpxInputRef = useRef<HTMLInputElement | null>(null);
   const hasFreshCompassRef = useRef<number>(0);
   const prevGpsForHeadingRef = useRef<[number, number] | null>(null);
-
-  const notify = useCallback((type: "success" | "error", text: string) => {
-    setStatusToast({ type, text });
-    setTimeout(() => {
-      setStatusToast((prev) => (prev?.text === text ? null : prev));
-    }, 4000);
-  }, []);
 
   const loadFieldData = useCallback(async () => {
     try {
@@ -1308,24 +1299,6 @@ export default function AdminSurveyPage() {
           </button>
         </div>
       </div>
-
-      {/* ================= TOAST NOTIFICATION ================= */}
-      {statusToast && (
-        <div
-          className={`fixed top-36 left-1/2 -translate-x-1/2 z-[1200] max-w-sm w-[calc(100%-24px)] rounded-2xl px-4 py-2.5 shadow-xl border flex items-center gap-2 text-xs font-bold ${
-            statusToast.type === "success"
-              ? "bg-[#0F766E] text-white border-teal-700"
-              : "bg-[#FFE4E6] text-[#BE123C] border-rose-200"
-          }`}
-        >
-          {statusToast.type === "success" ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
-          ) : (
-            <ShieldAlert className="w-4 h-4 shrink-0" />
-          )}
-          <span>{statusToast.text}</span>
-        </div>
-      )}
 
       {/* ================= MODAL: STOP & SAVE TRACK (WITH SIMPLIFY + GPX EXPORT) ================= */}
       {saveModalOpen && (

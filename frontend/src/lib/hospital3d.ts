@@ -474,6 +474,103 @@ export function routeNearRing(
 }
 
 /**
+ * Computes the shortest distance in meters from `point` ([lat, lng]) to a polygon ring's edge.
+ * Returns 0 when the point is inside the polygon.
+ */
+function distancePointToRingMeters(
+  pLat: number,
+  pLng: number,
+  ring: number[][]
+): number {
+  if (!ring || ring.length < 4) return Infinity;
+  if (pointInRing(pLng, pLat, ring)) return 0;
+
+  let minDist = Infinity;
+  for (let i = 0; i < ring.length - 1; i++) {
+    const d = pointToSegmentDistMeters(
+      pLat,
+      pLng,
+      ring[i][1],
+      ring[i][0],
+      ring[i + 1][1],
+      ring[i + 1][0]
+    );
+    if (d < minDist) minDist = d;
+  }
+  return minDist;
+}
+
+/**
+ * Returns sorted unique IDs of 3D building features whose footprint edge is within `maxM` meters
+ * of `point` ([lat, lng]) — including 0m when inside the building.
+ * Also includes parent buildings and sibling wings/roof layers sharing the same `parent_id`
+ * so the entire building structure fades together without visual artifacts.
+ */
+export function buildingIdsNearPoint(
+  features: GeoJSONPolygonFeature<Building3DProps>[],
+  point: [number, number],
+  maxM: number
+): string[] {
+  if (!features || features.length === 0 || maxM < 0) return [];
+  const [pLat, pLng] = point;
+  if (!Number.isFinite(pLat) || !Number.isFinite(pLng)) return [];
+
+  const padLat = (maxM + 4) / 111320;
+  const padLng = (maxM + 4) / (111320 * Math.cos((pLat * Math.PI) / 180));
+
+  const matchedRoots = new Set<string>();
+  const matchedIds = new Set<string>();
+
+  for (const feat of features) {
+    const ring = feat?.geometry?.coordinates?.[0];
+    const id = feat?.properties?.id;
+    if (!ring || ring.length < 4 || !id) continue;
+
+    // Fast bounding-box pre-check
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    for (let i = 0; i < ring.length; i++) {
+      const lng = ring[i][0];
+      const lat = ring[i][1];
+      if (lat < minLat) minLat = lat;
+      if (lat > maxLat) maxLat = lat;
+      if (lng < minLng) minLng = lng;
+      if (lng > maxLng) maxLng = lng;
+    }
+    if (
+      pLat < minLat - padLat ||
+      pLat > maxLat + padLat ||
+      pLng < minLng - padLng ||
+      pLng > maxLng + padLng
+    ) {
+      continue;
+    }
+
+    if (distancePointToRingMeters(pLat, pLng, ring) <= maxM) {
+      matchedIds.add(id);
+      const parentId = feat.properties.parent_id;
+      matchedRoots.add(parentId || id);
+    }
+  }
+
+  if (matchedRoots.size === 0) return [];
+
+  // Expand to include main building + all wings/crowns sharing the same parent_id
+  for (const feat of features) {
+    const id = feat?.properties?.id;
+    if (!id) continue;
+    const parentId = feat.properties.parent_id;
+    if (matchedRoots.has(id) || (parentId && matchedRoots.has(parentId))) {
+      matchedIds.add(id);
+    }
+  }
+
+  return Array.from(matchedIds).sort();
+}
+
+/**
  * Builds a ground-projected sightline segment from the chase camera behind the user
  * to the user's current position, so foreground buildings standing between camera and user auto-fade.
  */

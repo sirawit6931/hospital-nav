@@ -290,7 +290,7 @@ export default function ServiceDirectory({
                           >
                             <Navigation className="w-3.5 h-3.5 shrink-0" />
                             <span>
-                              {t("ดูเส้นทาง / นำทาง", "Directions / Navigate")}
+                              {t("ดูเส้นทาง", "Directions")}
                             </span>
                           </button>
                         )}

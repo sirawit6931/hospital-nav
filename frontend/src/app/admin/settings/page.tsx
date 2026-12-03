@@ -26,6 +26,7 @@ import {
   type MapNode,
 } from "@/lib/api";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useAdminToast } from "@/components/providers/AdminToastProvider";
 
 type SettingsTab = "categories" | "announcements" | "qrcode" | "backup";
 
@@ -86,18 +87,7 @@ export default function AdminSettingsPage() {
   const [qrNodeId, setQrNodeId] = useState<string>("");
   const [qrBaseUrl, setQrBaseUrl] = useState<string>("");
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
-
-  const [toast, setToast] = useState<{
-    type: "success" | "error";
-    text: string;
-  } | null>(null);
-
-  const showToast = useCallback((type: "success" | "error", text: string) => {
-    setToast({ type, text });
-    setTimeout(() => {
-      setToast((prev) => (prev?.text === text ? null : prev));
-    }, 4000);
-  }, []);
+  const { showToast } = useAdminToast();
 
   const loadSettingsData = useCallback(async () => {
     setIsLoading(true);
@@ -1029,23 +1019,6 @@ export default function AdminSettingsPage() {
               </div>
             </form>
           </div>
-        </div>
-      )}
-
-      {/* Toast */}
-      {toast && (
-        <div
-          className={`fixed bottom-5 right-5 z-[1200] max-w-sm rounded-2xl px-4 py-3 shadow-lg border flex items-center gap-2.5 text-sm font-semibold ${toast.type === "success"
-              ? "bg-[#0F766E] text-white border-teal-700"
-              : "bg-[#FFE4E6] text-[#BE123C] border-rose-200"
-            }`}
-        >
-          {toast.type === "success" ? (
-            <CheckCircle2 className="w-5 h-5 shrink-0" />
-          ) : (
-            <ShieldAlert className="w-5 h-5 shrink-0" />
-          )}
-          <span>{toast.text}</span>
         </div>
       )}
     </div>
