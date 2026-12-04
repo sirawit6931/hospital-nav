@@ -21,6 +21,7 @@ import {
   SkipForward,
   Volume2,
   VolumeX,
+  WifiOff,
   X,
 } from "lucide-react";
 import type { MapNode } from "@/lib/api";
@@ -46,6 +47,11 @@ interface ActiveNavigationOverlayProps {
   totalStepsCount?: number;
   offPathDistanceM?: number;
   isAutoRerouting: boolean;
+  showWeakSignalPill?: boolean;
+  showLowAccuracyStartGuard?: boolean;
+  gpsAccuracyMeters?: number | null;
+  onDismissLowAccuracyStartGuard?: () => void;
+  onChooseManualOrigin?: () => void;
   followUser: boolean;
   voiceEnabled: boolean;
   isSimulatingWalk: boolean;
@@ -164,6 +170,11 @@ function ActiveNavigationOverlay({
   totalStepsCount = 0,
   offPathDistanceM = 0,
   isAutoRerouting,
+  showWeakSignalPill = false,
+  showLowAccuracyStartGuard = false,
+  gpsAccuracyMeters = null,
+  onDismissLowAccuracyStartGuard,
+  onChooseManualOrigin,
   followUser,
   voiceEnabled,
   isSimulatingWalk,
@@ -275,7 +286,7 @@ function ActiveNavigationOverlay({
       {/* 1. Top Turn Banner — Centered horizontally on Desktop (w-[360px]); Mobile: Ultra-Slim Full-Width */}
       <div className="fixed top-3 inset-x-3 md:top-4 md:left-1/2 md:right-auto md:-translate-x-1/2 md:w-[360px] z-[540] pointer-events-none">
         {isGuidedTourMode ? (
-          <div className="pointer-events-auto w-full rounded-2xl bg-[#0B5C56]/95 backdrop-blur-md text-white shadow-[0_10px_28px_rgba(15,23,42,0.26)] border border-white/15 overflow-hidden transition-all duration-200">
+          <div className="pointer-events-auto w-full rounded-2xl bg-[#0B5C56]/98 md:bg-[#0B5C56]/95 md:backdrop-blur-md text-white shadow-[0_10px_28px_rgba(15,23,42,0.26)] border border-white/15 overflow-hidden transition-colors duration-200">
             {isTurnBannerCollapsed ? (
               <button
                 type="button"
@@ -401,7 +412,7 @@ function ActiveNavigationOverlay({
           </div>
         ) : (
           /* Real GPS Navigation Top Banner — Left-Anchored on Desktop, Slim Full-Width on Mobile */
-          <div className="pointer-events-auto w-full rounded-2xl bg-[#0B5C56]/95 backdrop-blur-md text-white shadow-[0_10px_28px_rgba(15,23,42,0.26)] border border-white/15 overflow-hidden transition-all duration-200">
+          <div className="pointer-events-auto w-full rounded-2xl bg-[#0B5C56]/98 md:bg-[#0B5C56]/95 md:backdrop-blur-md text-white shadow-[0_10px_28px_rgba(15,23,42,0.26)] border border-white/15 overflow-hidden transition-colors duration-200">
             {isTurnBannerCollapsed ? (
               <button
                 type="button"
@@ -542,6 +553,62 @@ function ActiveNavigationOverlay({
             </div>
           </div>
         )}
+
+        {/* Calm, Non-Alarming Indoor Signal Pill & Start-Point Guard Stack (Real Navigation Only) */}
+        {!isGuidedTourMode &&
+          !isSimulatingWalk &&
+          !hasArrived &&
+          (showWeakSignalPill ||
+            (showLowAccuracyStartGuard && Boolean(onChooseManualOrigin))) && (
+            <div className="mt-2 flex flex-col items-center gap-1.5">
+              {showWeakSignalPill && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-slate-900/94 md:bg-slate-900/85 md:backdrop-blur-md text-slate-100 border border-white/10 text-xs px-3 py-1.5 shadow-md max-w-full"
+                >
+                  <WifiOff className="w-3.5 h-3.5 text-slate-300 shrink-0" />
+                  <span className="truncate">
+                    {t(
+                      "สัญญาณใต้อาคารอ่อน · เดินตามเส้นสีฟ้าและป้ายอาคาร",
+                      "Weak indoor GPS · Follow blue route & building signs"
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {showLowAccuracyStartGuard && onChooseManualOrigin && (
+                <div className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-slate-200/90 text-slate-700 text-xs pl-3 pr-1.5 py-1 shadow-md max-w-full">
+                  <MapPin className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                  <span className="truncate">
+                    {gpsAccuracyMeters !== null
+                      ? t(
+                          `ตำแหน่งเริ่มต้นคลาดเคลื่อน ~${gpsAccuracyMeters} ม.`,
+                          `Start GPS ~${gpsAccuracyMeters}m radius`
+                        )
+                      : t("ตำแหน่งเริ่มต้นอาจคลาดเคลื่อน", "Start point may be approximate")}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onChooseManualOrigin}
+                    className="shrink-0 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white px-2.5 py-1 text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    {t("เลือกจุดเริ่มต้นเอง", "Pick start")}
+                  </button>
+                  {onDismissLowAccuracyStartGuard && (
+                    <button
+                      type="button"
+                      onClick={onDismissLowAccuracyStartGuard}
+                      aria-label={t("ปิดคำแนะนำจุดเริ่มต้น", "Dismiss start-point helper")}
+                      className="w-6 h-6 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-700 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
       </div>
 
       {/* 2. Bottom Stack — Centered horizontally on Desktop (w-[360px]); Mobile: Compact Inset (inset-x-3 bottom-3) */}
@@ -703,7 +770,7 @@ function ActiveNavigationOverlay({
                           `Set speed to ${spd}x`
                         )}
                         aria-pressed={active}
-                        className={`min-h-[30px] md:min-h-[26px] px-2.5 py-1 rounded-md transition-all cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 ${
+                        className={`min-h-[30px] md:min-h-[26px] px-2.5 py-1 rounded-md transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500 ${
                           active
                             ? "bg-white text-slate-900 shadow-sm"
                             : "text-slate-500 hover:text-slate-800"

@@ -49,8 +49,13 @@ func isMapVersionLive(versionID uint) (bool, error) {
 	return v.IsLive, nil
 }
 
-// rejectIfVersionLive writes HTTP 403 Forbidden and returns true when attempting to mutate a LIVE map version.
+// rejectIfVersionLive writes HTTP 403 Forbidden and returns true when attempting to mutate a LIVE map version
+// unless the admin explicitly opted into live editing via X-Allow-Live-Edit: true (after UI confirmation).
 func rejectIfVersionLive(c *gin.Context, versionID uint) bool {
+	if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Allow-Live-Edit")), "true") ||
+		strings.EqualFold(strings.TrimSpace(c.Query("allow_live_edit")), "true") {
+		return false
+	}
 	isLive, err := isMapVersionLive(versionID)
 	if err == nil && isLive {
 		c.JSON(http.StatusForbidden, gin.H{
@@ -197,7 +202,7 @@ func CloneMapVersion(c *gin.Context) {
 			}
 			var newNodeID uint
 			if err := tx.Raw(`
-				INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
 				VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 				RETURNING id
 			`,
@@ -207,10 +212,10 @@ func CloneMapVersion(c *gin.Context) {
 				n.IsBuilding,
 				n.NodeType,
 				n.Floor,
-				n.BuildingCode,
 				n.BadgeLabel,
 				n.FloorRange,
 				n.ServiceStatus,
+				n.StatusColor,
 				n.CategoryID,
 				n.Keywords,
 				n.IndoorGuide,

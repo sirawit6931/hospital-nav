@@ -35,11 +35,10 @@ func TestGenerateDepartmentKeywordsColloquialSynonyms(t *testing.T) {
 
 func TestGenerateNodeKeywordsLinkedBuilding(t *testing.T) {
 	bldg := models.MapNode{
-		ID:           10,
-		Name:         "อาคารอุบัติเหตุฉุกเฉิน",
-		BuildingCode: "BLD-ER",
-		BadgeLabel:   "ER / OPD",
-		IsBuilding:   true,
+		ID:         10,
+		Name:       "อาคารอุบัติเหตุฉุกเฉิน",
+		BadgeLabel: "ER / OPD",
+		IsBuilding: true,
 	}
 	bldg.Keywords = GenerateNodeKeywords(bldg, "ฉุกเฉิน", []models.Department{
 		{Name: "ห้องอุบัติเหตุฉุกเฉิน (ER)", Floor: "ชั้น 1"},
@@ -52,7 +51,7 @@ func TestGenerateNodeKeywordsLinkedBuilding(t *testing.T) {
 		BuildingNodeID: &bldg.ID,
 	}
 	got := GenerateNodeKeywords(entrance, "", nil, &bldg)
-	for _, want := range []string{"ประตูทางเข้าด้านหน้า", "อาคารอุบัติเหตุฉุกเฉิน", "BLD-ER", "ER", "ฉุกเฉิน"} {
+	for _, want := range []string{"ประตูทางเข้าด้านหน้า", "อาคารอุบัติเหตุฉุกเฉิน", "ER", "ฉุกเฉิน"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("linked node keywords = %q; want to contain %q", got, want)
 		}

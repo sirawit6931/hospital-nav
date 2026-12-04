@@ -79,7 +79,7 @@ export default function QuickMenuManager({
       const deptText = (b.departments || [])
         .map((d) => `${d.name} ${d.keywords || ""}`)
         .join(" ");
-      const hay = `${b.name} ${b.building_code || ""} ${b.badge_label || ""} ${
+      const hay = `${b.name} ${b.badge_label || ""} ${
         b.keywords || ""
       } ${deptText}`.toLowerCase();
       return hay.includes(q);
@@ -727,11 +727,9 @@ export default function QuickMenuManager({
                               <p className="text-xs font-bold text-slate-800 truncate">
                                 {b.name}
                               </p>
-                              {(b.building_code || b.badge_label) && (
+                              {b.badge_label && (
                                 <p className="text-[11px] text-slate-500 truncate">
-                                  {[b.building_code, b.badge_label]
-                                    .filter(Boolean)
-                                    .join(" • ")}
+                                  {b.badge_label}
                                 </p>
                               )}
                             </div>

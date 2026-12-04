@@ -101,23 +101,35 @@ h3,
   border-top-color: rgba(15, 23, 42, 0.88);
 }
 
-@keyframes gps-pulse {
+/* GPU-composited GPS pulse (transform + opacity only; zero box-shadow paint thrashing) */
+@keyframes gps-pulse-ring {
   0% {
     transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgba(15, 118, 110, 0.65);
+    opacity: 0.65;
   }
   70% {
-    transform: scale(1);
-    box-shadow: 0 0 0 14px rgba(15, 118, 110, 0);
+    transform: scale(2.35);
+    opacity: 0;
   }
   100% {
-    transform: scale(0.95);
-    box-shadow: 0 0 0 0 rgba(15, 118, 110, 0);
+    transform: scale(2.35);
+    opacity: 0;
   }
 }
 
 .gps-user-dot {
-  animation: gps-pulse 2s infinite;
+  position: relative;
+}
+
+.gps-user-dot::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background-color: rgba(15, 118, 110, 0.55);
+  pointer-events: none;
+  will-change: transform, opacity;
+  animation: gps-pulse-ring 2s cubic-bezier(0.22, 1, 0.36, 1) infinite;
 }
 
 /* Dimensional sonar ripple wave for focused/inspected building marker */

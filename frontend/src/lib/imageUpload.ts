@@ -75,22 +75,36 @@ export async function compressImageFile(
   }
 }
 
+export interface UploadCompressedImagesOptions {
+  endpoint?: string;
+  maxDimension?: number;
+  quality?: number;
+}
+
 /**
- * Compresses each selected image file and uploads sequentially to POST /api/admin/upload.
+ * Compresses each selected image file and uploads sequentially to the admin upload endpoint.
  */
 export async function uploadCompressedImages(
   files: FileList | File[],
-  onProgress?: (completed: number, total: number) => void
+  onProgress?: (completed: number, total: number) => void,
+  options?: UploadCompressedImagesOptions
 ): Promise<string[]> {
+  const endpoint = options?.endpoint || "/api/admin/upload";
+  const maxDimension = options?.maxDimension ?? DEFAULT_MAX_DIMENSION;
+  const quality = options?.quality ?? DEFAULT_JPEG_QUALITY;
   const fileArray = Array.from(files);
   const uploadedUrls: string[] = [];
 
   for (let i = 0; i < fileArray.length; i++) {
-    const compressed = await compressImageFile(fileArray[i]);
+    const compressed = await compressImageFile(
+      fileArray[i],
+      maxDimension,
+      quality
+    );
     const formData = new FormData();
     formData.append("file", compressed);
 
-    const res = await api.post<UploadResponse>("/api/admin/upload", formData, {
+    const res = await api.post<UploadResponse>(endpoint, formData, {
       headers: { "Content-Type": "multipart/form-data" },
     });
     const url = (res.data.image_url || res.data.url || "").trim();

@@ -11,6 +11,7 @@ import {
   Headphones,
   HeartPulse,
   MapPin,
+  Menu,
   Navigation,
   PanelLeftClose,
   PanelLeftOpen,
@@ -131,6 +132,7 @@ interface FloatingSearchOverlayProps {
   onRouteSuggestion: (building: MapNode) => void;
   onSelectPoiChip: (chip: QuickPoiChip) => void;
   onBrandClick?: () => void;
+  onOpenMenu?: () => void;
 }
 
 function HighlightMatch({ text, query }: { text: string; query: string }) {
@@ -176,6 +178,7 @@ export default function FloatingSearchOverlay({
   onRouteSuggestion,
   onSelectPoiChip,
   onBrandClick,
+  onOpenMenu,
 }: FloatingSearchOverlayProps) {
   const router = useRouter();
   const { lang, t, translationVersion } = useLanguage();
@@ -323,8 +326,24 @@ export default function FloatingSearchOverlay({
       >
         <form
           onSubmit={handleFormSubmit}
-          className="flex items-center h-12 rounded-2xl bg-white/96 border border-black/[0.08] shadow-[0_2px_10px_rgba(15,23,42,0.08),0_8px_24px_rgba(15,23,42,0.08)] pl-2 pr-2 transition-shadow focus-within:shadow-[0_4px_16px_rgba(15,118,110,0.16),0_10px_28px_rgba(15,23,42,0.10)] focus-within:border-[#0F766E]/40"
+          suppressHydrationWarning
+          className="flex items-center h-12 rounded-2xl bg-white/96 border border-black/[0.08] shadow-[0_2px_10px_rgba(15,23,42,0.08),0_8px_24px_rgba(15,23,42,0.08)] pl-1.5 pr-2 transition-shadow focus-within:shadow-[0_4px_16px_rgba(15,118,110,0.16),0_10px_28px_rgba(15,23,42,0.10)] focus-within:border-[#0F766E]/40"
         >
+          {onOpenMenu && (
+            <button
+              type="button"
+              onClick={() => {
+                setDropdownOpen(false);
+                onOpenMenu();
+              }}
+              title={t("เมนูหลัก", "Main menu")}
+              aria-label={t("เปิดเมนูหลัก", "Open main menu")}
+              className="w-9 h-9 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center shrink-0 transition cursor-pointer"
+            >
+              <Menu className="w-[18px] h-[18px]" strokeWidth={1.85} />
+            </button>
+          )}
+
           {/* Compact Hospital Logo Emblem (5 quick taps -> /admin/login) */}
           <button
             type="button"
@@ -341,11 +360,12 @@ export default function FloatingSearchOverlay({
             />
           </button>
 
-          <Search className="w-4 h-4 text-slate-400 shrink-0 mr-2 pointer-events-none" />
+          <Search className="w-4 h-4 text-slate-400 shrink-0 mr-1.5 pointer-events-none" />
 
           <input
             type="text"
             value={value}
+            suppressHydrationWarning
             onFocus={() => {
               setDropdownOpen(true);
               onFocusSearch?.();
@@ -623,7 +643,7 @@ export default function FloatingSearchOverlay({
                       setDropdownOpen(false);
                       onSelectPoiChip(chip);
                     }}
-                    className={`h-9 px-3.5 rounded-full text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border transition-all cursor-pointer shrink-0 ${
+                    className={`h-9 px-3.5 rounded-full text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border transition-colors cursor-pointer shrink-0 ${
                       isActive
                         ? "bg-[#0F766E] border-[#0F766E] text-white shadow-[0_4px_12px_rgba(15,118,110,0.28)]"
                         : "bg-white/96 border-black/[0.07] text-slate-700 shadow-[0_2px_8px_rgba(15,23,42,0.08)] hover:bg-white hover:text-[#0F172A]"

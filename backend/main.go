@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/joho/godotenv"
@@ -108,6 +109,8 @@ func main() {
 		log.Fatalf("Admin tables migration/seed error: %v", err)
 	}
 
+	config.StartAuditRetentionWorker(6 * time.Hour)
+
 	if err := keywords.SyncAllKeywords(config.DB); err != nil {
 		log.Printf("Warning: auto-keywords sync failed: %v", err)
 	}
@@ -116,6 +119,9 @@ func main() {
 	if err := os.MkdirAll("uploads", 0o755); err != nil {
 		log.Fatalf("Failed to create uploads directory: %v", err)
 	}
+
+	// Periodically hard-delete expired announcements and clean up their unreferenced image files.
+	handlers.StartAnnouncementExpiryWorker(10 * time.Minute)
 
 	router := gin.Default()
 	router.MaxMultipartMemory = 10 << 20 // 10 MB
@@ -187,11 +193,13 @@ func main() {
 			admin.PUT("/service-points/:id", handlers.UpdateServicePoint)
 			admin.DELETE("/service-points/:id", handlers.DeleteServicePoint)
 
-			// Announcements CRUD
+			// Announcements CRUD + Image Upload
 			admin.GET("/announcements", handlers.GetAdminAnnouncements)
 			admin.POST("/announcements", handlers.CreateAnnouncement)
 			admin.PUT("/announcements/:id", handlers.UpdateAnnouncement)
+			admin.PATCH("/announcements/:id", handlers.UpdateAnnouncement)
 			admin.DELETE("/announcements/:id", handlers.DeleteAnnouncement)
+			admin.POST("/announcements/upload", handlers.UploadImage)
 
 			// Quick Menu Buttons CRUD
 			admin.GET("/quick-menus", handlers.GetAdminQuickMenus)

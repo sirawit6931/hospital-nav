@@ -54,15 +54,19 @@ func resolveActorName(c *gin.Context) string {
 	return "Admin"
 }
 
-// ServiceStatusThaiLabel converts a service_status code into a Thai display label.
+// ServiceStatusThaiLabel converts a service_status code into a Thai display label,
+// preserving any custom status text verbatim.
 func ServiceStatusThaiLabel(status string) string {
-	switch strings.TrimSpace(status) {
-	case "open_24h":
+	s := strings.TrimSpace(status)
+	switch s {
+	case "", "open", "normal":
+		return "เปิดบริการปกติ"
+	case "open_24h", "24h":
 		return "เปิด 24 ชั่วโมง"
 	case "maintenance":
 		return "ปิดปรับปรุง"
 	default:
-		return "เปิดบริการปกติ"
+		return s
 	}
 }
 
@@ -186,7 +190,7 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 				if isDelete {
 					if err := tx.Exec(`
-						INSERT INTO map_nodes (id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+						INSERT INTO map_nodes (id, version_id, name, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
 						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 						ON CONFLICT (id) DO UPDATE SET
 							name = EXCLUDED.name,
@@ -194,10 +198,10 @@ func RollbackAuditLog(c *gin.Context) {
 							node_type = EXCLUDED.node_type,
 							floor = EXCLUDED.floor,
 							building_node_id = EXCLUDED.building_node_id,
-							building_code = EXCLUDED.building_code,
 							badge_label = EXCLUDED.badge_label,
 							floor_range = EXCLUDED.floor_range,
 							service_status = EXCLUDED.service_status,
+							status_color = EXCLUDED.status_color,
 							category_id = EXCLUDED.category_id,
 							keywords = EXCLUDED.keywords,
 							indoor_guide = EXCLUDED.indoor_guide,
@@ -209,7 +213,7 @@ func RollbackAuditLog(c *gin.Context) {
 					`,
 						before.ID, before.VersionID, before.Name, before.IsBuilding,
 						before.NodeType, before.Floor, before.BuildingNodeID,
-						before.BuildingCode, before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.CategoryID,
+						before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.StatusColor, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
 					).Error; err != nil {
 						return err
@@ -222,10 +226,10 @@ func RollbackAuditLog(c *gin.Context) {
 						    node_type = ?,
 						    floor = ?,
 						    building_node_id = ?,
-						    building_code = ?,
 						    badge_label = ?,
 						    floor_range = ?,
 						    service_status = ?,
+						    status_color = ?,
 						    category_id = ?,
 						    keywords = ?,
 						    indoor_guide = ?,
@@ -237,7 +241,7 @@ func RollbackAuditLog(c *gin.Context) {
 						WHERE id = ?
 					`,
 						before.Name, before.IsBuilding, before.NodeType, before.Floor, before.BuildingNodeID,
-						before.BuildingCode, before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.CategoryID,
+						before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.StatusColor, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
 						logRow.EntityID,
 					)

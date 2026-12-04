@@ -46,8 +46,27 @@ export interface Announcement {
   message_en?: string;
   level: string;
   is_active: boolean;
+  images?: string[];
+  target_building_id?: string;
+  starts_at?: string | null;
   expires_at: string | null;
   created_at?: string;
+}
+
+export function getAnnouncementImages(
+  ann?: Pick<Announcement, "images"> | null
+): string[] {
+  if (!ann || !Array.isArray(ann.images)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of ann.images) {
+    const u = typeof raw === "string" ? raw.trim() : "";
+    if (u && !seen.has(u)) {
+      seen.add(u);
+      out.push(u);
+    }
+  }
+  return out;
 }
 
 export interface MapVersion {
@@ -73,10 +92,10 @@ export interface MapNode {
   node_type?: string;
   floor?: string;
   building_node_id?: number | null;
-  building_code?: string;
   badge_label?: string;
   floor_range?: string;
   service_status?: "open" | "open_24h" | "maintenance" | string;
+  status_color?: string;
   category_id?: number | null;
   keywords: string;
   indoor_guide: string;

@@ -19,6 +19,7 @@ import {
   Loader2,
   Pencil,
   Phone,
+  Pipette,
   Plus,
   RefreshCw,
   Save,
@@ -42,7 +43,13 @@ import {
   type ServicePoint,
 } from "@/lib/api";
 import QuickMenuManager from "@/components/admin/QuickMenuManager";
-import { HOSPITAL_CENTER } from "@/lib/hospital";
+import {
+  BUILDING_STATUS_COLOR_SWATCHES,
+  BUILDING_STATUS_PRESETS,
+  HOSPITAL_CENTER,
+  normalizeStatusHexColor,
+  resolveBuildingStatus,
+} from "@/lib/hospital";
 import {
   computePlaced3DBuildingNodeIds,
   type Map3DOverridesPayload,
@@ -310,11 +317,8 @@ function OperatingScheduleFields({
   );
 }
 
-function getServiceStatusMeta(status?: string) {
-  return (
-    SERVICE_STATUS_OPTIONS.find((opt) => opt.value === status) ??
-    SERVICE_STATUS_OPTIONS[0]
-  );
+function getServiceStatusMeta(status?: string, statusColor?: string) {
+  return resolveBuildingStatus(status, statusColor);
 }
 
 function normalizeFloorName(raw: string): string {
@@ -389,7 +393,8 @@ interface BuildingForm {
   name: string;
   badge_label: string;
   floor_range: string;
-  service_status: "open" | "open_24h" | "maintenance";
+  service_status: string;
+  status_color: string;
   category_id: number | null;
   keywords: string;
   indoor_guide: string;
@@ -481,24 +486,25 @@ export default function AdminBuildingsWorkspacePage() {
   const [editorDraft, setEditorDraft] = useState<{
     name: string;
     name_en: string;
-    building_code: string;
     badge_label: string;
     floor_range: string;
     category_id: number | null;
-    service_status: "open" | "open_24h" | "maintenance";
+    service_status: string;
+    status_color: string;
     keywords: string;
     indoor_guide: string;
   }>({
     name: "",
     name_en: "",
-    building_code: "",
     badge_label: "",
     floor_range: "",
     category_id: null,
-    service_status: "open",
+    service_status: "เปิดบริการปกติ",
+    status_color: "#10b981",
     keywords: "",
     indoor_guide: "",
   });
+  const statusInputRef = useRef<HTMLInputElement | null>(null);
   const [isSavingEditor, setIsSavingEditor] = useState(false);
 
   const [selectedCatId, setSelectedCatId] = useState<number | "all">("all");
@@ -607,20 +613,20 @@ export default function AdminBuildingsWorkspacePage() {
   const openFullPageEditor = useCallback(
     (building?: MapNode | null) => {
       if (building) {
+        const resolvedStatus = resolveBuildingStatus(
+          building.service_status,
+          building.status_color
+        );
         setSelectedBuildingId(building.id);
         setEditorIsNew(false);
         setEditorDraft({
           name: building.name || "",
           name_en: building.name_en || "",
-          building_code: building.building_code || "",
           badge_label: building.badge_label || "",
           floor_range: building.floor_range || "",
           category_id: building.category_id ?? null,
-          service_status:
-            building.service_status === "open_24h" ||
-              building.service_status === "maintenance"
-              ? building.service_status
-              : "open",
+          service_status: resolvedStatus.label,
+          status_color: resolvedStatus.colorHex,
           keywords: building.keywords || "",
           indoor_guide: building.indoor_guide || "",
         });
@@ -629,14 +635,14 @@ export default function AdminBuildingsWorkspacePage() {
         setEditorDraft({
           name: "",
           name_en: "",
-          building_code: "",
           badge_label: "",
           floor_range: "",
           category_id:
             selectedCatId !== "all"
               ? selectedCatId
               : categories[0]?.id ?? null,
-          service_status: "open",
+          service_status: "เปิดบริการปกติ",
+          status_color: "#10b981",
           keywords: "",
           indoor_guide: "",
         });
@@ -663,10 +669,10 @@ export default function AdminBuildingsWorkspacePage() {
           name_en: editorDraft.name_en.trim(),
           is_building: true,
           node_type: "building",
-          building_code: editorDraft.building_code.trim(),
           badge_label: editorDraft.badge_label.trim(),
           floor_range: editorDraft.floor_range.trim(),
-          service_status: editorDraft.service_status,
+          service_status: editorDraft.service_status.trim() || "open",
+          status_color: normalizeStatusHexColor(editorDraft.status_color),
           category_id: editorDraft.category_id,
           keywords: editorDraft.keywords.trim(),
           indoor_guide: editorDraft.indoor_guide.trim(),
@@ -688,10 +694,10 @@ export default function AdminBuildingsWorkspacePage() {
             name: trimmedName,
             name_en: editorDraft.name_en.trim(),
             is_building: true,
-            building_code: editorDraft.building_code.trim(),
             badge_label: editorDraft.badge_label.trim(),
             floor_range: editorDraft.floor_range.trim(),
-            service_status: editorDraft.service_status,
+            service_status: editorDraft.service_status.trim() || "open",
+            status_color: normalizeStatusHexColor(editorDraft.status_color),
             category_id: editorDraft.category_id,
             keywords: editorDraft.keywords.trim(),
             indoor_guide: editorDraft.indoor_guide.trim(),
@@ -768,7 +774,7 @@ export default function AdminBuildingsWorkspacePage() {
       const deptsText = (deptsByNodeId.get(b.id) ?? [])
         .map((d) => `${d.name} ${d.floor} ${d.keywords}`)
         .join(" ");
-      const hay = `${b.name} ${b.building_code || ""} ${b.badge_label || ""} ${b.keywords || ""
+      const hay = `${b.name} ${b.badge_label || ""} ${b.keywords || ""
         } ${b.indoor_guide || ""} ${deptsText}`.toLowerCase();
       return hay.includes(qLower);
     });
@@ -786,7 +792,7 @@ export default function AdminBuildingsWorkspacePage() {
     }[] = [];
 
     for (const building of filteredBuildings) {
-      const buildingMatches = `${building.name} ${building.building_code || ""} ${building.badge_label || ""}`
+      const buildingMatches = `${building.name} ${building.badge_label || ""}`
         .toLowerCase()
         .includes(qLower);
       const matchedDepartments = (deptsByNodeId.get(building.id) ?? []).filter(
@@ -1030,13 +1036,17 @@ export default function AdminBuildingsWorkspacePage() {
   const openEditBuildingModal = (b?: MapNode) => {
     if (b) {
       const imgs = getBuildingImages(b);
+      const resolvedModalStatus = resolveBuildingStatus(
+        b.service_status,
+        b.status_color
+      );
       setBuildingModal({
         id: b.id,
         name: b.name || "",
         badge_label: b.badge_label || "",
         floor_range: b.floor_range || "",
-        service_status:
-          (b.service_status as "open" | "open_24h" | "maintenance") || "open",
+        service_status: resolvedModalStatus.label,
+        status_color: resolvedModalStatus.colorHex,
         category_id: b.category_id ?? null,
         keywords: b.keywords || "",
         indoor_guide: b.indoor_guide || "",
@@ -1061,7 +1071,8 @@ export default function AdminBuildingsWorkspacePage() {
         name: "",
         badge_label: "",
         floor_range: "",
-        service_status: "open",
+        service_status: "เปิดบริการปกติ",
+        status_color: "#10b981",
         category_id:
           selectedCatId !== "all" ? selectedCatId : categories[0]?.id ?? null,
         keywords: "",
@@ -1097,7 +1108,8 @@ export default function AdminBuildingsWorkspacePage() {
         is_building: true,
         badge_label: buildingModal.badge_label.trim(),
         floor_range: buildingModal.floor_range.trim(),
-        service_status: buildingModal.service_status,
+        service_status: buildingModal.service_status.trim() || "open",
+        status_color: normalizeStatusHexColor(buildingModal.status_color),
         category_id: buildingModal.category_id,
         clear_category: buildingModal.category_id === null,
         keywords: buildingModal.keywords.trim(),
@@ -1245,7 +1257,7 @@ export default function AdminBuildingsWorkspacePage() {
 
   const handleQuickStatusChange = async (
     building: MapNode,
-    nextStatus: "open" | "open_24h" | "maintenance"
+    nextStatus: string
   ) => {
     if ((building.service_status || "open") === nextStatus) return;
     setUpdatingStatusId(building.id);
@@ -1684,7 +1696,7 @@ export default function AdminBuildingsWorkspacePage() {
                   }`}
               >
                 <LayoutGrid className="w-4 h-4 shrink-0" />
-                <span>ปุ่มลัดด้านบน</span>
+                <span>หมวดหมู่</span>
                 <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
                   {quickMenus.length}
                 </span>
@@ -2089,7 +2101,8 @@ export default function AdminBuildingsWorkspacePage() {
                         <tbody className="divide-y divide-slate-100">
                           {filteredBuildings.map((b) => {
                             const statusMeta = getServiceStatusMeta(
-                              b.service_status
+                              b.service_status,
+                              b.status_color
                             );
                             const cat = b.category_id
                               ? categoryById.get(b.category_id)
@@ -2122,9 +2135,6 @@ export default function AdminBuildingsWorkspacePage() {
                                     <div className="min-w-0">
                                       <p className="text-sm font-semibold text-slate-900 group-hover:text-teal-800 truncate max-w-[280px] lg:max-w-[360px] transition-colors">
                                         {b.name || `อาคาร #${b.id}`}
-                                      </p>
-                                      <p className="text-xs font-mono text-slate-400 truncate">
-                                        {b.building_code || `ID-${b.id}`}
                                       </p>
                                     </div>
                                   </div>
@@ -2161,11 +2171,15 @@ export default function AdminBuildingsWorkspacePage() {
                                 {/* 4. Readiness / Status */}
                                 <td className="py-3 px-3 whitespace-nowrap">
                                   <div className="space-y-0.5">
-                                    <div className="inline-flex items-center gap-1.5 text-xs text-slate-700">
+                                    <div
+                                      className="inline-flex items-center gap-1.5 text-xs text-slate-700 max-w-[180px]"
+                                      title={statusMeta.label}
+                                    >
                                       <span
-                                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusMeta.dotCls}`}
+                                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                                        style={statusMeta.dotStyle}
                                       />
-                                      <span>{statusMeta.label}</span>
+                                      <span className="truncate">{statusMeta.label}</span>
                                     </div>
                                     <div className="flex items-center gap-2 text-[11px] tabular-nums">
                                       <span
@@ -2233,7 +2247,10 @@ export default function AdminBuildingsWorkspacePage() {
                     } grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3`}
                 >
                   {filteredBuildings.map((b) => {
-                    const statusMeta = getServiceStatusMeta(b.service_status);
+                    const statusMeta = getServiceStatusMeta(
+                      b.service_status,
+                      b.status_color
+                    );
                     const cat = b.category_id
                       ? categoryById.get(b.category_id)
                       : null;
@@ -2266,13 +2283,8 @@ export default function AdminBuildingsWorkspacePage() {
                               <h3 className="text-sm font-semibold text-slate-900 group-hover:text-teal-800 leading-snug line-clamp-2 transition-colors">
                                 {b.name || `อาคาร #${b.id}`}
                               </h3>
-                              <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-500">
-                                {b.building_code && (
-                                  <span className="font-mono text-slate-400">
-                                    {b.building_code}
-                                  </span>
-                                )}
-                                {cat && (
+                              {cat && (
+                                <div className="flex items-center gap-2 mt-0.5 text-xs text-slate-500">
                                   <span className="inline-flex items-center gap-1.5 truncate">
                                     <span
                                       className="w-1.5 h-1.5 rounded-full shrink-0"
@@ -2280,18 +2292,22 @@ export default function AdminBuildingsWorkspacePage() {
                                     />
                                     <span className="truncate">{cat.name}</span>
                                   </span>
-                                )}
-                              </div>
+                                </div>
+                              )}
                             </div>
                           </div>
 
                           {/* Restrained Neutral Metadata Line */}
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 tabular-nums">
-                            <span className="inline-flex items-center gap-1.5 text-slate-700">
+                            <span
+                              className="inline-flex items-center gap-1.5 text-slate-700 max-w-[180px]"
+                              title={statusMeta.label}
+                            >
                               <span
-                                className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusMeta.dotCls}`}
+                                className="w-1.5 h-1.5 rounded-full shrink-0"
+                                style={statusMeta.dotStyle}
                               />
-                              <span>{statusMeta.label}</span>
+                              <span className="truncate">{statusMeta.label}</span>
                             </span>
                             <span className="text-slate-300">·</span>
                             <span>
@@ -2512,37 +2528,208 @@ export default function AdminBuildingsWorkspacePage() {
                     />
                   </div>
 
-                  {/* Service Status Selector */}
-                  <div className="space-y-1.5">
-                    <label className="block text-xs font-semibold text-slate-700">
-                      สถานะบริการ
-                    </label>
-                    <div className="grid grid-cols-3 gap-2">
-                      {SERVICE_STATUS_OPTIONS.map((opt) => {
-                        const active = editorDraft.service_status === opt.value;
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            onClick={() =>
-                              setEditorDraft((prev) => ({
-                                ...prev,
-                                service_status: opt.value,
-                              }))
-                            }
-                            className={`min-h-[40px] px-2.5 py-2 rounded-xl border text-xs font-bold flex items-center justify-center gap-1.5 transition-all cursor-pointer ${active
-                              ? `${opt.pillCls} ring-2 ring-offset-1 ring-teal-500/20`
-                              : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
-                              }`}
-                          >
-                            <span
-                              className={`w-2 h-2 rounded-full shrink-0 ${opt.dotCls}`}
+                  {/* Service Status Hybrid Selector (Presets + Freeform Custom Input) */}
+                  <div>
+                    {(() => {
+                      const trimmedStatus = editorDraft.service_status.trim();
+                      const activeColor =
+                        normalizeStatusHexColor(editorDraft.status_color) ||
+                        "#10b981";
+                      const matchedPreset = BUILDING_STATUS_PRESETS.find(
+                        (p) =>
+                          (p.label === trimmedStatus || p.key === trimmedStatus) &&
+                          p.colorHex === activeColor
+                      );
+                      const isCustomActive = !matchedPreset;
+                      const isSwatchColor = BUILDING_STATUS_COLOR_SWATCHES.some(
+                        (s) => s.hex === activeColor
+                      );
+                      const livePreview = resolveBuildingStatus(
+                        trimmedStatus || "เปิดบริการปกติ",
+                        activeColor
+                      );
+
+                      return (
+                        <>
+                          {/* Header Row with Live Mini Preview */}
+                          <div className="flex items-center justify-between gap-2 mb-2">
+                            <label
+                              htmlFor="building-service-status-input"
+                              className="text-xs font-medium text-slate-700 shrink-0"
+                            >
+                              สถานะบริการ
+                            </label>
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <span className="text-[11px] text-slate-400 shrink-0">
+                                ตัวอย่าง
+                              </span>
+                              <span
+                                style={livePreview.badgeStyle}
+                                title={livePreview.label}
+                                className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-xs font-medium max-w-[180px]"
+                              >
+                                <span
+                                  style={livePreview.dotStyle}
+                                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                                />
+                                <span className="truncate">
+                                  {livePreview.label}
+                                </span>
+                              </span>
+                            </div>
+                          </div>
+
+                          {/* Preset Row */}
+                          <div className="flex flex-wrap gap-1.5">
+                            {BUILDING_STATUS_PRESETS.map((preset) => {
+                              const active = matchedPreset?.key === preset.key;
+                              return (
+                                <button
+                                  key={preset.key}
+                                  type="button"
+                                  onClick={() =>
+                                    setEditorDraft((prev) => ({
+                                      ...prev,
+                                      service_status: preset.label,
+                                      status_color: preset.colorHex,
+                                    }))
+                                  }
+                                  className={`h-8 px-2.5 rounded-lg border text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${active
+                                    ? "bg-teal-50 border-teal-300 text-teal-900 font-medium"
+                                    : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
+                                    }`}
+                                >
+                                  <span
+                                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                                    style={{ backgroundColor: preset.colorHex }}
+                                  />
+                                  <span>{preset.label}</span>
+                                </button>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                requestAnimationFrame(() =>
+                                  statusInputRef.current?.focus()
+                                );
+                              }}
+                              className={`h-8 px-2.5 rounded-lg border text-xs inline-flex items-center gap-1.5 transition-colors cursor-pointer ${isCustomActive
+                                ? "bg-teal-50 border-teal-300 text-teal-900 font-medium"
+                                : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
+                                }`}
+                            >
+                              <Pencil className="w-3 h-3 shrink-0" />
+                              <span>กำหนดเอง</span>
+                            </button>
+                          </div>
+
+                          {/* Input Row (editing text NEVER overwrites status_color) */}
+                          <div className="relative mt-2">
+                            <input
+                              id="building-service-status-input"
+                              ref={statusInputRef}
+                              type="text"
+                              maxLength={120}
+                              value={editorDraft.service_status}
+                              onChange={(e) =>
+                                setEditorDraft((prev) => ({
+                                  ...prev,
+                                  service_status: e.target.value,
+                                }))
+                              }
+                              placeholder="พิมพ์สถานะเอง เช่น เปิดบริการปกติ (08:00–16:00), ปิดปรับปรุงชั้น 2..."
+                              className="w-full h-9 rounded-lg border border-slate-200 bg-white pl-3 pr-8 text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-600/15 transition-colors"
                             />
-                            <span className="truncate">{opt.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                            {editorDraft.service_status && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditorDraft((prev) => ({
+                                    ...prev,
+                                    service_status: "",
+                                  }));
+                                  statusInputRef.current?.focus();
+                                }}
+                                aria-label="ล้างข้อความสถานะบริการ"
+                                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Compact Color Picker Row (6 Swatches + Free Color Picker + Hex Readout) */}
+                          <div className="mt-2 flex items-center justify-between gap-2 flex-wrap">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="text-[11px] text-slate-500 mr-1">
+                                สีป้าย
+                              </span>
+                              {BUILDING_STATUS_COLOR_SWATCHES.map((swatch) => {
+                                const selected = activeColor === swatch.hex;
+                                return (
+                                  <button
+                                    key={swatch.hex}
+                                    type="button"
+                                    title={`${swatch.name} (${swatch.hex.toUpperCase()})`}
+                                    aria-label={`เลือกสี ${swatch.name}`}
+                                    aria-pressed={selected}
+                                    onClick={() =>
+                                      setEditorDraft((prev) => ({
+                                        ...prev,
+                                        status_color: swatch.hex,
+                                      }))
+                                    }
+                                    style={{ backgroundColor: swatch.hex }}
+                                    className={`w-5 h-5 rounded-full transition-shadow cursor-pointer ${selected
+                                      ? "ring-2 ring-offset-1 ring-slate-900"
+                                      : "hover:scale-105"
+                                      }`}
+                                  />
+                                );
+                              })}
+
+                              <label
+                                title="เลือกสีอิสระ"
+                                className={`ml-0.5 relative inline-flex items-center gap-1.5 pl-0.5 pr-1.5 py-0.5 rounded-full cursor-pointer transition-colors hover:bg-slate-100/80`}
+                              >
+                                <span
+                                  style={
+                                    !isSwatchColor
+                                      ? { backgroundColor: activeColor }
+                                      : undefined
+                                  }
+                                  className={`w-6 h-6 rounded-full border flex items-center justify-center transition-all ${!isSwatchColor
+                                    ? "border-slate-300 ring-2 ring-offset-1 ring-slate-900 text-white"
+                                    : "border-slate-200 bg-white text-slate-500 hover:border-slate-400"
+                                    }`}
+                                >
+                                  <Pipette
+                                    className="w-3 h-3"
+                                    strokeWidth={2}
+                                  />
+                                </span>
+                                <input
+                                  type="color"
+                                  aria-label="เลือกสีป้ายสถานะแบบอิสระ"
+                                  value={activeColor}
+                                  onChange={(e) =>
+                                    setEditorDraft((prev) => ({
+                                      ...prev,
+                                      status_color: e.target.value.toLowerCase(),
+                                    }))
+                                  }
+                                  className="sr-only"
+                                />
+                                <span className="text-[11px] font-mono text-slate-500 uppercase tabular-nums">
+                                  {activeColor.toUpperCase()}
+                                </span>
+                              </label>
+                            </div>
+                          </div>
+                        </>
+                      );
+                    })()}
                   </div>
 
                   <div className="space-y-1">
@@ -3479,25 +3666,25 @@ export default function AdminBuildingsWorkspacePage() {
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     สถานะบริการ
                   </label>
-                  <select
+                  <input
+                    type="text"
+                    maxLength={120}
+                    list="building-modal-status-presets"
                     value={buildingModal.service_status}
                     onChange={(e) =>
                       setBuildingModal({
                         ...buildingModal,
-                        service_status: e.target.value as
-                          | "open"
-                          | "open_24h"
-                          | "maintenance",
+                        service_status: e.target.value,
                       })
                     }
-                    className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white focus:outline-none focus:border-[#0F766E]"
-                  >
-                    {SERVICE_STATUS_OPTIONS.map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
+                    placeholder="เช่น เปิดบริการปกติ, ปิดปรับปรุงชั้น 2..."
+                    className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-teal-600 focus:ring-2 focus:ring-teal-600/15"
+                  />
+                  <datalist id="building-modal-status-presets">
+                    {BUILDING_STATUS_PRESETS.map((opt) => (
+                      <option key={opt.key} value={opt.label} />
                     ))}
-                  </select>
+                  </datalist>
                 </div>
               </div>
 

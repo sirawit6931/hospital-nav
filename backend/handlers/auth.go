@@ -24,7 +24,6 @@ import (
 
 const (
 	sessionSlidingDuration = 60 * time.Minute
-	rememberMeDuration     = 7 * 24 * time.Hour
 	maxLoginFailures       = 5
 	loginLockoutDuration   = 15 * time.Minute
 )

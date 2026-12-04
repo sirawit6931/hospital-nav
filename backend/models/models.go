@@ -112,10 +112,10 @@ type MapNode struct {
 	NodeType       string       `gorm:"column:node_type;type:varchar(40);not null;default:'junction'" json:"node_type"`
 	Floor          string       `gorm:"column:floor;type:varchar(40);not null;default:''" json:"floor"`
 	BuildingNodeID *uint        `gorm:"column:building_node_id;index" json:"building_node_id"`
-	BuildingCode   string       `gorm:"column:building_code;type:varchar(50);not null;default:''" json:"building_code"`
 	BadgeLabel     string       `gorm:"column:badge_label;type:varchar(50);not null;default:''" json:"badge_label"`
 	FloorRange     string       `gorm:"column:floor_range;type:varchar(50);not null;default:''" json:"floor_range"`
-	ServiceStatus  string       `gorm:"column:service_status;type:varchar(40);not null;default:'open'" json:"service_status"`
+	ServiceStatus  string       `gorm:"column:service_status;type:varchar(120);not null;default:'open'" json:"service_status"`
+	StatusColor    string       `gorm:"column:status_color;type:text;not null;default:''" json:"status_color"`
 	CategoryID     *uint        `gorm:"column:category_id;index" json:"category_id"`
 	Keywords       string       `gorm:"column:keywords;type:text" json:"keywords"`
 	IndoorGuide    string       `gorm:"column:indoor_guide;type:text" json:"indoor_guide"`
@@ -218,13 +218,16 @@ func (ServicePoint) TableName() string {
 
 // Announcement represents a public notice banner displayed on the hospital navigation app.
 type Announcement struct {
-	ID        uint       `gorm:"primaryKey;column:id" json:"id"`
-	Title     string     `gorm:"column:title;type:varchar(255);not null" json:"title"`
-	Message   string     `gorm:"column:message;type:text;not null" json:"message"`
-	Level     string     `gorm:"column:level;type:varchar(40);not null;default:'info'" json:"level"`
-	IsActive  bool       `gorm:"column:is_active;not null;default:true;index" json:"is_active"`
-	ExpiresAt *time.Time `gorm:"column:expires_at" json:"expires_at"`
-	CreatedAt time.Time  `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	ID               uint       `gorm:"primaryKey;column:id" json:"id"`
+	Title            string     `gorm:"column:title;type:varchar(255);not null;default:''" json:"title"`
+	Message          string     `gorm:"column:message;type:text;not null;default:''" json:"message"`
+	Level            string     `gorm:"column:level;type:varchar(40);not null;default:'info'" json:"level"`
+	IsActive         bool       `gorm:"column:is_active;not null;default:true;index" json:"is_active"`
+	Images           JSONB      `gorm:"column:images;type:jsonb;not null;default:'[]'" json:"images"`
+	TargetBuildingID string     `gorm:"column:target_building_id;type:text;not null;default:''" json:"target_building_id"`
+	StartsAt         *time.Time `gorm:"column:starts_at" json:"starts_at"`
+	ExpiresAt        *time.Time `gorm:"column:expires_at" json:"expires_at"`
+	CreatedAt        time.Time  `gorm:"column:created_at;autoCreateTime" json:"created_at"`
 }
 
 func (Announcement) TableName() string {

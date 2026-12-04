@@ -1,6 +1,7 @@
 "use client";
 
 import "maplibre-gl/dist/maplibre-gl.css";
+import dynamic from "next/dynamic";
 import {
   memo,
   useCallback,
@@ -40,6 +41,7 @@ import {
   smoothPathWithFillets,
 } from "@/lib/hospital";
 import {
+  BUILDING_OPACITY_BUCKETS,
   apply3DOverrides,
   bindMapNodesTo3DBuildings,
   type Building3DProps,
@@ -55,6 +57,7 @@ import {
 import ActiveNavigationOverlay from "@/components/ActiveNavigationOverlay";
 import LanguageToggle from "@/components/LanguageToggle";
 import { useLanguage } from "@/contexts/LanguageContext";
+import type { GpsSignalTier } from "@/utils/gpsFilter";
 import {
   formatDistance,
   formatFloorCount,
@@ -63,6 +66,24 @@ import {
   translateMultiline,
   translatePlaceName,
 } from "@/lib/hospitalTranslations";
+
+const Fallback2DNavigationMap = dynamic(
+  () => import("./PublicNavigationMap"),
+  { ssr: false }
+);
+
+function isWebGL2Available(): boolean {
+  if (typeof document === "undefined") return false;
+  try {
+    const canvas = document.createElement("canvas");
+    const gl = canvas.getContext("webgl2");
+    if (!gl) return false;
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface Public3DMapLiveController {
   updateLivePose: (
@@ -74,6 +95,9 @@ export interface Public3DMapLiveController {
       dtSec?: number;
       cameraBearing?: number;
       turnLeanDeg?: number;
+      accuracyMeters?: number | null;
+      signalTier?: GpsSignalTier;
+      headingOnly?: boolean;
     }
   ) => void;
 }
@@ -89,7 +113,13 @@ interface Public3DMapProps {
   rawOriginCoords: [number, number];
   userHeadingDeg: number;
   gpsStatus: "idle" | "locating" | "ready" | "fallback";
+  showUserMarker?: boolean;
   gpsAccuracyMeters: number | null;
+  gpsSignalTier?: GpsSignalTier;
+  showWeakSignalPill?: boolean;
+  showLowAccuracyStartGuard?: boolean;
+  onDismissLowAccuracyStartGuard?: () => void;
+  onChooseManualOrigin?: () => void;
   followUser: boolean;
   headingUpMode: boolean;
   locateTrigger: number;
@@ -118,6 +148,7 @@ interface Public3DMapProps {
   voiceEnabled: boolean;
   isSimulatingWalk: boolean;
   recenterTrigger: number;
+  openLegendTrigger?: number;
   mockGpsEnabled: boolean;
   isMockWalking: boolean;
   mockWalkProgress: number;
@@ -503,6 +534,10 @@ const WORLD_OUTER_RING: [number, number][] = [
   [-180, -85],
 ];
 
+const PUBLIC_OPACITY_BUCKET_LAYER_IDS = BUILDING_OPACITY_BUCKETS.map(
+  (b) => `buildings-3d-op-${b}`
+);
+
 const VECTOR_3D_ONLY_LAYERS = [
   "campus-ground",
   "greens-fill",
@@ -519,6 +554,7 @@ const VECTOR_3D_ONLY_LAYERS = [
   "trees-3d",
   "walkways-3d",
   "buildings-3d",
+  ...PUBLIC_OPACITY_BUCKET_LAYER_IDS,
   "buildings-3d-translucent",
 ];
 
@@ -559,6 +595,7 @@ const INDOOR_NODE_TYPE_LABEL: Record<string, string> = {
 
 const BUILDING_INTERACTIVE_LAYERS = [
   "buildings-3d",
+  ...PUBLIC_OPACITY_BUCKET_LAYER_IDS,
   "buildings-3d-translucent",
   "buildings-2d-fill",
 ];
@@ -599,7 +636,13 @@ function Public3DMap({
   rawOriginCoords,
   userHeadingDeg,
   gpsStatus,
+  showUserMarker = true,
   gpsAccuracyMeters,
+  gpsSignalTier = "good",
+  showWeakSignalPill = false,
+  showLowAccuracyStartGuard = false,
+  onDismissLowAccuracyStartGuard,
+  onChooseManualOrigin,
   followUser,
   headingUpMode,
   locateTrigger,
@@ -628,6 +671,7 @@ function Public3DMap({
   voiceEnabled,
   isSimulatingWalk,
   recenterTrigger,
+  openLegendTrigger = 0,
   mockGpsEnabled,
   isMockWalking,
   mockWalkProgress,
@@ -666,6 +710,7 @@ function Public3DMap({
     cachedDataset
   );
   const [datasetError, setDatasetError] = useState(false);
+  const [webglUnavailable, setWebglUnavailable] = useState(false);
   const [overrides3D, setOverrides3D] = useState<Map3DOverridesPayload | null>(
     null
   );
@@ -675,6 +720,13 @@ function Public3DMap({
   const [forceTranslucent, setForceTranslucent] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
+
+  useEffect(() => {
+    if (openLegendTrigger > 0) {
+      setLegendOpen(true);
+      setControlsOpen(false);
+    }
+  }, [openLegendTrigger]);
   const [indoorBuildingId, setIndoorBuildingId] = useState<number | null>(null);
   const [indoorFloor, setIndoorFloor] = useState<string | null>(null);
   const [selectedCampusInfo, setSelectedCampusInfo] =
@@ -754,9 +806,11 @@ function Public3DMap({
   const isGuidedTourModeRef = useRef(isGuidedTourMode);
   const isPreviewingRouteRef = useRef(isPreviewingRoute);
   const followUserRef = useRef(followUser);
+  const headingUpModeRef = useRef(headingUpMode);
   const isSimulatingWalkRef = useRef(isSimulatingWalk);
   const chaseZoomRef = useRef<number>(getDefaultChaseZoom());
-  const avatarGroundHaloActiveRef = useRef<boolean>(false);
+  const avatarGroundMarkerRef = useRef<maplibregl.Marker | null>(null);
+  const activeOpacityBucketsRef = useRef<Set<number>>(new Set());
   const forceTranslucentRef = useRef(forceTranslucent);
   const mapViewModeRef = useRef(mapViewMode);
   const hoveredIdRef = useRef<string | number | null>(null);
@@ -787,6 +841,10 @@ function Public3DMap({
   useEffect(() => {
     followUserRef.current = followUser;
   }, [followUser]);
+
+  useEffect(() => {
+    headingUpModeRef.current = headingUpMode;
+  }, [headingUpMode]);
 
   useEffect(() => {
     isSimulatingWalkRef.current = isSimulatingWalk;
@@ -832,30 +890,29 @@ function Public3DMap({
     updateCharacterWorldScaleRef.current = updateCharacterWorldScale;
   }, [updateCharacterWorldScale]);
 
+  // Lightweight GPU-composited ground halo marker under 3D walking avatar (zero 60fps GeoJSON setData churn)
   const syncAvatarGroundHalo = useCallback(
     (map: maplibregl.Map, coords: [number, number] | null) => {
-      const haloSrc = map.getSource("avatarGroundHalo") as
-        | maplibregl.GeoJSONSource
-        | undefined;
-      if (!haloSrc) return;
       if (coords) {
-        avatarGroundHaloActiveRef.current = true;
-        haloSrc.setData({
-          type: "FeatureCollection",
-          features: [
-            {
-              type: "Feature",
-              properties: {},
-              geometry: {
-                type: "Point",
-                coordinates: [coords[1], coords[0]],
-              },
-            },
-          ],
-        });
-      } else if (avatarGroundHaloActiveRef.current) {
-        avatarGroundHaloActiveRef.current = false;
-        haloSrc.setData(EMPTY_FC);
+        if (!avatarGroundMarkerRef.current) {
+          const haloEl = document.createElement("div");
+          haloEl.className = "pointer-events-none";
+          haloEl.innerHTML =
+            '<div style="width:28px;height:28px;border-radius:9999px;background:radial-gradient(circle, rgba(20,184,166,0.34) 0%, rgba(15,118,110,0.14) 60%, rgba(15,118,110,0) 100%);border:1.5px solid rgba(255,255,255,0.85);will-change:transform,opacity;"></div>';
+          avatarGroundMarkerRef.current = new maplibregl.Marker({
+            element: haloEl,
+            anchor: "center",
+            pitchAlignment: "map",
+            rotationAlignment: "map",
+          })
+            .setLngLat([coords[1], coords[0]])
+            .addTo(map);
+        } else {
+          avatarGroundMarkerRef.current.setLngLat([coords[1], coords[0]]);
+        }
+      } else if (avatarGroundMarkerRef.current) {
+        avatarGroundMarkerRef.current.remove();
+        avatarGroundMarkerRef.current = null;
       }
     },
     []
@@ -901,6 +958,12 @@ function Public3DMap({
           );
         }
         map.setFilter("buildings-3d", ["==", ["get", "__xrayKey"], "__none__"]);
+        for (const bucket of activeOpacityBucketsRef.current) {
+          const layerId = `buildings-3d-op-${bucket}`;
+          if (map.getLayer(layerId)) {
+            map.setFilter(layerId, ["==", ["get", "__xrayKey"], "__none__"]);
+          }
+        }
         map.setFilter("buildings-3d-translucent", [
           "!=",
           ["get", "__xrayKey"],
@@ -939,7 +1002,21 @@ function Public3DMap({
       if (ids.length === 0) {
         hasTranslucentBuildingsRef.current = false;
         map.setLayoutProperty("buildings-3d-translucent", "visibility", "none");
-        map.setFilter("buildings-3d", ["!=", ["get", "__xrayKey"], "__none__"]);
+        map.setFilter("buildings-3d", [
+          "all",
+          ["!=", ["get", "__xrayKey"], "__none__"],
+          ["==", ["coalesce", ["get", "opacity_bucket"], 10], 10],
+        ]);
+        for (const bucket of activeOpacityBucketsRef.current) {
+          const layerId = `buildings-3d-op-${bucket}`;
+          if (map.getLayer(layerId)) {
+            map.setFilter(layerId, [
+              "all",
+              ["!=", ["get", "__xrayKey"], "__none__"],
+              ["==", ["get", "opacity_bucket"], bucket],
+            ]);
+          }
+        }
         map.setFilter("buildings-3d-translucent", [
           "==",
           ["get", "__xrayKey"],
@@ -955,9 +1032,20 @@ function Public3DMap({
           );
         }
         map.setFilter("buildings-3d", [
-          "!",
-          ["in", ["get", "__xrayKey"], ["literal", ids]],
+          "all",
+          ["!", ["in", ["get", "__xrayKey"], ["literal", ids]]],
+          ["==", ["coalesce", ["get", "opacity_bucket"], 10], 10],
         ]);
+        for (const bucket of activeOpacityBucketsRef.current) {
+          const layerId = `buildings-3d-op-${bucket}`;
+          if (map.getLayer(layerId)) {
+            map.setFilter(layerId, [
+              "all",
+              ["!", ["in", ["get", "__xrayKey"], ["literal", ids]]],
+              ["==", ["get", "opacity_bucket"], bucket],
+            ]);
+          }
+        }
         map.setFilter("buildings-3d-translucent", [
           "in",
           ["get", "__xrayKey"],
@@ -974,6 +1062,65 @@ function Public3DMap({
   } | null>(null);
   const recenterEasingUntilRef = useRef<number>(0);
   const lastChaseFrameAtRef = useRef<number>(0);
+  const isSimulatingWalkLocalRef = useRef<boolean>(isSimulatingWalk);
+  const isMockWalkingLocalRef = useRef<boolean>(isMockWalking);
+  const gpsStatusLocalRef = useRef(gpsStatus);
+  const gpsSignalTierLocalRef = useRef<GpsSignalTier>(gpsSignalTier);
+
+  useEffect(() => {
+    isSimulatingWalkLocalRef.current = isSimulatingWalk;
+  }, [isSimulatingWalk]);
+
+  useEffect(() => {
+    isMockWalkingLocalRef.current = isMockWalking;
+  }, [isMockWalking]);
+
+  useEffect(() => {
+    gpsStatusLocalRef.current = gpsStatus;
+  }, [gpsStatus]);
+
+  useEffect(() => {
+    gpsSignalTierLocalRef.current = gpsSignalTier;
+  }, [gpsSignalTier]);
+
+  const syncUserAccuracyHalo = useCallback(
+    (
+      map: maplibregl.Map,
+      coords: [number, number],
+      accuracyMeters: number | null,
+      hideHalo: boolean
+    ) => {
+      const accSrc = map.getSource("userAccuracy") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (!accSrc) return;
+
+      if (!hideHalo && accuracyMeters !== null && Number.isFinite(accuracyMeters)) {
+        // Clamp visual radius to 38m max so indoor GPS noise never blankets the map
+        const clampedRadius = Math.max(3, Math.min(38, accuracyMeters));
+        accHasDataRef.current = true;
+        accSrc.setData({
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {},
+              geometry: {
+                type: "Polygon",
+                coordinates: [
+                  createGeoJsonCircle(coords[0], coords[1], clampedRadius),
+                ],
+              },
+            },
+          ],
+        });
+      } else if (accHasDataRef.current) {
+        accHasDataRef.current = false;
+        accSrc.setData(EMPTY_FC);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     if (!followUser || !isNavigating) {
@@ -1037,6 +1184,23 @@ function Public3DMap({
         const map = mapRef.current;
         if (!map) return;
 
+        // Lightweight compass-only imperative path during normal browsing (never creates hidden marker, zero React re-render)
+        if (options?.headingOnly) {
+          userHeadingDegRef.current = headingDeg;
+          if (userMarkerRef.current && !isGuidedTourModeRef.current) {
+            userMarkerRef.current.setRotation(headingDeg);
+          }
+          if (
+            followUserRef.current &&
+            headingUpModeRef.current &&
+            !isNavigatingRef.current &&
+            !isPreviewingRouteRef.current
+          ) {
+            map.jumpTo({ bearing: headingDeg });
+          }
+          return;
+        }
+
         latestLivePoseRef.current = { coords, headingDeg };
 
         if (!userMarkerRef.current) {
@@ -1086,6 +1250,28 @@ function Public3DMap({
 
         if (isGuidedTourModeRef.current) {
           syncAvatarGroundHalo(map, coords);
+          syncUserAccuracyHalo(map, coords, null, true);
+        } else {
+          const effectiveTier = options?.signalTier ?? gpsSignalTierLocalRef.current;
+          const markerEl = userMarkerRef.current?.getElement();
+          if (markerEl) {
+            markerEl.style.transition = "opacity 220ms ease";
+            markerEl.style.opacity =
+              !mockGpsRef.current &&
+              !isSimulatingWalkLocalRef.current &&
+              effectiveTier === "weak"
+                ? "0.7"
+                : "1";
+          }
+
+          if (options?.accuracyMeters !== undefined) {
+            const hideHalo =
+              isSimulatingWalkLocalRef.current ||
+              isMockWalkingLocalRef.current ||
+              mockGpsRef.current ||
+              gpsStatusLocalRef.current !== "ready";
+            syncUserAccuracyHalo(map, coords, options.accuracyMeters, hideHalo);
+          }
         }
 
         if (isNavigatingRef.current && !isPreviewingRouteRef.current) {
@@ -1177,7 +1363,7 @@ function Public3DMap({
     return () => {
       liveControllerRef.current = null;
     };
-  }, [liveControllerRef, syncAvatarGroundHalo]);
+  }, [liveControllerRef, syncAvatarGroundHalo, syncUserAccuracyHalo]);
 
   useEffect(() => {
     mockGpsRef.current = mockGpsEnabled;
@@ -1332,7 +1518,20 @@ function Public3DMap({
         }
         : EMPTY_FC;
 
-    const map = new maplibregl.Map({
+    // Keep crisp Retina rendering on iOS/Android (note: iOS Safari caps hardwareConcurrency to 4 for privacy)
+    const adaptivePixelRatio =
+      typeof window !== "undefined"
+        ? Math.min(window.devicePixelRatio || 1, 1.75)
+        : 1;
+
+    if (!isWebGL2Available()) {
+      setWebglUnavailable(true);
+      return;
+    }
+
+    let map: maplibregl.Map;
+    try {
+      map = new maplibregl.Map({
       container: containerRef.current,
       center: dataset.meta.center || DEFAULT_3D_CENTER,
       zoom: DEFAULT_3D_ZOOM,
@@ -1344,10 +1543,7 @@ function Public3DMap({
       dragRotate: true,
       pitchWithRotate: true,
       touchPitch: true,
-      pixelRatio: Math.min(
-        typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
-        1.5
-      ),
+      pixelRatio: adaptivePixelRatio,
       fadeDuration: 150,
       maxBounds: [
         [104.1490, 17.1555],
@@ -1433,7 +1629,6 @@ function Public3DMap({
           connector: { type: "geojson", data: EMPTY_FC },
           tether: { type: "geojson", data: EMPTY_FC },
           userAccuracy: { type: "geojson", data: EMPTY_FC },
-          avatarGroundHalo: { type: "geojson", data: EMPTY_FC },
         },
         layers: [
           // Soft Apple-Maps-style background canvas
@@ -1680,14 +1875,14 @@ function Public3DMap({
               "fill-extrusion-vertical-gradient": true,
             },
           },
-          // Real-Time GPS Accuracy Halo Ring
+          // Real-Time GPS Accuracy Halo Ring (positioned beneath route lines and 3D buildings)
           {
             id: "user-accuracy-fill",
             type: "fill",
             source: "userAccuracy",
             paint: {
-              "fill-color": "#14B8A6",
-              "fill-opacity": 0.14,
+              "fill-color": "#0EA5E9",
+              "fill-opacity": 0.13,
             },
           },
           {
@@ -1695,9 +1890,9 @@ function Public3DMap({
             type: "line",
             source: "userAccuracy",
             paint: {
-              "line-color": "#0F766E",
-              "line-width": 1.4,
-              "line-opacity": 0.45,
+              "line-color": "#0284C7",
+              "line-width": 1.25,
+              "line-opacity": 0.36,
             },
           },
           // Already-walked Navigation Segment (Faded Slate Gray during Active Navigation)
@@ -1756,55 +1951,6 @@ function Public3DMap({
               "line-color": "#0EA5E9",
               "line-width": 6.5,
               "line-opacity": 1,
-            },
-          },
-          // Grounded glowing ring & contact anchor directly under the 3D walking character's feet
-          {
-            id: "avatar-ground-glow",
-            type: "circle",
-            source: "avatarGroundHalo",
-            paint: {
-              "circle-color": "#14B8A6",
-              "circle-opacity": 0.32,
-              "circle-blur": 0.55,
-              "circle-pitch-alignment": "map",
-              "circle-pitch-scale": "map",
-              "circle-radius": [
-                "interpolate",
-                ["exponential", 2],
-                ["zoom"],
-                15.5,
-                1.6,
-                20.4,
-                22,
-                22,
-                66,
-              ],
-            },
-          },
-          {
-            id: "avatar-ground-ring",
-            type: "circle",
-            source: "avatarGroundHalo",
-            paint: {
-              "circle-color": "#0F766E",
-              "circle-opacity": 0.22,
-              "circle-stroke-color": "#FFFFFF",
-              "circle-stroke-width": 1.6,
-              "circle-stroke-opacity": 0.85,
-              "circle-pitch-alignment": "map",
-              "circle-pitch-scale": "map",
-              "circle-radius": [
-                "interpolate",
-                ["exponential", 2],
-                ["zoom"],
-                15.5,
-                0.9,
-                20.4,
-                11,
-                22,
-                33,
-              ],
             },
           },
           {
@@ -1876,7 +2022,11 @@ function Public3DMap({
             id: "buildings-3d",
             type: "fill-extrusion",
             source: "buildings",
-            filter: ["!=", ["get", "__xrayKey"], "__none__"],
+            filter: [
+              "all",
+              ["!=", ["get", "__xrayKey"], "__none__"],
+              ["==", ["coalesce", ["get", "opacity_bucket"], 10], 10],
+            ],
             paint: {
               "fill-extrusion-color": [
                 "case",
@@ -1892,6 +2042,40 @@ function Public3DMap({
               "fill-extrusion-vertical-gradient": true,
             },
           },
+          // Per-Block Opacity Bucket Layers (10% - 90% stepped layers; default hidden until features populate a bucket)
+          ...BUILDING_OPACITY_BUCKETS.map((bucket) => ({
+            id: `buildings-3d-op-${bucket}`,
+            type: "fill-extrusion" as const,
+            source: "buildings",
+            layout: { visibility: "none" as const },
+            filter: [
+              "all",
+              ["!=", ["get", "__xrayKey"], "__none__"],
+              ["==", ["get", "opacity_bucket"], bucket],
+            ] as maplibregl.FilterSpecification,
+            paint: {
+              "fill-extrusion-color": [
+                "case",
+                ["boolean", ["get", "is_target"], false],
+                "#BE123C",
+                ["boolean", ["feature-state", "hover"], false],
+                "#14B8A6",
+                ["coalesce", ["get", "color"], "#94A3B8"],
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-height": [
+                "coalesce",
+                ["get", "height"],
+                12,
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-base": [
+                "coalesce",
+                ["get", "base_height"],
+                0,
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-opacity": bucket / 10,
+              "fill-extrusion-vertical-gradient": true,
+            },
+          })),
           // Translucent 3D Buildings (clean glass 0.18 opacity when occluding camera-to-character ray)
           {
             id: "buildings-3d-translucent",
@@ -2096,6 +2280,10 @@ function Public3DMap({
         ],
       },
     });
+    } catch {
+      setWebglUnavailable(true);
+      return;
+    }
 
     map.addControl(
       new maplibregl.NavigationControl({ visualizePitch: true }),
@@ -2295,58 +2483,69 @@ function Public3DMap({
       true
     );
 
-    // Single throttled hover handler across active building layers only (avoids 3x per-pixel hit-tests)
-    const activeHoverLayers = () =>
-      mapViewModeRef.current === "3d"
-        ? hasTranslucentBuildingsRef.current
-          ? ["buildings-3d", "buildings-3d-translucent"]
-          : ["buildings-3d"]
-        : ["buildings-2d-fill"];
+    // Single throttled hover handler across active building layers only (desktop fine-pointer devices only)
+    const activeHoverLayers = () => {
+      if (mapViewModeRef.current !== "3d") return ["buildings-2d-fill"];
+      const activeBucketLayers = Array.from(
+        activeOpacityBucketsRef.current,
+        (b) => `buildings-3d-op-${b}`
+      );
+      return hasTranslucentBuildingsRef.current
+        ? ["buildings-3d", ...activeBucketLayers, "buildings-3d-translucent"]
+        : ["buildings-3d", ...activeBucketLayers];
+    };
 
-    map.on("mousemove", (e) => {
-      if (
-        isNavigatingRef.current ||
-        isPreviewingRouteRef.current ||
-        map.isMoving()
-      ) {
-        return;
-      }
-      const now = performance.now();
-      if (now - lastHoverMoveAtRef.current < 80) return;
-      lastHoverMoveAtRef.current = now;
+    const hasFinePointer =
+      typeof window === "undefined" ||
+      typeof window.matchMedia !== "function" ||
+      window.matchMedia("(pointer: fine)").matches;
 
-      const hits = map.queryRenderedFeatures(e.point, {
-        layers: activeHoverLayers(),
-      });
-      const feat = hits[0];
-      if (!feat || feat.id === undefined) {
-        map.getCanvas().style.cursor = mockGpsRef.current ? "crosshair" : "";
+    if (hasFinePointer) {
+      map.on("mousemove", (e) => {
+        if (
+          isNavigatingRef.current ||
+          isPreviewingRouteRef.current ||
+          map.isMoving()
+        ) {
+          return;
+        }
+        const now = performance.now();
+        if (now - lastHoverMoveAtRef.current < 80) return;
+        lastHoverMoveAtRef.current = now;
+
+        const hits = map.queryRenderedFeatures(e.point, {
+          layers: activeHoverLayers(),
+        });
+        const feat = hits[0];
+        if (!feat || feat.id === undefined) {
+          map.getCanvas().style.cursor = mockGpsRef.current ? "crosshair" : "";
+          if (hoveredIdRef.current !== null) {
+            map.setFeatureState(
+              { source: "buildings", id: hoveredIdRef.current },
+              { hover: false }
+            );
+            hoveredIdRef.current = null;
+          }
+          return;
+        }
+
+        map.getCanvas().style.cursor = mockGpsRef.current
+          ? "crosshair"
+          : "pointer";
+        if (hoveredIdRef.current === feat.id) return;
         if (hoveredIdRef.current !== null) {
           map.setFeatureState(
             { source: "buildings", id: hoveredIdRef.current },
             { hover: false }
           );
-          hoveredIdRef.current = null;
         }
-        return;
-      }
-
-      map.getCanvas().style.cursor = mockGpsRef.current
-        ? "crosshair"
-        : "pointer";
-      if (hoveredIdRef.current === feat.id) return;
-      if (hoveredIdRef.current !== null) {
+        hoveredIdRef.current = feat.id;
         map.setFeatureState(
           { source: "buildings", id: hoveredIdRef.current },
-          { hover: false }
+          { hover: true }
         );
-      }
-      hoveredIdRef.current = feat.id;
-      map.setFeatureState(
-        { source: "buildings", id: hoveredIdRef.current },
-        { hover: true }
-      );
-    });
+      });
+    }
 
     const handleCanvasMouseLeave = () => {
       if (isNavigatingRef.current) return;
@@ -2380,6 +2579,8 @@ function Public3DMap({
         if (linkedNode) {
           setSelectedCampusInfo(null);
           onSelectBuildingRef.current(linkedNode);
+        } else if (props.is_blank && !props.short_name?.trim()) {
+          setSelectedCampusInfo(null);
         } else {
           setSelectedCampusInfo(props);
         }
@@ -2428,6 +2629,9 @@ function Public3DMap({
       resizeObserver.disconnect();
       userMarkerRef.current?.remove();
       rawGhostMarkerRef.current?.remove();
+      avatarGroundMarkerRef.current?.remove();
+      avatarGroundMarkerRef.current = null;
+      activeOpacityBucketsRef.current = new Set();
       targetMarkerRef.current?.remove();
       focusedMarkerRef.current?.remove();
       nextTurnMarkerRef.current?.remove();
@@ -2479,10 +2683,13 @@ function Public3DMap({
     setVis("raster-street", isStreet);
     setVis("campus-inverse-mask", isSat || isStreet);
 
-    // 2. Toggle 3D vector ground / extrusions vs 2D footprints
+    // 2. Toggle 3D vector ground / extrusions vs 2D footprints (skip empty opacity buckets)
     for (const id of VECTOR_3D_ONLY_LAYERS) {
       if (id === "buildings-3d-translucent") {
         setVis(id, is3D && hasTranslucentBuildingsRef.current);
+      } else if (id.startsWith("buildings-3d-op-")) {
+        const bucketNum = Number(id.slice("buildings-3d-op-".length));
+        setVis(id, is3D && activeOpacityBucketsRef.current.has(bucketNum));
       } else {
         setVis(id, is3D);
       }
@@ -2557,6 +2764,43 @@ function Public3DMap({
       type: "FeatureCollection",
       features: boundBuildings.features,
     } as unknown as GeoJSON.FeatureCollection);
+
+    // Dynamically enable ONLY non-empty opacity bucket layers (1..9) to avoid unused WebGL offscreen FBO passes
+    const nextActiveBuckets = new Set<number>();
+    for (const feat of boundBuildings.features) {
+      const b = feat.properties?.opacity_bucket;
+      if (typeof b === "number" && b >= 1 && b <= 9) {
+        nextActiveBuckets.add(b);
+      }
+    }
+    const prevActiveBuckets = activeOpacityBucketsRef.current;
+    activeOpacityBucketsRef.current = nextActiveBuckets;
+    const is3DNow = mapViewModeRef.current === "3d";
+    let bucketsChanged = nextActiveBuckets.size !== prevActiveBuckets.size;
+    for (const bucket of BUILDING_OPACITY_BUCKETS) {
+      const layerId = `buildings-3d-op-${bucket}`;
+      const hasFeatures = nextActiveBuckets.has(bucket);
+      if (hasFeatures !== prevActiveBuckets.has(bucket)) {
+        bucketsChanged = true;
+      }
+      if (map.getLayer(layerId)) {
+        map.setLayoutProperty(
+          layerId,
+          "visibility",
+          is3DNow && hasFeatures ? "visible" : "none"
+        );
+        if (hasFeatures && !prevActiveBuckets.has(bucket)) {
+          map.setFilter(layerId, [
+            "all",
+            ["!=", ["get", "__xrayKey"], "__none__"],
+            ["==", ["get", "opacity_bucket"], bucket],
+          ]);
+        }
+      }
+    }
+    if (bucketsChanged) {
+      lastGhostKeyRef.current = "__init__";
+    }
 
     const labelSrc = map.getSource("buildingLabels") as
       | maplibregl.GeoJSONSource
@@ -2983,6 +3227,14 @@ function Public3DMap({
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
+    if (!showUserMarker && !isGuidedTourMode && !mockGpsEnabled) {
+      userMarkerRef.current?.remove();
+      userMarkerRef.current = null;
+      syncAvatarGroundHalo(map, null);
+      syncUserAccuracyHalo(map, displayOriginCoords, null, true);
+      return;
+    }
+
     const desiredKind = isGuidedTourMode ? "avatar3d" : "arrow";
     const existingKind = userMarkerRef.current?.getElement().dataset.markerKind;
 
@@ -3037,50 +3289,32 @@ function Public3DMap({
       displayOriginCoords[0],
     ]);
     if (isGuidedTourMode) {
+      markerEl.style.opacity = "1";
       updateCharacterWorldScale(map.getZoom());
       syncAvatarGroundHalo(map, displayOriginCoords);
     } else {
+      markerEl.style.transition = "opacity 220ms ease";
+      markerEl.style.opacity =
+        !mockGpsEnabled && !isSimulatingWalk && gpsSignalTier === "weak"
+          ? "0.7"
+          : "1";
       userMarkerRef.current.setRotation(userHeadingDeg);
       syncAvatarGroundHalo(map, null);
     }
 
-    // Update real-time GPS accuracy circle around user (hidden in Guided 3D Tour)
-    const accSrc = map.getSource("userAccuracy") as
-      | maplibregl.GeoJSONSource
-      | undefined;
-    if (accSrc) {
-      if (
-        !isGuidedTourMode &&
-        !mockGpsEnabled &&
-        gpsStatus === "ready" &&
-        gpsAccuracyMeters !== null
-      ) {
-        const clampedRadius = Math.max(3, Math.min(45, gpsAccuracyMeters));
-        accHasDataRef.current = true;
-        accSrc.setData({
-          type: "FeatureCollection",
-          features: [
-            {
-              type: "Feature",
-              properties: {},
-              geometry: {
-                type: "Polygon",
-                coordinates: [
-                  createGeoJsonCircle(
-                    displayOriginCoords[0],
-                    displayOriginCoords[1],
-                    clampedRadius
-                  ),
-                ],
-              },
-            },
-          ],
-        });
-      } else if (accHasDataRef.current) {
-        accHasDataRef.current = false;
-        accSrc.setData(EMPTY_FC);
-      }
-    }
+    // Update real-time GPS accuracy halo around user (clamped <= 38m; auto-hidden in Simulation/Tour/Mock)
+    const hideAccuracyHalo =
+      isGuidedTourMode ||
+      isSimulatingWalk ||
+      isMockWalking ||
+      mockGpsEnabled ||
+      gpsStatus !== "ready";
+    syncUserAccuracyHalo(
+      map,
+      displayOriginCoords,
+      gpsAccuracyMeters,
+      hideAccuracyHalo
+    );
 
     const tetherSrc = map.getSource("tether") as
       | maplibregl.GeoJSONSource
@@ -3191,7 +3425,9 @@ function Public3DMap({
     rawOriginCoords,
     userHeadingDeg,
     gpsStatus,
+    showUserMarker,
     gpsAccuracyMeters,
+    gpsSignalTier,
     isSnappedToPath,
     closestPointOnPath,
     offPathDistanceM,
@@ -3202,12 +3438,21 @@ function Public3DMap({
     selectedIndoorBuildingId,
     mockGpsEnabled,
     mapReady,
+    syncUserAccuracyHalo,
   ]);
 
-  // Immediately pan to user's live GPS location when "ตำแหน่งฉัน" is tapped
+  // Immediately pan to user's live GPS location when "ตำแหน่งฉัน" is tapped (only when marker is active)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || isPreviewingRoute || locateTrigger <= 0) return;
+    if (
+      !map ||
+      !mapReady ||
+      isPreviewingRoute ||
+      locateTrigger <= 0 ||
+      (!showUserMarker && !isGuidedTourMode && !mockGpsEnabled)
+    ) {
+      return;
+    }
     map.stop();
     map.easeTo({
       center: [displayOriginCoords[1], displayOriginCoords[0]],
@@ -3220,7 +3465,7 @@ function Public3DMap({
     });
     // Only trigger on explicit locate button taps
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [locateTrigger, mapReady]);
+  }, [locateTrigger, mapReady, showUserMarker]);
 
   // 3D Route Preview Flight (1.1s overview fitBounds -> 4-10s rAF jumpTo flyover -> 1.1s destination hold -> begin active navigation)
   const handleSkipPreview = useCallback(() => {
@@ -3862,6 +4107,55 @@ function Public3DMap({
 
   const hasRoutePath = Boolean(routeData?.path && routeData.path.length >= 2);
 
+  if (webglUnavailable) {
+    return (
+      <div className="relative w-full h-full bg-[#E6EDF4]">
+        <Fallback2DNavigationMap
+          mapViewMode={mapViewMode === "3d" ? "street" : mapViewMode}
+          onChangeMapViewMode={onChangeMapViewMode}
+          buildings={buildings}
+          categories={categories}
+          displayOriginCoords={displayOriginCoords}
+          rawOriginCoords={rawOriginCoords}
+          userHeadingDeg={userHeadingDeg}
+          gpsStatus={gpsStatus}
+          gpsAccuracyMeters={gpsAccuracyMeters}
+          followUser={followUser}
+          headingUpMode={headingUpMode}
+          locateTrigger={locateTrigger}
+          isSnappedToPath={isSnappedToPath}
+          isAutoRerouting={isAutoRerouting}
+          distanceToTargetMeters={distanceToTargetMeters}
+          focusedNode={focusedNode}
+          targetBuilding={targetBuilding}
+          routeData={routeData}
+          isNavigating={isNavigating}
+          navProgress={navProgress}
+          voiceEnabled={voiceEnabled}
+          isSimulatingWalk={isSimulatingWalk}
+          recenterTrigger={recenterTrigger}
+          mockGpsEnabled={mockGpsEnabled}
+          isMockWalking={isMockWalking}
+          mockWalkProgress={mockWalkProgress}
+          hasLeftPanelOpen={hasLeftPanelOpen}
+          onSelectBuilding={onSelectBuilding}
+          onLocateMe={onLocateMe}
+          onChangeFollowUser={onChangeFollowUser}
+          onToggleHeadingUp={onToggleHeadingUp}
+          onToggleVoice={onToggleVoice}
+          onToggleSimulateWalk={onToggleSimulateWalk}
+          onEndNavigation={onEndNavigation}
+          onRecenterNavigation={onRecenterNavigation}
+          onToggleMockGps={onToggleMockGps}
+          onMockMapClick={onMockMapClick}
+          onToggleMockWalk={onToggleMockWalk}
+          onChangeMockProgress={onChangeMockProgress}
+          onResetMockWalk={onResetMockWalk}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="relative w-full h-full bg-[#E6EDF4]">
       <div ref={containerRef} className="w-full h-full" />
@@ -4010,6 +4304,11 @@ function Public3DMap({
           totalStepsCount={totalStepsCount}
           offPathDistanceM={offPathDistanceM}
           isAutoRerouting={isAutoRerouting}
+          showWeakSignalPill={showWeakSignalPill}
+          showLowAccuracyStartGuard={showLowAccuracyStartGuard}
+          gpsAccuracyMeters={gpsAccuracyMeters}
+          onDismissLowAccuracyStartGuard={onDismissLowAccuracyStartGuard}
+          onChooseManualOrigin={onChooseManualOrigin}
           followUser={followUser}
           voiceEnabled={voiceEnabled}
           isSimulatingWalk={isSimulatingWalk}
@@ -4043,7 +4342,9 @@ function Public3DMap({
         className={`pointer-events-none absolute right-3 md:right-3.5 z-[410] flex flex-col items-end gap-2.5 ${isNavigating ? "top-40 sm:top-36" : "top-[120px] md:top-3.5"
           }`}
       >
-        {!isNavigating && <LanguageToggle />}
+        {!isNavigating && (
+          <LanguageToggle isDarkBackground={mapViewMode === "satellite"} />
+        )}
 
         <div
           className={`pointer-events-auto relative rounded-2xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.12)] divide-y divide-slate-200/70 ${isNavigating ? "bg-white/96" : "bg-white/96"

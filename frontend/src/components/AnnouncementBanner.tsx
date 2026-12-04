@@ -5,13 +5,22 @@ import {
   AlertTriangle,
   ChevronLeft,
   ChevronRight,
+  Images,
   Info,
+  MapPin,
   Megaphone,
   X,
 } from "lucide-react";
-import type { Announcement } from "@/lib/api";
+import {
+  getAnnouncementImages,
+  type Announcement,
+  type MapNode,
+} from "@/lib/api";
 import { useLanguage } from "@/contexts/LanguageContext";
-import { getAnnouncementText } from "@/lib/hospitalTranslations";
+import {
+  getAnnouncementText,
+  getBuildingName,
+} from "@/lib/hospitalTranslations";
 
 const DISMISSED_STORAGE_KEY = "sakon_nav_dismissed_announcements_v1";
 const SEEN_STORAGE_KEY = "sakon_nav_seen_announcements_v1";
@@ -44,22 +53,35 @@ function saveIdSet(storage: "session" | "local", key: string, ids: Set<number>) 
 
 interface AnnouncementBannerProps {
   announcements: Announcement[];
+  buildings?: MapNode[];
   compact?: boolean;
   floating?: boolean;
+  reopenSignal?: number;
+  onOpenDetail?: (announcement: Announcement) => void;
+  onNavigateToBuilding?: (building: MapNode) => void;
 }
 
 function isAnnouncementActiveNow(item: Announcement): boolean {
   if (!item.is_active) return false;
+  const now = Date.now();
+  if (item.starts_at) {
+    const startMs = Date.parse(item.starts_at);
+    if (!Number.isNaN(startMs) && startMs > now) return false;
+  }
   if (!item.expires_at) return true;
   const expMs = Date.parse(item.expires_at);
   if (Number.isNaN(expMs)) return true;
-  return expMs > Date.now();
+  return expMs > now;
 }
 
 export default function AnnouncementBanner({
   announcements,
+  buildings = [],
   compact = false,
   floating = false,
+  reopenSignal = 0,
+  onOpenDetail,
+  onNavigateToBuilding,
 }: AnnouncementBannerProps) {
   const { lang, t } = useLanguage();
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(() =>
@@ -74,6 +96,15 @@ export default function AnnouncementBanner({
     setDismissedIds(loadIdSet("session", DISMISSED_STORAGE_KEY));
     setSeenIds(loadIdSet("local", SEEN_STORAGE_KEY));
   }, []);
+
+  // Allow external triggers (e.g. main menu drawer) to reopen dismissed announcements cleanly
+  useEffect(() => {
+    if (!reopenSignal || reopenSignal <= 0) return;
+    const empty = new Set<number>();
+    setDismissedIds(empty);
+    saveIdSet("session", DISMISSED_STORAGE_KEY, empty);
+    setCurrentIdx(0);
+  }, [reopenSignal]);
 
   const activeList = announcements.filter((a) => isAnnouncementActiveNow(a));
   const visible = activeList.filter((a) => !dismissedIds.has(a.id));
@@ -142,7 +173,7 @@ export default function AnnouncementBanner({
     level === "urgent" || level === "danger" || level === "error"
       ? {
           wrap: "bg-[#FFE4E6] border-rose-200 text-[#9F1239]",
-          iconBg: "bg-[#BE123C] text-white",
+          iconColor: "text-red-600",
           badge: "bg-white/80 text-[#BE123C] border-rose-200",
           btn: "hover:bg-rose-200/70 text-[#9F1239]",
           Icon: AlertTriangle,
@@ -150,20 +181,28 @@ export default function AnnouncementBanner({
       : level === "warning"
       ? {
           wrap: "bg-amber-50 border-amber-200 text-amber-950",
-          iconBg: "bg-amber-500 text-white",
+          iconColor: "text-amber-500",
           badge: "bg-white/80 text-amber-800 border-amber-200",
           btn: "hover:bg-amber-200/60 text-amber-900",
           Icon: Megaphone,
         }
       : {
           wrap: "bg-teal-50 border-teal-200 text-[#0F172A]",
-          iconBg: "bg-[#0F766E] text-white",
+          iconColor: "text-teal-600",
           badge: "bg-white/80 text-[#0F766E] border-teal-200",
           btn: "hover:bg-teal-200/60 text-[#0F766E]",
           Icon: Info,
         };
 
   const LevelIcon = palette.Icon;
+  const activeImages = getAnnouncementImages(active);
+  const displayTitle =
+    activeTitle.trim() || t("ประกาศโรงพยาบาล", "Hospital Notice");
+  const trimmedMessage = activeMessage.trim();
+  const targetBuildingId = (active.target_building_id || "").trim();
+  const linkedBuilding = targetBuildingId
+    ? buildings.find((b) => String(b.id) === targetBuildingId) ?? null
+    : null;
 
   const handleDismiss = () => {
     setDismissedIds((prev) => {
@@ -178,29 +217,148 @@ export default function AnnouncementBanner({
     setCurrentIdx(0);
   };
 
+  if (floating) {
+    return (
+      <div
+        role="status"
+        aria-live="polite"
+        className="pointer-events-auto w-[340px] sm:w-[360px] max-w-[calc(100vw-24px)] rounded-2xl bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-slate-200/80 shadow-[0_8px_28px_rgba(15,23,42,0.12)] overflow-hidden text-slate-900"
+      >
+        {/* 1. Compact Top Header Bar + Full Body Text directly beneath title */}
+        <div className="px-3.5 py-2.5 space-y-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0 flex-1">
+              <LevelIcon
+                strokeWidth={2}
+                className={`w-5 h-5 shrink-0 mt-0.5 bg-transparent ${palette.iconColor}`}
+              />
+              <div className="flex items-center gap-1.5 min-w-0 flex-1 flex-wrap pt-0.5">
+                <p className="text-[13.5px] font-semibold text-slate-900 leading-snug">
+                  {displayTitle}
+                </p>
+                {visible.length > 1 && (
+                  <span className="text-[11px] font-medium text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md shrink-0 tabular-nums">
+                    {safeIdx + 1}/{visible.length}
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="flex items-center gap-0.5 shrink-0">
+              {visible.length > 1 && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCurrentIdx(
+                        (prev) => (prev - 1 + visible.length) % visible.length
+                      )
+                    }
+                    aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
+                    className="w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <ChevronLeft size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCurrentIdx((prev) => (prev + 1) % visible.length)
+                    }
+                    aria-label={t("ประกาศถัดไป", "Next announcement")}
+                    className="w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+                  >
+                    <ChevronRight size={15} />
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={handleDismiss}
+                aria-label={t("ปิดประกาศ", "Dismiss announcement")}
+                className="w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
+              >
+                <X size={15} />
+              </button>
+            </div>
+          </div>
+
+          {/* 2. Full Body Text directly under the title (no line-clamp, omitted when empty) */}
+          {trimmedMessage && (
+            <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">
+              {trimmedMessage}
+            </p>
+          )}
+        </div>
+
+        {/* 3. Full-Bleed Edge-to-Edge Cover Image (tap image to open zoomable lightbox/carousel) */}
+        {activeImages.length > 0 && (
+          <button
+            type="button"
+            onClick={() => onOpenDetail?.(active)}
+            aria-label={t(
+              `ขยายดูรูปภาพ ${displayTitle}`,
+              `Expand image for ${displayTitle}`
+            )}
+            className="w-full block relative group cursor-pointer bg-slate-50 border-t border-slate-100 overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-700/40"
+          >
+            {/* eslint-disable-next-line @next/next/no-img-element */}
+            <img
+              src={activeImages[0]}
+              alt={displayTitle}
+              className="w-full aspect-[16/9] max-h-[195px] object-cover object-center block group-hover:opacity-95 transition-opacity"
+            />
+            {activeImages.length > 1 && (
+              <span className="absolute top-2 right-2 bg-slate-900/85 md:bg-slate-900/65 md:backdrop-blur-sm text-white text-[10.5px] font-medium px-2 py-0.5 rounded-md flex items-center gap-1 tabular-nums">
+                <Images size={11} className="shrink-0" />
+                <span>
+                  {t(
+                    `1/${activeImages.length} รูป`,
+                    `1/${activeImages.length}`
+                  )}
+                </span>
+              </span>
+            )}
+          </button>
+        )}
+
+        {/* 4. Optional Target Building Shortcut Footer (only rendered when linked to a building) */}
+        {linkedBuilding && onNavigateToBuilding && (
+          <div className="px-3.5 py-2 border-t border-slate-100 bg-slate-50/50 flex items-center justify-end">
+            <button
+              type="button"
+              onClick={() => onNavigateToBuilding(linkedBuilding)}
+              title={getBuildingName(linkedBuilding, lang)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-slate-200/80 hover:border-teal-300 hover:text-teal-700 text-xs font-medium text-slate-700 max-w-full transition-colors cursor-pointer"
+            >
+              <MapPin size={13} className="text-teal-700 shrink-0" />
+              <span className="truncate">
+                {getBuildingName(linkedBuilding, lang)}
+              </span>
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div
       role="status"
       aria-live="polite"
-      className={
-        floating
-          ? "pointer-events-auto rounded-2xl bg-white/94 backdrop-blur-xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.10)] px-3 py-2.5 text-[#0F172A]"
-          : `shrink-0 border-b ${palette.wrap} ${
-              compact ? "px-3 py-2" : "px-4 py-2.5"
-            }`
-      }
+      className={`shrink-0 border-b ${palette.wrap} ${
+        compact ? "px-3 py-2" : "px-4 py-2.5"
+      }`}
     >
-      <div className="flex items-start gap-2.5">
-        <div
-          className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 mt-0.5 shadow-xs ${palette.iconBg}`}
-        >
-          <LevelIcon className="w-4 h-4" />
-        </div>
+      <div className="flex items-start gap-2">
+        <LevelIcon
+          strokeWidth={2}
+          className={`w-5 h-5 shrink-0 mt-0.5 bg-transparent ${palette.iconColor}`}
+        />
 
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2 flex-wrap">
             <p className="font-heading text-xs sm:text-[13px] font-bold leading-snug">
-              {activeTitle}
+              {displayTitle}
             </p>
             {visible.length > 1 && (
               <span
@@ -210,9 +368,9 @@ export default function AnnouncementBanner({
               </span>
             )}
           </div>
-          {activeMessage && (
-            <p className="text-xs opacity-90 leading-relaxed mt-0.5">
-              {activeMessage}
+          {trimmedMessage && (
+            <p className="text-xs opacity-90 leading-relaxed mt-0.5 line-clamp-2">
+              {trimmedMessage}
             </p>
           )}
         </div>

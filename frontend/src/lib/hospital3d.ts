@@ -3,6 +3,19 @@ import { calculateDistanceMeters, classifyBuilding } from "./hospital";
 
 export type MapViewMode = "3d" | "satellite" | "street";
 
+/** Stepped 10% opacity buckets (1..9 => 0.1..0.9; 10 => default opaque 1.0). */
+export const BUILDING_OPACITY_BUCKETS = [1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
+
+export function normalizeBuildingOpacity(raw?: number | null): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return 1;
+  return Math.max(0.1, Math.min(1, Math.round(raw * 100) / 100));
+}
+
+export function computeOpacityBucket(raw?: number | null): number {
+  const normalized = normalizeBuildingOpacity(raw);
+  return Math.max(1, Math.min(10, Math.round(normalized * 10)));
+}
+
 export interface GeoJSONPolygonFeature<P = Record<string, unknown>> {
   type: "Feature";
   id?: string | number;
@@ -49,9 +62,12 @@ export interface Building3DProps {
   keywords?: string;
   indoor_guide?: string;
   color: string;
+  opacity?: number;
+  opacity_bucket?: number;
   source: string;
   has_helipad?: boolean;
   is_wing?: boolean;
+  is_blank?: boolean;
   parent_id?: string | null;
   width_m?: number;
   depth_m?: number;
@@ -77,7 +93,9 @@ export interface Building3DOverride {
   height: number;
   base_height: number;
   color: string;
+  opacity?: number;
   hidden?: boolean;
+  is_blank?: boolean;
   linked_node_id?: number | null;
   polygon_ring?: [number, number][];
 }
@@ -88,6 +106,7 @@ export interface Custom3DPart {
   name: string;
   short_name: string;
   is_wing: boolean;
+  is_blank?: boolean;
   center_lat: number;
   center_lng: number;
   width_m: number;
@@ -96,6 +115,7 @@ export interface Custom3DPart {
   height: number;
   base_height: number;
   color: string;
+  opacity?: number;
   linked_node_id?: number | null;
   polygon_ring?: [number, number][];
 }
@@ -225,6 +245,7 @@ export interface SakonHospital3DDataset {
       id: string;
       name: string;
       height: number;
+      base_height?: number;
     }>[];
   };
   covered_walkway_lines?: {
@@ -737,7 +758,15 @@ export function apply3DOverrides(
   for (const feat of dataset.buildings.features) {
     const ov = overrides[feat.properties.id];
     if (!ov) {
-      updatedBuildings.push(feat);
+      const baseOp = normalizeBuildingOpacity(feat.properties.opacity);
+      updatedBuildings.push({
+        ...feat,
+        properties: {
+          ...feat.properties,
+          opacity: baseOp,
+          opacity_bucket: computeOpacityBucket(baseOp),
+        },
+      });
       continue;
     }
     if (ov.hidden) {
@@ -762,7 +791,9 @@ export function apply3DOverrides(
         short_name:
           ov.short_name !== undefined
             ? ov.short_name
-            : feat.properties.short_name,
+            : ov.is_blank
+              ? ""
+              : feat.properties.short_name,
         center_lat: centroid.lat,
         center_lng: centroid.lng,
         width_m: nextW,
@@ -772,6 +803,12 @@ export function apply3DOverrides(
         base_height: ov.base_height ?? feat.properties.base_height ?? 0,
         levels: Math.max(1, Math.round((ov.height ?? feat.properties.height) / 4)),
         color: ov.color || feat.properties.color,
+        opacity: normalizeBuildingOpacity(ov.opacity ?? feat.properties.opacity),
+        opacity_bucket: computeOpacityBucket(ov.opacity ?? feat.properties.opacity),
+        is_blank:
+          ov.is_blank !== undefined
+            ? ov.is_blank
+            : feat.properties.is_blank ?? false,
         linked_node_id:
           ov.linked_node_id !== undefined
             ? ov.linked_node_id
@@ -798,16 +835,23 @@ export function apply3DOverrides(
       type: "Feature",
       properties: {
         id: part.id,
-        name: part.name || "ส่วนยื่นอาคาร 3D",
-        short_name: part.is_wing ? "" : part.short_name || part.name || "",
+        name: part.name || (part.is_blank ? "บล็อกเปล่า" : "ส่วนยื่นอาคาร 3D"),
+        short_name: part.is_wing
+          ? ""
+          : part.is_blank
+            ? (part.short_name || "").trim()
+            : part.short_name || part.name || "",
         category: "support",
         levels: Math.max(1, Math.round(part.height / 4)),
         height: part.height,
         base_height: part.base_height || 0,
-        priority: part.is_wing ? 3 : 2,
-        color: part.color || "#E2E8F0",
+        priority: part.is_wing || part.is_blank ? 3 : 2,
+        color: part.color || (part.is_blank ? "#94A3B8" : "#E2E8F0"),
+        opacity: normalizeBuildingOpacity(part.opacity),
+        opacity_bucket: computeOpacityBucket(part.opacity),
         source: "admin-custom-3d",
         is_wing: part.is_wing,
+        is_blank: Boolean(part.is_blank),
         parent_id: part.parent_id || null,
         width_m: part.width_m,
         depth_m: part.depth_m,
@@ -888,7 +932,7 @@ export function apply3DOverrides(
         },
         geometry: {
           type: "Polygon",
-          coordinates: [getPolyRing(30, 18)],
+          coordinates: [getPolyRing(24, 14)],
         },
       });
       if (el.name?.trim()) {
@@ -914,7 +958,7 @@ export function apply3DOverrides(
         },
         geometry: {
           type: "Polygon",
-          coordinates: [getPolyRing(24, 16)],
+          coordinates: [getPolyRing(20, 20)],
         },
       });
     } else if (el.kind === "water") {
@@ -926,7 +970,7 @@ export function apply3DOverrides(
         },
         geometry: {
           type: "Polygon",
-          coordinates: [getPolyRing(28, 18)],
+          coordinates: [getPolyRing(22, 16)],
         },
       });
       if (el.name?.trim()) {
@@ -949,11 +993,12 @@ export function apply3DOverrides(
         properties: {
           id: el.id,
           name: el.name || "ทางเชื่อมมีหลังคา",
-          height: el.height ?? 4.2,
+          height: el.height ?? 6.5,
+          base_height: el.base_height ?? 3.5,
         },
         geometry: {
           type: "Polygon",
-          coordinates: [getPolyRing(26, 4.5)],
+          coordinates: [getPolyRing(20, 4)],
         },
       });
     } else if (el.kind === "tree") {
@@ -961,16 +1006,16 @@ export function apply3DOverrides(
         type: "Feature",
         properties: {
           id: el.id,
-          base_height: el.base_height ?? 2,
-          height: el.height ?? 6.5,
-          color: el.color || "#4D9A3D",
+          base_height: el.base_height ?? 1.5,
+          height: el.height ?? 6,
+          color: el.color || "#22c55e",
         },
         geometry: {
           type: "Polygon",
           coordinates: [
             hasRing
               ? closePolygonRing(el.polygon_ring!)
-              : createCircleRing(el.center_lat, el.center_lng, el.radius_m ?? 3.5),
+              : createCircleRing(el.center_lat, el.center_lng, el.radius_m ?? 3.5, 16),
           ],
         },
       });
@@ -1126,6 +1171,7 @@ export function bindMapNodesTo3DBuildings(
 
   // 0. Honor explicit admin-assigned linked_node_id first (supports multi-block buildings & wings!)
   for (const f of clonedFeatures) {
+    if (f.properties.is_blank) continue;
     const explicitId = f.properties.linked_node_id;
     if (explicitId && dbNodeById.has(explicitId)) {
       const node = dbNodeById.get(explicitId)!;
@@ -1153,9 +1199,15 @@ export function bindMapNodesTo3DBuildings(
     }
     let matched: GeoJSONPolygonFeature<Building3DProps> | null = null;
 
-    // 1. Exact Point-in-Polygon containment check (skip architectural wings)
+    // 1. Exact Point-in-Polygon containment check (skip architectural wings & standalone blank blocks)
     for (const f of clonedFeatures) {
-      if (f.properties.is_wing || claimedFeatureIds.has(f.properties.id)) continue;
+      if (
+        f.properties.is_wing ||
+        f.properties.is_blank ||
+        claimedFeatureIds.has(f.properties.id)
+      ) {
+        continue;
+      }
       const ring = f.geometry.coordinates[0];
       if (ring && pointInRing(node.lng, node.lat, ring)) {
         matched = f;
@@ -1167,7 +1219,13 @@ export function bindMapNodesTo3DBuildings(
     if (!matched) {
       let bestDist = 32;
       for (const f of clonedFeatures) {
-        if (f.properties.is_wing || claimedFeatureIds.has(f.properties.id)) continue;
+        if (
+          f.properties.is_wing ||
+          f.properties.is_blank ||
+          claimedFeatureIds.has(f.properties.id)
+        ) {
+          continue;
+        }
         const d = calculateDistanceMeters(
           node.lat,
           node.lng,
@@ -1319,10 +1377,13 @@ export function bindMapNodesTo3DBuildings(
   // Generate GeoJSON point labels for MapLibre Symbol Layers (skip architectural wings & empty labels)
   const labelFeatures: GeoJSONPointFeature<BuildingLabelProps>[] =
     clonedFeatures
-      .filter((f) => !f.properties.is_wing && Boolean(f.properties.short_name))
+      .filter(
+        (f) => !f.properties.is_wing && Boolean(f.properties.short_name?.trim())
+      )
       .map((f) => {
         const p = f.properties;
         const isTarget = Boolean(p.is_target);
+        const hasCustomBlankLabel = Boolean(p.is_blank && p.short_name?.trim());
         return {
           type: "Feature",
           properties: {
@@ -1330,11 +1391,11 @@ export function bindMapNodesTo3DBuildings(
             name: p.name,
             short_name: p.short_name,
             category: p.category,
-            priority: isTarget ? 1 : p.priority,
+            priority: isTarget || hasCustomBlankLabel ? 1 : p.priority,
             height: p.height,
             is_target: isTarget,
             linked_node_id: p.linked_node_id ?? null,
-            sort_key: isTarget ? 0 : p.priority === 1 ? 10 : p.linked_node_id ? 20 : 30,
+            sort_key: isTarget ? 0 : p.priority === 1 || hasCustomBlankLabel ? 10 : p.linked_node_id ? 20 : 30,
           },
           geometry: {
             type: "Point",

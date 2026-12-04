@@ -22,10 +22,12 @@ import {
 } from "lucide-react";
 import type { MapEdge, MapNode, SurveyTrack } from "@/lib/api";
 import {
+  BUILDING_OPACITY_BUCKETS,
   apply3DOverrides,
   bindMapNodesTo3DBuildings,
   closePolygonRing,
   computeElementAreaMetrics,
+  createCircleRing,
   createRectBuildingRing,
   ringCentroid,
   rotatePolygonRingAroundCenter,
@@ -33,6 +35,7 @@ import {
   type Building3DOverride,
   type Building3DProps,
   type CustomMapElement,
+  type CustomMapElementKind,
   type Map3DOverridesPayload,
   type MapViewMode,
   type SakonHospital3DDataset,
@@ -42,6 +45,30 @@ import type {
   AdminEditorMode,
   DraftPathPoint,
 } from "@/components/maps/AdminMapEditor";
+
+export type PlacementGhostTool = "block3d" | CustomMapElementKind;
+
+const ADMIN_OPACITY_BUCKET_LAYER_IDS = BUILDING_OPACITY_BUCKETS.map(
+  (b) => `buildings-3d-op-${b}`
+);
+const ADMIN_ALL_BUILDING_LAYER_IDS = [
+  "buildings-3d-solid",
+  ...ADMIN_OPACITY_BUCKET_LAYER_IDS,
+  "buildings-3d-translucent",
+];
+
+export interface PlacementGhostTemplate {
+  tool?: PlacementGhostTool;
+  width_m: number;
+  depth_m: number;
+  radius_m?: number;
+  angle_deg: number;
+  height: number;
+  base_height?: number;
+  color: string;
+  outline_color?: string;
+  fill_opacity?: number;
+}
 
 interface Admin3DMapEditorProps {
   readOnly?: boolean;
@@ -65,13 +92,7 @@ interface Admin3DMapEditorProps {
   onLiveTransformElement?: (patch: Partial<CustomMapElement>) => void;
   onDoubleClickElement?: () => void;
   isPlacingBlock3D?: boolean;
-  ghostBlockTemplate?: {
-    width_m: number;
-    depth_m: number;
-    angle_deg: number;
-    height: number;
-    color: string;
-  };
+  ghostBlockTemplate?: PlacementGhostTemplate;
   onCancelPlacement3D?: () => void;
   showSatelliteUnderlay?: boolean;
   buildingOpacity?: number;
@@ -82,7 +103,7 @@ interface Admin3DMapEditorProps {
   onBeginTransform3D?: () => void;
   onLiveTransform3D?: (patch: Partial<Building3DOverride>) => void;
   onMapCenterChange?: (lat: number, lng: number) => void;
-  onMapClick: (lat: number, lng: number) => void;
+  onMapClick: (lat: number, lng: number, options?: { shiftKey?: boolean }) => void;
   onNodeClick: (node: MapNode) => void;
   onDragNodeEnd?: (node: MapNode, newLat: number, newLng: number) => void;
   onEdgeClick: (edge: MapEdge) => void;
@@ -155,6 +176,245 @@ function lngLatToLocalMeters(
   return {
     lx: dx * cosA - dy * sinA,
     ly: dx * sinA + dy * cosA,
+  };
+}
+
+function buildCursorGhostFeatures(
+  lat: number,
+  lng: number,
+  tpl?: PlacementGhostTemplate
+): GeoJSON.FeatureCollection {
+  const tool: PlacementGhostTool = tpl?.tool ?? "block3d";
+  const angleDeg = tpl?.angle_deg ?? -24;
+
+  if (tool === "tree") {
+    const radiusM = tpl?.radius_m ?? 3.5;
+    const ring = createCircleRing(lat, lng, radiusM, 16);
+    return {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {
+            render_mode: "extrusion",
+            height: tpl?.height ?? 6,
+            base_height: tpl?.base_height ?? 1.5,
+            color: tpl?.color ?? "#22c55e",
+            outline_color: tpl?.outline_color ?? "#15803d",
+            is_marking: false,
+          },
+          geometry: {
+            type: "Polygon",
+            coordinates: [ring],
+          },
+        },
+      ],
+    };
+  }
+
+  if (tool === "walkway") {
+    const widthM = tpl?.width_m ?? 20;
+    const depthM = tpl?.depth_m ?? 4;
+    const ring = createRectBuildingRing(lat, lng, widthM, depthM, angleDeg);
+    return {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {
+            render_mode: "extrusion",
+            height: tpl?.height ?? 6.5,
+            base_height: tpl?.base_height ?? 3.5,
+            color: tpl?.color ?? "#e0f2fe",
+            outline_color: tpl?.outline_color ?? "#38bdf8",
+            is_marking: false,
+          },
+          geometry: {
+            type: "Polygon",
+            coordinates: [ring],
+          },
+        },
+      ],
+    };
+  }
+
+  if (tool === "parking") {
+    const widthM = tpl?.width_m ?? 24;
+    const depthM = tpl?.depth_m ?? 14;
+    const ring = createRectBuildingRing(lat, lng, widthM, depthM, angleDeg);
+    const hw = widthM / 2;
+    const hd = depthM / 2;
+    const bayDepth = Math.min(4.2, depthM * 0.32);
+    const bayStep = 3.0;
+    const features: GeoJSON.Feature[] = [
+      {
+        type: "Feature",
+        properties: {
+          render_mode: "polygon",
+          color: tpl?.color ?? "#64748b",
+          fill_opacity: tpl?.fill_opacity ?? 0.5,
+          outline_color: tpl?.outline_color ?? "#334155",
+          is_marking: false,
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [ring],
+        },
+      },
+      // Center driving lane guide
+      {
+        type: "Feature",
+        properties: {
+          render_mode: "marking",
+          outline_color: "#f8fafc",
+          is_marking: true,
+        },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            localOffsetToLngLat(lat, lng, angleDeg, -hw + 1.2, 0),
+            localOffsetToLngLat(lat, lng, angleDeg, hw - 1.2, 0),
+          ],
+        },
+      },
+    ];
+    // Subtle perpendicular parking bay dividers along top and bottom rows
+    for (let x = -hw + bayStep; x <= hw - bayStep + 0.01; x += bayStep) {
+      features.push(
+        {
+          type: "Feature",
+          properties: {
+            render_mode: "marking",
+            outline_color: "#f8fafc",
+            is_marking: true,
+          },
+          geometry: {
+            type: "LineString",
+            coordinates: [
+              localOffsetToLngLat(lat, lng, angleDeg, x, -hd + 0.4),
+              localOffsetToLngLat(lat, lng, angleDeg, x, -hd + bayDepth),
+            ],
+          },
+        },
+        {
+          type: "Feature",
+          properties: {
+            render_mode: "marking",
+            outline_color: "#f8fafc",
+            is_marking: true,
+          },
+          geometry: {
+            type: "LineString",
+            coordinates: [
+              localOffsetToLngLat(lat, lng, angleDeg, x, hd - bayDepth),
+              localOffsetToLngLat(lat, lng, angleDeg, x, hd - 0.4),
+            ],
+          },
+        }
+      );
+    }
+    return {
+      type: "FeatureCollection",
+      features,
+    };
+  }
+
+  if (tool === "green") {
+    const widthM = tpl?.width_m ?? 20;
+    const depthM = tpl?.depth_m ?? 20;
+    const ring = createRectBuildingRing(lat, lng, widthM, depthM, angleDeg);
+    return {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {
+            render_mode: "polygon",
+            color: tpl?.color ?? "#4ade80",
+            fill_opacity: tpl?.fill_opacity ?? 0.5,
+            outline_color: tpl?.outline_color ?? "#16a34a",
+            is_marking: false,
+          },
+          geometry: {
+            type: "Polygon",
+            coordinates: [ring],
+          },
+        },
+      ],
+    };
+  }
+
+  if (tool === "water") {
+    const widthM = tpl?.width_m ?? 22;
+    const depthM = tpl?.depth_m ?? 16;
+    const ring = createRectBuildingRing(lat, lng, widthM, depthM, angleDeg);
+    return {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {
+            render_mode: "polygon",
+            color: tpl?.color ?? "#0284c7",
+            fill_opacity: tpl?.fill_opacity ?? 0.45,
+            outline_color: tpl?.outline_color ?? "#0369a1",
+            is_marking: false,
+          },
+          geometry: {
+            type: "Polygon",
+            coordinates: [ring],
+          },
+        },
+      ],
+    };
+  }
+
+  if (tool === "label") {
+    const ring = createCircleRing(lat, lng, tpl?.radius_m ?? 3, 16);
+    return {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: {
+            render_mode: "polygon",
+            color: tpl?.color ?? "#64748b",
+            fill_opacity: tpl?.fill_opacity ?? 0.35,
+            outline_color: tpl?.outline_color ?? "#334155",
+            is_marking: false,
+          },
+          geometry: {
+            type: "Polygon",
+            coordinates: [ring],
+          },
+        },
+      ],
+    };
+  }
+
+  // Default: "block3d" (24m x 16m extruded 3D prism, height 12m, translucent cyan/slate #38bdf8)
+  const widthM = tpl?.width_m ?? 24;
+  const depthM = tpl?.depth_m ?? 16;
+  const ring = createRectBuildingRing(lat, lng, widthM, depthM, angleDeg);
+  return {
+    type: "FeatureCollection",
+    features: [
+      {
+        type: "Feature",
+        properties: {
+          render_mode: "extrusion",
+          height: tpl?.height ?? 12,
+          base_height: tpl?.base_height ?? 0,
+          color: tpl?.color ?? "#38bdf8",
+          outline_color: tpl?.outline_color ?? "#0284c7",
+          is_marking: false,
+        },
+        geometry: {
+          type: "Polygon",
+          coordinates: [ring],
+        },
+      },
+    ],
   };
 }
 
@@ -329,6 +589,12 @@ export default function Admin3DMapEditor({
   const selected3DRef = useRef<Building3DOverride | null>(selected3D ?? null);
   const edgesByIdRef = useRef<Map<number, MapEdge>>(new Map());
   const buildingPropsByIdRef = useRef<Map<string, Building3DProps>>(new Map());
+
+  // Sync placement-critical refs immediately so MapLibre mousemove/click never see stale mode/tool state
+  modeRef.current = mode;
+  onMapClickRef.current = onMapClick;
+  isPlacingBlock3DRef.current = isPlacingBlock3D;
+  ghostBlockTemplateRef.current = ghostBlockTemplate;
 
   useEffect(() => {
     modeRef.current = mode;
@@ -555,7 +821,7 @@ export default function Admin3DMapEditor({
           adminSurveys: { type: "geojson", data: EMPTY_FC },
           adminDraftPath: { type: "geojson", data: EMPTY_FC },
           adminDraftWalkway: { type: "geojson", data: EMPTY_FC },
-          ghostBlock3D: { type: "geojson", data: EMPTY_FC },
+          "admin-cursor-ghost-source": { type: "geojson", data: EMPTY_FC },
           transformGuides: { type: "geojson", data: EMPTY_FC },
         },
         layers: [
@@ -825,12 +1091,16 @@ export default function Admin3DMapEditor({
               "fill-extrusion-opacity": 0.65,
             },
           },
-          // Solid 3D Buildings (opacity 0.92; highlights selected building in customize_3d mode)
+          // Solid 3D Buildings (default opaque 100% bucket; highlights selected building in customize_3d mode)
           {
             id: "buildings-3d-solid",
             type: "fill-extrusion",
             source: "buildings",
-            filter: ["!=", ["get", "route_through"], true],
+            filter: [
+              "all",
+              ["!=", ["get", "route_through"], true],
+              ["==", ["coalesce", ["get", "opacity_bucket"], 10], 10],
+            ],
             paint: {
               "fill-extrusion-color": [
                 "case",
@@ -844,6 +1114,37 @@ export default function Admin3DMapEditor({
               "fill-extrusion-vertical-gradient": true,
             },
           },
+          // Per-Block Opacity Bucket Layers (10% - 90% stepped layers for MapLibre fill-extrusion)
+          ...BUILDING_OPACITY_BUCKETS.map((bucket) => ({
+            id: `buildings-3d-op-${bucket}`,
+            type: "fill-extrusion" as const,
+            source: "buildings",
+            filter: [
+              "all",
+              ["!=", ["get", "route_through"], true],
+              ["==", ["get", "opacity_bucket"], bucket],
+            ] as maplibregl.FilterSpecification,
+            paint: {
+              "fill-extrusion-color": [
+                "case",
+                ["boolean", ["get", "is_selected"], false],
+                "#0EA5E9",
+                ["coalesce", ["get", "color"], "#94A3B8"],
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-height": [
+                "coalesce",
+                ["get", "height"],
+                12,
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-base": [
+                "coalesce",
+                ["get", "base_height"],
+                0,
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-opacity": bucket / 10,
+              "fill-extrusion-vertical-gradient": true,
+            },
+          })),
           // Translucent 3D Buildings (opacity 0.35 so ground-floor nodes & edges are visible!)
           {
             id: "buildings-3d-translucent",
@@ -863,26 +1164,53 @@ export default function Admin3DMapEditor({
               "fill-extrusion-vertical-gradient": true,
             },
           },
-          // Ghost Block 3D Preview (follows cursor smoothly via direct setData during Placement Mode)
+          // Dedicated Cursor Ghost Preview Layers (zero React state lag, rAF-updated via direct setData)
           {
-            id: "ghost-block-3d-extrusion",
-            type: "fill-extrusion",
-            source: "ghostBlock3D",
+            id: "admin-cursor-ghost-polygon",
+            type: "fill",
+            source: "admin-cursor-ghost-source",
+            filter: ["==", ["get", "render_mode"], "polygon"],
             paint: {
-              "fill-extrusion-color": ["coalesce", ["get", "color"], "#0EA5E9"],
-              "fill-extrusion-height": ["coalesce", ["get", "height"], 14],
-              "fill-extrusion-base": 0,
-              "fill-extrusion-opacity": 0.48,
+              "fill-color": ["coalesce", ["get", "color"], "#64748b"],
+              "fill-opacity": ["coalesce", ["get", "fill_opacity"], 0.5],
+            },
+          },
+          {
+            id: "admin-cursor-ghost-extrusion",
+            type: "fill-extrusion",
+            source: "admin-cursor-ghost-source",
+            filter: ["==", ["get", "render_mode"], "extrusion"],
+            paint: {
+              "fill-extrusion-color": ["coalesce", ["get", "color"], "#38bdf8"],
+              "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
+              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
+              "fill-extrusion-opacity": 0.45,
               "fill-extrusion-vertical-gradient": true,
             },
           },
           {
-            id: "ghost-block-3d-outline",
+            id: "admin-cursor-ghost-outline",
             type: "line",
-            source: "ghostBlock3D",
+            source: "admin-cursor-ghost-source",
             paint: {
-              "line-color": "#0284C7",
-              "line-width": 2.5,
+              "line-color": [
+                "coalesce",
+                ["get", "outline_color"],
+                ["get", "color"],
+                "#0284c7",
+              ],
+              "line-width": [
+                "case",
+                ["boolean", ["get", "is_marking"], false],
+                1.3,
+                2.2,
+              ],
+              "line-opacity": [
+                "case",
+                ["boolean", ["get", "is_marking"], false],
+                0.75,
+                0.9,
+              ],
               "line-dasharray": [2, 1.2],
             },
           },
@@ -1063,8 +1391,8 @@ export default function Admin3DMapEditor({
       }
     });
 
-    // Click any 3D building/wing in customize_3d mode to select & stretch/extrude it
-    for (const bLayer of ["buildings-3d-solid", "buildings-3d-translucent"]) {
+    // Click any 3D building/wing (including translucent opacity buckets) in customize_3d mode to select & stretch/extrude it
+    for (const bLayer of ADMIN_ALL_BUILDING_LAYER_IDS) {
       map.on("mouseenter", bLayer, () => {
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
@@ -1111,9 +1439,56 @@ export default function Admin3DMapEditor({
       });
     }
 
-    // Ghost 3D Block Preview + Select Mode Hover Cursor Feedback
+    // Ghost 3D / Ground Shape Preview (rAF-throttled, zero React state lag) + Select Mode Hover Cursor Feedback
     let lastSelectHoverAt = 0;
+    let ghostRafId: number | null = null;
+    let pendingGhostLat = 0;
+    let pendingGhostLng = 0;
+
+    const flushGhostPreview = () => {
+      ghostRafId = null;
+      const isPlacementMode =
+        isPlacingBlock3DRef.current &&
+        (modeRef.current === "customize_3d" || modeRef.current === "select");
+      if (!isPlacementMode) return;
+      const ghostSrc = map.getSource("admin-cursor-ghost-source") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (!ghostSrc) return;
+      ghostSrc.setData(
+        buildCursorGhostFeatures(
+          pendingGhostLat,
+          pendingGhostLng,
+          ghostBlockTemplateRef.current
+        )
+      );
+    };
+
+    const clearGhostPreview = () => {
+      if (ghostRafId !== null) {
+        cancelAnimationFrame(ghostRafId);
+        ghostRafId = null;
+      }
+      const ghostSrc = map.getSource("admin-cursor-ghost-source") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      ghostSrc?.setData(EMPTY_FC);
+    };
+
     map.on("mousemove", (e) => {
+      const isPlacementMode =
+        isPlacingBlock3DRef.current &&
+        (modeRef.current === "customize_3d" || modeRef.current === "select");
+
+      if (isPlacementMode) {
+        pendingGhostLat = e.lngLat.lat;
+        pendingGhostLng = e.lngLat.lng;
+        if (ghostRafId === null) {
+          ghostRafId = requestAnimationFrame(flushGhostPreview);
+        }
+        return;
+      }
+
       if (modeRef.current === "select" && !isDrawingWalkwayRef.current) {
         const now = performance.now();
         if (now - lastSelectHoverAt >= 60) {
@@ -1124,8 +1499,7 @@ export default function Admin3DMapEditor({
               "admin-entrances-labels",
               "covered-walkway-hitbox",
               "admin-edges-hitbox",
-              "buildings-3d-solid",
-              "buildings-3d-translucent",
+              ...ADMIN_ALL_BUILDING_LAYER_IDS,
               "walkways-3d",
               "parking-fill",
               "greens-fill",
@@ -1136,56 +1510,24 @@ export default function Admin3DMapEditor({
         }
         return;
       }
-      if (modeRef.current !== "customize_3d" || !isPlacingBlock3DRef.current) {
-        return;
-      }
-      const ghostSrc = map.getSource("ghostBlock3D") as
-        | maplibregl.GeoJSONSource
-        | undefined;
-      if (!ghostSrc) return;
-
-      const tpl = ghostBlockTemplateRef.current ?? {
-        width_m: 24,
-        depth_m: 18,
-        angle_deg: -24,
-        height: 14,
-        color: "#0EA5E9",
-      };
-      const hw = tpl.width_m / 2;
-      const hd = tpl.depth_m / 2;
-      const lat = e.lngLat.lat;
-      const lng = e.lngLat.lng;
-      const c1 = localOffsetToLngLat(lat, lng, tpl.angle_deg, -hw, -hd);
-      const c2 = localOffsetToLngLat(lat, lng, tpl.angle_deg, hw, -hd);
-      const c3 = localOffsetToLngLat(lat, lng, tpl.angle_deg, hw, hd);
-      const c4 = localOffsetToLngLat(lat, lng, tpl.angle_deg, -hw, hd);
-
-      ghostSrc.setData({
-        type: "FeatureCollection",
-        features: [
-          {
-            type: "Feature",
-            properties: {
-              height: tpl.height,
-              color: tpl.color,
-            },
-            geometry: {
-              type: "Polygon",
-              coordinates: [[c1, c2, c3, c4, c1]],
-            },
-          },
-        ],
-      });
     });
+
+    const canvasEl = map.getCanvas();
+    const handleCanvasMouseLeave = () => {
+      if (isPlacingBlock3DRef.current) {
+        clearGhostPreview();
+      }
+    };
+    canvasEl.addEventListener("mouseleave", handleCanvasMouseLeave);
 
     // Right-click cancels Placement Mode immediately
     map.on("contextmenu", (e) => {
-      if (modeRef.current === "customize_3d" && isPlacingBlock3DRef.current) {
+      if (
+        (modeRef.current === "customize_3d" || modeRef.current === "select") &&
+        isPlacingBlock3DRef.current
+      ) {
         e.preventDefault();
-        const ghostSrc = map.getSource("ghostBlock3D") as
-          | maplibregl.GeoJSONSource
-          | undefined;
-        ghostSrc?.setData(EMPTY_FC);
+        clearGhostPreview();
         onCancelPlacement3DRef.current?.();
       }
     });
@@ -1201,6 +1543,17 @@ export default function Admin3DMapEditor({
           e.lngLat.lat,
           e.lngLat.lng
         );
+        return;
+      }
+
+      // Placement Mode Click (works in unified Select & 3D modes; passes shiftKey for continuous placement)
+      if (
+        isPlacingBlock3DRef.current &&
+        (modeRef.current === "customize_3d" || modeRef.current === "select")
+      ) {
+        onMapClickRef.current(e.lngLat.lat, e.lngLat.lng, {
+          shiftKey: Boolean(e.originalEvent?.shiftKey),
+        });
         return;
       }
 
@@ -1300,8 +1653,15 @@ export default function Admin3DMapEditor({
           kind: CustomMapElement["kind"]
         ) => {
           const fid = typeof feat.properties?.id === "string" ? feat.properties.id : "";
-          if (fid.startsWith("el-")) {
+          if (fid.startsWith("el-") || fid.startsWith("custom-el-")) {
             onSelectElementRef.current?.(fid);
+            return true;
+          }
+          const savedElement = overrides3DRef.current?.custom_elements?.find(
+            (element) => element.id === fid
+          );
+          if (savedElement) {
+            onSelectElementRef.current?.(savedElement.id);
             return true;
           }
           const promoted = extractElementFromFeature(feat, kind);
@@ -1371,7 +1731,7 @@ export default function Admin3DMapEditor({
 
         // Priority 5: 3D Buildings
         const bldgHits = map.queryRenderedFeatures(e.point, {
-          layers: ["buildings-3d-solid", "buildings-3d-translucent"],
+          layers: ADMIN_ALL_BUILDING_LAYER_IDS,
         });
         if (bldgHits.length > 0) {
           const feat = bldgHits[0];
@@ -1423,15 +1783,11 @@ export default function Admin3DMapEditor({
       }
       if (modeRef.current === "customize_3d") {
         if (isPlacingBlock3DRef.current) {
-          const ghostSrc = map.getSource("ghostBlock3D") as
-            | maplibregl.GeoJSONSource
-            | undefined;
-          ghostSrc?.setData(EMPTY_FC);
           onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
           return;
         }
         const buildingHits = map.queryRenderedFeatures(e.point, {
-          layers: ["buildings-3d-solid", "buildings-3d-translucent"],
+          layers: ADMIN_ALL_BUILDING_LAYER_IDS,
         });
         if (buildingHits.length > 0) return;
 
@@ -1529,6 +1885,11 @@ export default function Admin3DMapEditor({
     }
 
     return () => {
+      if (ghostRafId !== null) {
+        cancelAnimationFrame(ghostRafId);
+        ghostRafId = null;
+      }
+      canvasEl.removeEventListener("mouseleave", handleCanvasMouseLeave);
       resizeObserver.disconnect();
       for (const m of nodeMarkersRef.current) m.remove();
       nodeMarkersRef.current = [];
@@ -1564,16 +1925,26 @@ export default function Admin3DMapEditor({
     if (map.getLayer("roads-internal")) {
       map.setPaintProperty("roads-internal", "line-opacity", satOn ? 0.25 : 1);
     }
+    const targetOpacity =
+      mode === "customize_3d" || mode === "select"
+        ? Math.max(0.2, Math.min(1, buildingOpacity))
+        : 0.92;
     if (map.getLayer("buildings-3d-solid")) {
-      const targetOpacity =
-        mode === "customize_3d" || mode === "select"
-          ? Math.max(0.2, Math.min(1, buildingOpacity))
-          : 0.92;
       map.setPaintProperty(
         "buildings-3d-solid",
         "fill-extrusion-opacity",
         targetOpacity
       );
+    }
+    for (const bucket of BUILDING_OPACITY_BUCKETS) {
+      const layerId = `buildings-3d-op-${bucket}`;
+      if (map.getLayer(layerId)) {
+        map.setPaintProperty(
+          layerId,
+          "fill-extrusion-opacity",
+          Math.min(bucket / 10, targetOpacity)
+        );
+      }
     }
   }, [mode, showSatelliteUnderlay, buildingOpacity, mapReady]);
 
@@ -1589,7 +1960,7 @@ export default function Admin3DMapEditor({
     } else {
       map.dragPan.enable();
       if (
-        !(mode === "customize_3d" && isPlacingBlock3D) &&
+        !((mode === "customize_3d" || mode === "select") && isPlacingBlock3D) &&
         mode !== "add_node" &&
         mode !== "draw_path"
       ) {
@@ -1603,7 +1974,8 @@ export default function Admin3DMapEditor({
 
     const onPointerDown = (e: PointerEvent) => {
       const isLeftOrbit = orbitMode && e.button === 0;
-      const isMiddleOrShift = e.button === 1 || (e.button === 0 && e.shiftKey);
+      const isMiddleOrShift =
+        e.button === 1 || (e.button === 0 && e.shiftKey && !isPlacingBlock3DRef.current);
       if (!isLeftOrbit && !isMiddleOrShift) return;
 
       dragging = true;
@@ -1676,29 +2048,27 @@ export default function Admin3DMapEditor({
     });
   }, []);
 
-  // Clear Ghost Preview & sync cursor whenever Placement Mode or editor mode changes
+  // Clear Ghost Preview & sync cursor whenever Placement Mode, tool, or editor mode changes
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
+    const isPlacementActive =
+      isPlacingBlock3D && (mode === "customize_3d" || mode === "select");
     const canvas = map.getCanvas();
-    if (
-      (mode === "customize_3d" && isPlacingBlock3D) ||
-      mode === "add_node" ||
-      mode === "draw_path"
-    ) {
+    if (isPlacementActive || mode === "add_node" || mode === "draw_path") {
       canvas.style.cursor = "crosshair";
     } else {
       canvas.style.cursor = "";
     }
 
-    if (!isPlacingBlock3D || mode !== "customize_3d") {
-      const ghostSrc = map.getSource("ghostBlock3D") as
+    if (!isPlacementActive) {
+      const ghostSrc = map.getSource("admin-cursor-ghost-source") as
         | maplibregl.GeoJSONSource
         | undefined;
       ghostSrc?.setData(EMPTY_FC);
     }
-  }, [mode, isPlacingBlock3D, mapReady]);
+  }, [mode, isPlacingBlock3D, ghostBlockTemplate?.tool, mapReady]);
 
   // Interactive 3D Transform Handles (Move + 4 Edge Resize + Rotate) in Select & 3D Studio modes
   const selectedIdForHandles =
@@ -3264,8 +3634,8 @@ export default function Admin3DMapEditor({
     for (const m of nodeMarkersRef.current) m.remove();
     nodeMarkersRef.current = [];
 
-    // Hide node pins in customize_3d mode so clicking 3D buildings/wings is unobstructed
-    if (mode === "customize_3d") return;
+    // Hide node pins during 3D placement, vertex editing, or customize_3d so placing/editing 3D models is unobstructed
+    if (mode === "customize_3d" || isPlacingBlock3D || editVertices3D) return;
 
     const canvas = map.getCanvas();
     const canDragNodes =
@@ -3427,7 +3797,7 @@ export default function Admin3DMapEditor({
 
       nodeMarkersRef.current.push(marker);
     }
-  }, [nodes, nodeById, selectedSourceNodeId, mode, isDrawingWalkway, mapReady, readOnly]);
+  }, [nodes, nodeById, selectedSourceNodeId, mode, isDrawingWalkway, isPlacingBlock3D, editVertices3D, mapReady, readOnly]);
 
   const handleToggleTilt = useCallback(() => {
     const map = mapRef.current;

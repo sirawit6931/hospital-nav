@@ -252,7 +252,7 @@ func GenerateDepartmentKeywords(dept models.Department) string {
 }
 
 // GenerateNodeKeywords computes automatic keywords for a MapNode.
-// For buildings: combines name, name_en, building_code, badge_label, category name,
+// For buildings: combines name, name_en, badge_label, category name,
 // all attached department names, and medical synonyms.
 // For non-building nodes: combines name, name_en, floor, linked building info/keywords, and synonyms.
 func GenerateNodeKeywords(
@@ -275,7 +275,6 @@ func GenerateNodeKeywords(
 	if node.IsBuilding {
 		kb.add(node.Name)
 		kb.add(node.NameEn)
-		kb.add(node.BuildingCode)
 		kb.add(node.BadgeLabel)
 		kb.add(categoryName)
 
@@ -303,7 +302,6 @@ func GenerateNodeKeywords(
 	if linkedBuilding != nil {
 		kb.add(linkedBuilding.Name)
 		kb.add(linkedBuilding.NameEn)
-		kb.add(linkedBuilding.BuildingCode)
 		kb.add(linkedBuilding.BadgeLabel)
 		kb.addList(linkedBuilding.Keywords)
 	}

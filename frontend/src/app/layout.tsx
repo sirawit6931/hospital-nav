@@ -46,9 +46,13 @@ export default function RootLayout({
   return (
     <html
       lang="th"
+      suppressHydrationWarning
       className={`${sarabun.variable} ${prompt.variable} h-full antialiased`}
     >
-      <body className="min-h-full bg-[#F8FAFC] text-[#0F172A] font-sans selection:bg-teal-100 selection:text-teal-900">
+      <body
+        suppressHydrationWarning
+        className="min-h-full bg-[#F8FAFC] text-[#0F172A] font-sans selection:bg-teal-100 selection:text-teal-900"
+      >
         <ConfirmDialogProvider>
           <UnsavedChangesProvider>{children}</UnsavedChangesProvider>
         </ConfirmDialogProvider>

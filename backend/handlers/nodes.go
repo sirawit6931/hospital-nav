@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -23,10 +24,10 @@ type nodeRequest struct {
 	NodeType       string    `json:"node_type"`
 	Floor          string    `json:"floor"`
 	BuildingNodeID uint      `json:"building_node_id"`
-	BuildingCode   *string   `json:"building_code"`
 	BadgeLabel     *string   `json:"badge_label"`
 	FloorRange     *string   `json:"floor_range"`
 	ServiceStatus  *string   `json:"service_status"`
+	StatusColor    *string   `json:"status_color"`
 	CategoryID     *uint     `json:"category_id"`
 	ClearCategory  bool      `json:"clear_category"`
 	Keywords       string    `json:"keywords"`
@@ -119,12 +120,37 @@ func encodeImageURLsJSON(urls []string) string {
 }
 
 func normalizeServiceStatus(raw string) string {
-	switch strings.TrimSpace(raw) {
-	case "open_24h", "maintenance", "open":
-		return strings.TrimSpace(raw)
-	default:
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
 		return "open"
 	}
+	switch trimmed {
+	case "open", "normal", "เปิดบริการปกติ":
+		return "open"
+	case "open_24h", "24h", "เปิด 24 ชั่วโมง":
+		return "open_24h"
+	case "maintenance", "ปิดปรับปรุง":
+		return "maintenance"
+	default:
+		runes := []rune(trimmed)
+		if len(runes) > 120 {
+			return string(runes[:120])
+		}
+		return trimmed
+	}
+}
+
+var statusColorHexRegex = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+
+func normalizeStatusColor(raw string) (string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", nil
+	}
+	if !statusColorHexRegex.MatchString(trimmed) {
+		return "", fmt.Errorf("รูปแบบรหัสสีสถานะไม่ถูกต้อง (ต้องเป็น #RRGGBB)")
+	}
+	return strings.ToLower(trimmed), nil
 }
 
 func validateCoordinates(lat, lng float64) bool {
@@ -151,13 +177,13 @@ func SearchBuildings(c *gin.Context) {
 		pattern := "%" + q + "%"
 		query = query.Where(
 			`name ILIKE ? OR COALESCE(name_en, '') ILIKE ? OR COALESCE(keywords, '') ILIKE ? OR COALESCE(indoor_guide, '') ILIKE ?
-			 OR COALESCE(building_code, '') ILIKE ? OR COALESCE(badge_label, '') ILIKE ?
+			 OR COALESCE(badge_label, '') ILIKE ?
 			 OR EXISTS (
 				SELECT 1 FROM departments d
 				WHERE d.node_id = map_nodes.id
 				  AND (d.name ILIKE ? OR COALESCE(d.keywords, '') ILIKE ? OR COALESCE(d.floor, '') ILIKE ?)
 			 )`,
-			pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
+			pattern, pattern, pattern, pattern, pattern, pattern, pattern, pattern,
 		)
 	}
 
@@ -265,10 +291,6 @@ func CreateNode(c *gin.Context) {
 	if req.NameEn != nil {
 		nameEn = strings.TrimSpace(*req.NameEn)
 	}
-	buildingCode := ""
-	if req.BuildingCode != nil {
-		buildingCode = strings.TrimSpace(*req.BuildingCode)
-	}
 	badgeLabel := ""
 	if req.BadgeLabel != nil {
 		badgeLabel = strings.TrimSpace(*req.BadgeLabel)
@@ -280,6 +302,15 @@ func CreateNode(c *gin.Context) {
 	serviceStatus := "open"
 	if req.ServiceStatus != nil {
 		serviceStatus = normalizeServiceStatus(*req.ServiceStatus)
+	}
+	statusColor := ""
+	if req.StatusColor != nil {
+		normalizedColor, colorErr := normalizeStatusColor(*req.StatusColor)
+		if colorErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": colorErr.Error()})
+			return
+		}
+		statusColor = normalizedColor
 	}
 	var categoryID *uint
 	if req.CategoryID != nil && *req.CategoryID > 0 {
@@ -296,9 +327,9 @@ func CreateNode(c *gin.Context) {
 
 	var created models.MapNode
 	err = config.DB.Raw(`
-		INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+		INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
 		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
-		RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+		RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 	`,
 		versionID,
 		strings.TrimSpace(req.Name),
@@ -307,10 +338,10 @@ func CreateNode(c *gin.Context) {
 		nodeType,
 		strings.TrimSpace(req.Floor),
 		req.BuildingNodeID,
-		buildingCode,
 		badgeLabel,
 		floorRange,
 		serviceStatus,
+		statusColor,
 		categoryID,
 		"",
 		strings.TrimSpace(req.IndoorGuide),
@@ -423,10 +454,6 @@ func UpdateNode(c *gin.Context) {
 	if req.NameEn != nil {
 		nextNameEn = strings.TrimSpace(*req.NameEn)
 	}
-	nextCode := before.BuildingCode
-	if req.BuildingCode != nil {
-		nextCode = strings.TrimSpace(*req.BuildingCode)
-	}
 	nextBadge := before.BadgeLabel
 	if req.BadgeLabel != nil {
 		nextBadge = strings.TrimSpace(*req.BadgeLabel)
@@ -438,6 +465,15 @@ func UpdateNode(c *gin.Context) {
 	nextStatus := before.ServiceStatus
 	if req.ServiceStatus != nil {
 		nextStatus = normalizeServiceStatus(*req.ServiceStatus)
+	}
+	nextStatusColor := before.StatusColor
+	if req.StatusColor != nil {
+		normalizedColor, colorErr := normalizeStatusColor(*req.StatusColor)
+		if colorErr != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": colorErr.Error()})
+			return
+		}
+		nextStatusColor = normalizedColor
 	}
 	nextCategoryID := before.CategoryID
 	if req.ClearCategory {
@@ -485,10 +521,10 @@ func UpdateNode(c *gin.Context) {
 			    node_type = ?,
 			    floor = ?,
 			    building_node_id = NULLIF(?, 0),
-			    building_code = ?,
 			    badge_label = ?,
 			    floor_range = ?,
 			    service_status = ?,
+			    status_color = ?,
 			    category_id = ?,
 			    keywords = ?,
 			    indoor_guide = ?,
@@ -498,7 +534,7 @@ func UpdateNode(c *gin.Context) {
 			    lng = ?,
 			    geom = ST_SetSRID(ST_MakePoint(?, ?), 4326)
 			WHERE id = ?
-			RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+			RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 		`,
 			strings.TrimSpace(req.Name),
 			nextNameEn,
@@ -506,10 +542,10 @@ func UpdateNode(c *gin.Context) {
 			nodeType,
 			strings.TrimSpace(req.Floor),
 			req.BuildingNodeID,
-			nextCode,
 			nextBadge,
 			nextFloors,
 			nextStatus,
+			nextStatusColor,
 			nextCategoryID,
 			before.Keywords,
 			strings.TrimSpace(req.IndoorGuide),
@@ -569,12 +605,8 @@ func UpdateNode(c *gin.Context) {
 		title = fmt.Sprintf("จุดพิกัด #%d", updated.ID)
 	}
 	badge := updated.BadgeLabel
-	if badge == "" {
-		if updated.IsBuilding {
-			badge = updated.BuildingCode
-		} else {
-			badge = "MAP 3D"
-		}
+	if badge == "" && !updated.IsBuilding {
+		badge = "MAP 3D"
 	}
 
 	actionType := "node_update"
@@ -598,9 +630,6 @@ func UpdateNode(c *gin.Context) {
 		}
 		if before.FloorRange != updated.FloorRange {
 			changes = append(changes, fmt.Sprintf("จำนวนชั้น: %s", updated.FloorRange))
-		}
-		if before.BuildingCode != updated.BuildingCode {
-			changes = append(changes, fmt.Sprintf("รหัสอาคาร: %s", updated.BuildingCode))
 		}
 		if before.ImageURL != updated.ImageURL {
 			changes = append(changes, "อัปเดตรูปภาพอาคาร")

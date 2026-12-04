@@ -10,10 +10,13 @@ import {
   Accessibility,
   AlertTriangle,
   ArrowDown,
+  ArrowDownToLine,
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ArrowUpFromLine,
   Box,
+  Building,
   Building2,
   Car,
   Check,
@@ -23,6 +26,7 @@ import {
   Copy,
   CopyPlus,
   ExternalLink,
+  Footprints,
   GitBranch,
   GitMerge,
   Globe,
@@ -43,6 +47,7 @@ import {
   Pentagon,
   Plus,
   Redo2,
+  Repeat,
   RotateCcw,
   Route,
   Save,
@@ -77,6 +82,7 @@ import BuildingPicker3D from "@/components/admin/BuildingPicker3D";
 import StudioLayersTab, {
   type StudioLayerItem,
 } from "@/components/admin/StudioLayersTab";
+import InlineNumberInput from "@/components/admin/InlineNumberInput";
 import type {
   AdminEditorMode,
   DraftPathPoint,
@@ -88,6 +94,7 @@ import {
   computePlaced3DBuildingNodeIds,
   createRectBuildingRing,
   inferHeightFromBuilding,
+  normalizeBuildingOpacity,
   ringCentroid,
   rotatePolygonRingAroundCenter,
   scalePolygonRingAroundAnchor,
@@ -113,10 +120,12 @@ const ELEMENT_PALETTE: {
     { kind: "parking", label: "ลานจอดรถ", defaultName: "ลานจอดรถ", icon: Car, accent: "text-blue-600" },
     { kind: "green", label: "สนามหญ้า", defaultName: "สนามหญ้า", icon: Sprout, accent: "text-emerald-600" },
     { kind: "tree", label: "ต้นไม้ 3D", defaultName: "ต้นไม้", icon: TreePine, accent: "text-green-700" },
-    { kind: "walkway", label: "ทางเชื่อม", defaultName: "ทางเชื่อมมีหลังคา", icon: Umbrella, accent: "text-orange-600" },
+    { kind: "walkway", label: "หลังคาทางเชื่อม 3D", defaultName: "หลังคาทางเชื่อม 3D", icon: Building, accent: "text-sky-600" },
     { kind: "water", label: "สระน้ำ", defaultName: "สระน้ำ", icon: Waves, accent: "text-sky-600" },
     { kind: "label", label: "ป้ายข้อความ", defaultName: "ป้ายตำแหน่ง", icon: Type, accent: "text-slate-700" },
   ];
+
+const MULTI_PLACE_DEFAULT_KINDS = new Set<CustomMapElementKind>(["tree", "green"]);
 
 const AdminMapEditor = dynamic(
   () => import("@/components/maps/AdminMapEditor"),
@@ -223,8 +232,43 @@ export default function AdminMapPage() {
     () => versions.find((v) => v.id === activeVersionId) ?? versions[0] ?? null,
     [versions, activeVersionId]
   );
-  // LIVE versions are strictly Read-Only; all edits happen inside a [DRAFT] version
-  const isReadOnly = Boolean(activeVersion?.is_live);
+  // LIVE versions default to Read-Only until admin explicitly confirms live editing
+  const [liveEditUnlocked, setLiveEditUnlocked] = useState(false);
+  const isLiveEditing = Boolean(activeVersion?.is_live && liveEditUnlocked);
+  const isReadOnly = Boolean(activeVersion?.is_live && !liveEditUnlocked);
+
+  // Re-lock LIVE editing whenever switching map versions
+  useEffect(() => {
+    setLiveEditUnlocked(false);
+  }, [activeVersionId]);
+
+  // Attach X-Allow-Live-Edit header ONLY while admin has explicitly unlocked LIVE editing
+  useEffect(() => {
+    if (!isLiveEditing) return;
+    const interceptorId = api.interceptors.request.use((config) => {
+      config.headers = config.headers ?? {};
+      config.headers["X-Allow-Live-Edit"] = "true";
+      return config;
+    });
+    return () => {
+      api.interceptors.request.eject(interceptorId);
+    };
+  }, [isLiveEditing]);
+
+  const handleRequestUnlockLiveEdit = useCallback(async () => {
+    await confirm({
+      variant: "warning",
+      title: "ยืนยันการแก้ไขแผนที่ใช้งานจริง (LIVE)",
+      description:
+        "การเปลี่ยนแปลงจะมีผลกับผู้ใช้หน้าแผนที่จริงทันทีหลังจากกดบันทึก ต้องการปลดล็อกเพื่อแก้ไขใช่หรือไม่?",
+      confirmLabel: "ยืนยันการแก้ไข",
+      cancelLabel: "ยกเลิก",
+      onConfirm: () => {
+        setLiveEditUnlocked(true);
+        setLiveWarningDismissed(false);
+      },
+    });
+  }, [confirm]);
   const [isVersionBusy, setIsVersionBusy] = useState(false);
   const [cloneModalOpen, setCloneModalOpen] = useState(false);
   const [cloneName, setCloneName] = useState("");
@@ -415,6 +459,7 @@ export default function AdminMapPage() {
   const [placePickerSearch, setPlacePickerSearch] = useState("");
   const [placingElementKind, setPlacingElementKind] =
     useState<CustomMapElementKind | null>(null);
+  const [continuousPlaceMode, setContinuousPlaceMode] = useState(false);
   const [selectedElementId, setSelectedElementId] = useState<string | null>(
     null
   );
@@ -990,22 +1035,146 @@ export default function AdminMapPage() {
     [showToast]
   );
 
-  const handleModeChange = (nextMode: AdminEditorMode) => {
-    setMode(nextMode);
+  const clearAllPlacementTools = useCallback(() => {
+    setClickToMove3D(false);
+    setClickToPlace3D(false);
+    setPlacingBuildingNodeId(null);
+    setPlacingElementKind(null);
+    setPlacePickerOpen(false);
+    setContinuousPlaceMode(false);
+  }, []);
+
+  const clearAllGraphTools = useCallback(() => {
+    setIsDrawingWalkway(false);
+    setDraftWalkwayPoints([]);
+    setDraftPathPoints([]);
     setSelectedSourceNodeId(null);
+    setSplitTrackId(null);
+  }, []);
+
+  const handleModeChange = (nextMode: AdminEditorMode) => {
+    setSelectedSourceNodeId(null);
+    setSplitTrackId(null);
+    setIsDrawingWalkway(false);
+    setDraftWalkwayPoints([]);
+    if (nextMode !== "draw_path") {
+      setDraftPathPoints([]);
+    }
     if (nextMode === "customize_3d") {
       setMapViewMode("3d");
       setShowSurveys(false);
+      setMode("customize_3d");
       setPanel3DCollapsed(false);
       setPanel3DForcedOpen(true);
-    } else {
-      setClickToMove3D(false);
-      setClickToPlace3D(false);
-      if (nextMode !== "select") {
-        setPanel3DForcedOpen(false);
-      }
+      return;
+    }
+    // Switching to any non-3D mode immediately cancels active 3D placement & clears Ghost Preview
+    clearAllPlacementTools();
+    setEditVertices3D(false);
+    setMode(nextMode);
+    if (nextMode !== "select") {
+      setPanel3DForcedOpen(false);
     }
   };
+
+  const activate3DPlacementTool = useCallback(
+    (
+      tool:
+        | { type: "element"; kind: CustomMapElementKind }
+        | { type: "block3d"; buildingNodeId?: number | null; openPicker?: boolean }
+    ) => {
+      if (isReadOnly) return;
+
+      if (tool.type === "element" && placingElementKind === tool.kind) {
+        setPlacingElementKind(null);
+        setContinuousPlaceMode(false);
+        return;
+      }
+      if (
+        tool.type === "block3d" &&
+        tool.openPicker &&
+        clickToPlace3D &&
+        placingBuildingNodeId === null
+      ) {
+        clearAllPlacementTools();
+        return;
+      }
+
+      // Immediately switch to 3D Model mode and clear conflicting graph/path states
+      clearAllGraphTools();
+      setMapViewMode("3d");
+      setShowSurveys(false);
+      setMode("customize_3d");
+      setClickToMove3D(false);
+      setEditVertices3D(false);
+
+      if (tool.type === "element") {
+        setClickToPlace3D(false);
+        setPlacingBuildingNodeId(null);
+        setPlacePickerOpen(false);
+        setPlacingElementKind(tool.kind);
+        setContinuousPlaceMode(MULTI_PLACE_DEFAULT_KINDS.has(tool.kind));
+        return;
+      }
+
+      setPlacingElementKind(null);
+      setPlacingBuildingNodeId(tool.buildingNodeId ?? null);
+      setClickToPlace3D(true);
+      setContinuousPlaceMode(false);
+      if (tool.openPicker) {
+        setPanel3DCollapsed(false);
+        setPanel3DForcedOpen(true);
+        setInspectorTab("properties");
+        setPlacePickerSearch("");
+        setPlacePickerOpen(true);
+      } else {
+        setPlacePickerOpen(false);
+      }
+    },
+    [
+      isReadOnly,
+      clearAllGraphTools,
+      clearAllPlacementTools,
+      placingElementKind,
+      clickToPlace3D,
+      placingBuildingNodeId,
+    ]
+  );
+
+  const handleActivatePlacementElement = useCallback(
+    (kind: CustomMapElementKind) => {
+      activate3DPlacementTool({ type: "element", kind });
+    },
+    [activate3DPlacementTool]
+  );
+
+  const handleActivateBlock3DPicker = useCallback(() => {
+    activate3DPlacementTool({ type: "block3d", buildingNodeId: null, openPicker: true });
+  }, [activate3DPlacementTool]);
+
+  const handleStartBlock3DPlacement = useCallback(
+    (buildingNodeId: number | null) => {
+      activate3DPlacementTool({ type: "block3d", buildingNodeId, openPicker: false });
+    },
+    [activate3DPlacementTool]
+  );
+
+  const handleToggleDrawCoveredWalkway = useCallback(() => {
+    if (isReadOnly) return;
+    setSelectedWalkway(null);
+    setDraftWalkwayPoints([]);
+    if (isDrawingWalkway) {
+      setIsDrawingWalkway(false);
+      return;
+    }
+    clearAllPlacementTools();
+    setDraftPathPoints([]);
+    setSelectedSourceNodeId(null);
+    setSplitTrackId(null);
+    setEditVertices3D(false);
+    setMode("select");
+    setIsDrawingWalkway(true);
+  }, [isReadOnly, isDrawingWalkway, clearAllPlacementTools]);
 
   const cloneOverridesSnapshot = useCallback(
     (src: Map3DOverridesPayload): Map3DOverridesPayload => ({
@@ -1260,6 +1429,8 @@ export default function AdminMapPage() {
           height: existingCustom.height,
           base_height: existingCustom.base_height,
           color: existingCustom.color,
+          opacity: normalizeBuildingOpacity(existingCustom.opacity),
+          is_blank: Boolean(existingCustom.is_blank),
           linked_node_id: existingCustom.linked_node_id ?? null,
         });
         return;
@@ -1280,6 +1451,8 @@ export default function AdminMapPage() {
         height: existingOv?.height ?? b.height ?? 12,
         base_height: existingOv?.base_height ?? b.base_height ?? 0,
         color: existingOv?.color ?? b.color ?? "#E2E8F0",
+        opacity: normalizeBuildingOpacity(existingOv?.opacity ?? b.opacity),
+        is_blank: Boolean(existingOv?.is_blank ?? b.is_blank),
         linked_node_id: existingOv?.linked_node_id ?? b.linked_node_id ?? null,
       });
     },
@@ -1316,6 +1489,10 @@ export default function AdminMapPage() {
               height: updated.height,
               base_height: updated.base_height,
               color: updated.color,
+              opacity: normalizeBuildingOpacity(
+                updated.opacity ?? nextParts[idx].opacity
+              ),
+              is_blank: updated.is_blank,
               linked_node_id: updated.linked_node_id ?? null,
             };
             return { ...curr, custom_parts: nextParts };
@@ -1352,6 +1529,33 @@ export default function AdminMapPage() {
     [selected3D, updateSelected3DField]
   );
 
+  // Vertical elevation nudge: since `height` is top elevation from ground in MapLibre,
+  // shift BOTH `base_height` and `height` together to preserve exact block thickness.
+  const nudgeSelected3DVertical = useCallback(
+    (deltaMeters: number) => {
+      if (!selected3D) return;
+      const prevBase = Number.isFinite(selected3D.base_height)
+        ? selected3D.base_height
+        : 0;
+      const prevHeight = Number.isFinite(selected3D.height)
+        ? selected3D.height
+        : 12;
+      const thickness = Math.max(0.5, prevHeight - prevBase);
+      const maxBase = Math.max(0, 80 - thickness);
+      const nextBase = Number(
+        Math.max(0, Math.min(maxBase, prevBase + deltaMeters)).toFixed(2)
+      );
+      const nextHeight = Number((nextBase + thickness).toFixed(2));
+      if (nextBase === prevBase && nextHeight === prevHeight) return;
+      updateSelected3DField(
+        { base_height: nextBase, height: nextHeight },
+        undefined,
+        true
+      );
+    },
+    [selected3D, updateSelected3DField]
+  );
+
   const placingBuilding = useMemo(
     () =>
       placingBuildingNodeId
@@ -1371,10 +1575,10 @@ export default function AdminMapPage() {
           node_type: bldg.node_type || "building",
           floor: bldg.floor || "",
           building_node_id: bldg.building_node_id ?? null,
-          building_code: bldg.building_code || "",
           badge_label: bldg.badge_label || "",
           floor_range: bldg.floor_range || "",
           service_status: bldg.service_status || "open",
+          status_color: bldg.status_color || "",
           category_id: bldg.category_id ?? null,
           keywords: bldg.keywords || "",
           indoor_guide: bldg.indoor_guide || "",
@@ -1398,7 +1602,7 @@ export default function AdminMapPage() {
   );
 
   const handleAddBlock3D = useCallback(
-    (asWing = false, customLat?: number, customLng?: number) => {
+    (asWing = false, customLat?: number, customLng?: number, keepPlacing = false) => {
       pushUndoSnapshot();
       const baseLat =
         customLat ??
@@ -1418,28 +1622,32 @@ export default function AdminMapPage() {
       const finalLat = Number(baseLat.toFixed(6));
       const finalLng = Number(baseLng.toFixed(6));
 
+      const isBlankBlock = !asWing && !chosenBldg;
       const newPart: Custom3DPart = {
         id: `custom-3d-${Date.now()}`,
         parent_id: asWing && selected3D ? selected3D.id : undefined,
         name: asWing
           ? `ส่วนยื่น ${selected3D?.short_name || selected3D?.name || "อาคาร"}`
-          : chosenBldg?.name || "บล็อกอาคาร 3D ใหม่",
-        short_name: asWing ? "" : chosenBldg?.name || "อาคารใหม่",
+          : chosenBldg?.name || "บล็อกเปล่า",
+        short_name: asWing || isBlankBlock ? "" : chosenBldg?.name || "",
         is_wing: asWing,
+        is_blank: isBlankBlock,
         center_lat: finalLat,
         center_lng: finalLng,
         width_m: asWing ? 18 : 24,
-        depth_m: asWing ? 12 : 18,
+        depth_m: asWing ? 12 : 16,
         angle_deg: selected3D?.angle_deg ?? -24,
         height: asWing
           ? Math.max(8, Math.round((selected3D?.height ?? 16) * 0.65))
           : chosenBldg
             ? inferHeightFromBuilding(chosenBldg, 14)
-            : 14,
+            : 12,
         base_height: 0,
         color: asWing
           ? selected3D?.color ?? "#EAB308"
-          : chosenCatColor || selected3D?.color || "#0EA5E9",
+          : isBlankBlock
+            ? "#94A3B8"
+            : chosenCatColor || selected3D?.color || "#0EA5E9",
         linked_node_id: asWing
           ? selected3D?.linked_node_id ?? null
           : chosenBldg?.id ?? null,
@@ -1448,22 +1656,25 @@ export default function AdminMapPage() {
         ...curr,
         custom_parts: [...curr.custom_parts, newPart],
       }));
-      setSelected3DIsCustom(true);
-      setSelected3DIsWing(newPart.is_wing);
-      setSelected3D({
-        id: newPart.id,
-        name: newPart.name,
-        short_name: newPart.short_name,
-        center_lat: newPart.center_lat,
-        center_lng: newPart.center_lng,
-        width_m: newPart.width_m,
-        depth_m: newPart.depth_m,
-        angle_deg: newPart.angle_deg,
-        height: newPart.height,
-        base_height: newPart.base_height,
-        color: newPart.color,
-        linked_node_id: newPart.linked_node_id ?? null,
-      });
+      if (!keepPlacing) {
+        setSelected3DIsCustom(true);
+        setSelected3DIsWing(newPart.is_wing);
+        setSelected3D({
+          id: newPart.id,
+          name: newPart.name,
+          short_name: newPart.short_name,
+          center_lat: newPart.center_lat,
+          center_lng: newPart.center_lng,
+          width_m: newPart.width_m,
+          depth_m: newPart.depth_m,
+          angle_deg: newPart.angle_deg,
+          height: newPart.height,
+          base_height: newPart.base_height,
+          color: newPart.color,
+          is_blank: newPart.is_blank,
+          linked_node_id: newPart.linked_node_id ?? null,
+        });
+      }
       setHasUnsaved3D(true);
       setPlacingBuildingNodeId(null);
 
@@ -1471,14 +1682,19 @@ export default function AdminMapPage() {
         void syncBuildingNodeCoords(chosenBldg, finalLat, finalLng);
         showToast(
           "success",
-          `วางบล็อก 3D "${chosenBldg.name}" และอัปเดตพิกัดหมุดตึกแล้ว (อย่าลืมกด "บันทึก 3D")`
+          `วางบล็อก 3D "${chosenBldg.name}" และอัปเดตพิกัดหมุดตึกแล้ว (อย่าลืมกด "บันทึก")`
+        );
+      } else if (keepPlacing) {
+        showToast(
+          "success",
+          "วางบล็อกเปล่า 3D แล้ว — คลิกต่อเพื่อวางเพิ่ม หรือกด Esc เพื่อจบ"
         );
       } else {
         showToast(
           "success",
           asWing
             ? "เพิ่มปีกยื่น 3D แล้ว ลากจุดจับเพื่อจัดวางได้เลย"
-            : "เพิ่มบล็อก 3D ใหม่แล้ว ลากย้าย/ยืด-หดบนแผนที่ได้ทันที"
+            : "วางบล็อกเปล่า 3D แล้ว ปรับขนาด/สี/ดัดมุม หรือผูกตึกทีหลังได้"
         );
       }
     },
@@ -1511,7 +1727,8 @@ export default function AdminMapPage() {
       parent_id: selected3D.id,
       name: `${selected3D.name || selected3D.short_name || "บล็อก"} (คัดลอก)`,
       short_name: "",
-      is_wing: true,
+      is_wing: !selected3D.is_blank,
+      is_blank: Boolean(selected3D.is_blank),
       center_lat: nextLat,
       center_lng: nextLng,
       width_m: selected3D.width_m,
@@ -1520,7 +1737,8 @@ export default function AdminMapPage() {
       height: selected3D.height,
       base_height: selected3D.base_height,
       color: selected3D.color,
-      linked_node_id: selected3D.linked_node_id ?? null,
+      opacity: normalizeBuildingOpacity(selected3D.opacity),
+      linked_node_id: selected3D.is_blank ? null : selected3D.linked_node_id ?? null,
     };
 
     setOverrides3D((curr) => ({
@@ -1528,7 +1746,7 @@ export default function AdminMapPage() {
       custom_parts: [...curr.custom_parts, dupPart],
     }));
     setSelected3DIsCustom(true);
-    setSelected3DIsWing(true);
+    setSelected3DIsWing(dupPart.is_wing);
     setSelected3D({
       id: dupPart.id,
       name: dupPart.name,
@@ -1541,6 +1759,8 @@ export default function AdminMapPage() {
       height: dupPart.height,
       base_height: dupPart.base_height,
       color: dupPart.color,
+      opacity: dupPart.opacity,
+      is_blank: dupPart.is_blank,
       linked_node_id: dupPart.linked_node_id ?? null,
     });
     setHasUnsaved3D(true);
@@ -1552,9 +1772,16 @@ export default function AdminMapPage() {
     const blockLabel = selected3D.name || selected3D.short_name || selected3D.id;
     const ok = await confirm({
       variant: "danger",
-      title: "ยืนยันการลบบล็อก 3D",
-      description: `ต้องการลบบล็อก 3D "${blockLabel}" ออกจากแผนที่ใช่หรือไม่?`,
-      confirmLabel: "ลบบล็อก 3D",
+      title: "ลบบล็อก 3D นี้?",
+      description: (
+        <>
+          <span className="inline-flex items-center rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-xs font-semibold text-slate-800 mr-1.5">
+            &ldquo;{blockLabel}&rdquo;
+          </span>
+          บล็อกนี้จะถูกนำออกจากแผนที่ฉบับร่าง คุณสามารถกดย้อนกลับ (Ctrl+Z) ได้ก่อนกดบันทึก
+        </>
+      ),
+      confirmLabel: "ลบบล็อก",
       cancelLabel: "ยกเลิก",
     });
     if (!ok) return;
@@ -1745,7 +1972,7 @@ export default function AdminMapPage() {
   }, []);
 
   const handleAddCampusElement = useCallback(
-    (kind: CustomMapElementKind, lat: number, lng: number) => {
+    (kind: CustomMapElementKind, lat: number, lng: number, keepPlacing = false) => {
       pushUndoSnapshot();
       const meta = ELEMENT_PALETTE.find((p) => p.kind === kind);
       const id = `custom-el-${kind}-${Date.now()}`;
@@ -1756,26 +1983,35 @@ export default function AdminMapPage() {
         center_lat: Number(lat.toFixed(6)),
         center_lng: Number(lng.toFixed(6)),
         ...(kind === "parking"
-          ? { width_m: 30, depth_m: 18, angle_deg: -24 }
+          ? { width_m: 24, depth_m: 14, angle_deg: -24 }
           : kind === "green"
-            ? { width_m: 24, depth_m: 16, angle_deg: -24 }
+            ? { width_m: 20, depth_m: 20, angle_deg: -24 }
             : kind === "water"
-              ? { width_m: 28, depth_m: 18, angle_deg: -24 }
+              ? { width_m: 22, depth_m: 16, angle_deg: -24 }
               : kind === "walkway"
-                ? { width_m: 26, depth_m: 4.5, angle_deg: -24, height: 4.2 }
+                ? { width_m: 20, depth_m: 4, angle_deg: -24, height: 6.5, base_height: 3.5 }
                 : kind === "tree"
-                  ? { radius_m: 3.5, height: 6.5, base_height: 2, color: "#4D9A3D" }
+                  ? { radius_m: 3.5, height: 6, base_height: 1.5, color: "#22c55e" }
                   : {}),
       };
       setOverrides3D((curr) => ({
         ...curr,
         custom_elements: [...(curr.custom_elements || []), newEl],
       }));
-      setSelected3D(null);
-      setEditVertices3D(false);
-      setSelectedElementId(id);
+      if (!keepPlacing) {
+        setSelected3D(null);
+        setEditVertices3D(false);
+        setSelectedElementId(id);
+        setPanel3DCollapsed(false);
+        setInspectorTab("properties");
+      }
       setHasUnsaved3D(true);
-      showToast("success", `วาง "${newEl.name}" แล้ว (ลากย้ายหรือปรับแต่งได้ทันที)`);
+      showToast(
+        "success",
+        keepPlacing
+          ? `วาง "${newEl.name}" แล้ว — คลิกต่อเพื่อวางเพิ่ม (Esc ยกเลิก)`
+          : `วาง "${newEl.name}" แล้ว (ลากย้ายหรือปรับแต่งได้ทันที)`
+      );
     },
     [pushUndoSnapshot, showToast]
   );
@@ -1829,6 +2065,8 @@ export default function AdminMapPage() {
       return;
     }
     if (selected3D) {
+      setMapViewMode("3d");
+      setMode("customize_3d");
       if (!selected3D.polygon_ring || selected3D.polygon_ring.length < 3) {
         const initRing = createRectBuildingRing(
           selected3D.center_lat,
@@ -1848,6 +2086,8 @@ export default function AdminMapPage() {
       selectedElement &&
       ["parking", "green", "water", "walkway", "tree"].includes(selectedElement.kind)
     ) {
+      setMapViewMode("3d");
+      setMode("customize_3d");
       if (
         !selectedElement.polygon_ring ||
         selectedElement.polygon_ring.length < 3
@@ -1898,7 +2138,11 @@ export default function AdminMapPage() {
   );
 
   // Mode 1: Click empty map -> Open modal to create a new Node, draw_path -> append waypoint, OR place/move 3D model
-  const handleMapClick = (lat: number, lng: number) => {
+  const handleMapClick = (
+    lat: number,
+    lng: number,
+    options?: { shiftKey?: boolean }
+  ) => {
     if (isReadOnly) return;
     if (mode === "draw_path") {
       setDraftPathPoints((prev) => [
@@ -1912,15 +2156,24 @@ export default function AdminMapPage() {
       return;
     }
     if (mode === "customize_3d" || mode === "select") {
+      const keepPlacing = continuousPlaceMode || Boolean(options?.shiftKey);
       if (placingElementKind) {
         const kind = placingElementKind;
-        setPlacingElementKind(null);
-        handleAddCampusElement(kind, lat, lng);
+        if (!keepPlacing) {
+          setPlacingElementKind(null);
+          setContinuousPlaceMode(false);
+        }
+        handleAddCampusElement(kind, lat, lng, keepPlacing);
         return;
       }
       if (clickToPlace3D) {
-        setClickToPlace3D(false);
-        handleAddBlock3D(false, lat, lng);
+        const keepBlockPlacing = keepPlacing && placingBuildingNodeId === null;
+        setPlacePickerOpen(false);
+        if (!keepBlockPlacing) {
+          setClickToPlace3D(false);
+          setContinuousPlaceMode(false);
+        }
+        handleAddBlock3D(false, lat, lng, keepBlockPlacing);
         return;
       }
       if (clickToMove3D && selected3D) {
@@ -2377,7 +2630,9 @@ export default function AdminMapPage() {
       setSelectedWalkway(null);
       setEditVertices3D(false);
       setSelectedElementId(newId);
+      setMode("customize_3d");
       setPanel3DCollapsed(false);
+      setInspectorTab("properties");
       setHasUnsaved3D(true);
     },
     [pushUndoSnapshot]
@@ -2553,6 +2808,23 @@ export default function AdminMapPage() {
           return;
         }
         if (
+          s.isDrawingWalkway ||
+          s.clickToPlace3D ||
+          s.clickToMove3D ||
+          s.placingElementKind
+        ) {
+          e.preventDefault();
+          setIsDrawingWalkway(false);
+          setDraftWalkwayPoints([]);
+          setClickToPlace3D(false);
+          setPlacingBuildingNodeId(null);
+          setClickToMove3D(false);
+          setPlacingElementKind(null);
+          setContinuousPlaceMode(false);
+          s.handleModeChange("select");
+          return;
+        }
+        if (
           s.selected3D ||
           s.selectedElementId ||
           s.selectedWalkway ||
@@ -2566,20 +2838,8 @@ export default function AdminMapPage() {
           setEdgeModal(null);
           return;
         }
-        if (
-          s.isDrawingWalkway ||
-          s.clickToPlace3D ||
-          s.clickToMove3D ||
-          s.placingElementKind ||
-          s.mode !== "select"
-        ) {
+        if (s.mode !== "select") {
           e.preventDefault();
-          setIsDrawingWalkway(false);
-          setDraftWalkwayPoints([]);
-          setClickToPlace3D(false);
-          setPlacingBuildingNodeId(null);
-          setClickToMove3D(false);
-          setPlacingElementKind(null);
           s.handleModeChange("select");
         }
         return;
@@ -2607,31 +2867,21 @@ export default function AdminMapPage() {
       // Layout-independent Tool & Workspace shortcuts (work identically in Thai & English!)
       if (e.code === "KeyV") {
         e.preventDefault();
-        setIsDrawingWalkway(false);
-        setDraftWalkwayPoints([]);
-        setClickToPlace3D(false);
-        setPlacingBuildingNodeId(null);
-        setClickToMove3D(false);
-        setPlacingElementKind(null);
         s.handleModeChange("select");
         return;
       }
       if (e.code === "KeyN") {
         e.preventDefault();
-        setIsDrawingWalkway(false);
         s.handleModeChange("add_node");
         return;
       }
       if (e.code === "KeyL") {
         e.preventDefault();
-        setIsDrawingWalkway(false);
         s.handleModeChange("connect_edge");
         return;
       }
       if (e.code === "KeyW") {
         e.preventDefault();
-        setClickToPlace3D(false);
-        setPlacingElementKind(null);
         s.handleModeChange("select");
         setIsDrawingWalkway(true);
         setDraftWalkwayPoints([]);
@@ -2640,6 +2890,9 @@ export default function AdminMapPage() {
       if (e.code === "KeyB") {
         e.preventDefault();
         setMapViewMode("3d");
+        s.handleModeChange("customize_3d");
+        setClickToPlace3D(true);
+        setPlacingBuildingNodeId(null);
         setPanel3DCollapsed(false);
         setPanel3DForcedOpen(true);
         setInspectorTab("properties");
@@ -2795,9 +3048,17 @@ export default function AdminMapPage() {
         : null;
       items.push({
         id: part.id,
-        name: linkedNode?.name || part.short_name || part.name || part.id,
+        name:
+          linkedNode?.name ||
+          part.short_name ||
+          part.name ||
+          (part.is_blank ? "บล็อกเปล่า" : part.id),
         kind: "custom_building",
-        subLabel: part.is_wing ? "ปีกยื่น 3D" : "บล็อก 3D สร้างเอง",
+        subLabel: part.is_wing
+          ? "ปีกยื่น 3D"
+          : part.is_blank
+            ? "บล็อกเปล่า"
+            : "บล็อก 3D สร้างเอง",
         color: part.color || "#0EA5E9",
         hidden: false,
       });
@@ -2822,7 +3083,11 @@ export default function AdminMapPage() {
           p.name ||
           p.id,
         kind: "building",
-        subLabel: p.is_wing ? "ส่วนยื่นอาคาร" : "อาคาร 3D หลัก",
+        subLabel: p.is_wing
+          ? "ส่วนยื่นอาคาร"
+          : (ov?.is_blank ?? p.is_blank)
+            ? "บล็อกเปล่า"
+            : "อาคาร 3D หลัก",
         color: ov?.color || p.color || "#94A3B8",
         hidden: Boolean(ov?.hidden),
       });
@@ -2953,13 +3218,13 @@ export default function AdminMapPage() {
     [overrides3D.custom_parts, dataset3D, handleSelectBuilding3D]
   );
 
-      if (!authChecked) {
-        return (
-          <div className="flex-1 min-h-0 h-full bg-[#F8FAFC] flex items-center justify-center">
-            <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
-          </div>
-        );
-      }
+  if (!authChecked) {
+    return (
+      <div className="flex-1 min-h-0 h-full bg-[#F8FAFC] flex items-center justify-center">
+        <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
+      </div>
+    );
+  }
 
   const isDockedInspectorOpen =
     mapViewMode === "3d" &&
@@ -3002,17 +3267,95 @@ export default function AdminMapPage() {
                 }
               }}
               isPlacingBlock3D={clickToPlace3D || placingElementKind !== null}
-              ghostBlockTemplate={{
-                width_m: 24,
-                depth_m: 18,
-                angle_deg: selected3D?.angle_deg ?? -24,
-                height: 14,
-                color: selected3D?.color ?? "#0EA5E9",
-              }}
+              ghostBlockTemplate={
+                placingElementKind === "tree"
+                  ? {
+                      tool: "tree",
+                      width_m: 7,
+                      depth_m: 7,
+                      radius_m: 3.5,
+                      angle_deg: 0,
+                      height: 6,
+                      base_height: 1.5,
+                      color: "#22c55e",
+                      outline_color: "#15803d",
+                    }
+                  : placingElementKind === "walkway"
+                    ? {
+                        tool: "walkway",
+                        width_m: 20,
+                        depth_m: 4,
+                        angle_deg: -24,
+                        height: 6.5,
+                        base_height: 3.5,
+                        color: "#e0f2fe",
+                        outline_color: "#38bdf8",
+                      }
+                    : placingElementKind === "parking"
+                      ? {
+                          tool: "parking",
+                          width_m: 24,
+                          depth_m: 14,
+                          angle_deg: -24,
+                          height: 0,
+                          base_height: 0,
+                          color: "#64748b",
+                          outline_color: "#334155",
+                          fill_opacity: 0.5,
+                        }
+                      : placingElementKind === "green"
+                        ? {
+                            tool: "green",
+                            width_m: 20,
+                            depth_m: 20,
+                            angle_deg: -24,
+                            height: 0,
+                            base_height: 0,
+                            color: "#4ade80",
+                            outline_color: "#16a34a",
+                            fill_opacity: 0.5,
+                          }
+                        : placingElementKind === "water"
+                          ? {
+                              tool: "water",
+                              width_m: 22,
+                              depth_m: 16,
+                              angle_deg: -24,
+                              height: 0,
+                              base_height: 0,
+                              color: "#0284c7",
+                              outline_color: "#0369a1",
+                              fill_opacity: 0.45,
+                            }
+                          : placingElementKind === "label"
+                            ? {
+                                tool: "label",
+                                width_m: 6,
+                                depth_m: 6,
+                                radius_m: 3,
+                                angle_deg: 0,
+                                height: 0,
+                                base_height: 0,
+                                color: "#64748b",
+                                outline_color: "#334155",
+                                fill_opacity: 0.35,
+                              }
+                            : {
+                                tool: "block3d",
+                                width_m: 24,
+                                depth_m: 16,
+                                angle_deg: selected3D?.angle_deg ?? -24,
+                                height: placingBuilding
+                                  ? inferHeightFromBuilding(placingBuilding, 14)
+                                  : 12,
+                                base_height: 0,
+                                color: "#38bdf8",
+                                outline_color: "#0284c7",
+                              }
+              }
               onCancelPlacement3D={() => {
-                setClickToPlace3D(false);
-                setPlacingBuildingNodeId(null);
-                setPlacingElementKind(null);
+                clearAllPlacementTools();
+                setMode("select");
               }}
               showSatelliteUnderlay={showSatelliteUnderlay}
               buildingOpacity={buildingOpacity}
@@ -3020,6 +3363,7 @@ export default function AdminMapPage() {
                 setSelectedElementId(null);
                 setSelectedWalkway(null);
                 setEditVertices3D(false);
+                setMode("customize_3d");
                 setPanel3DCollapsed(false);
                 setInspectorTab("properties");
                 handleSelectBuilding3D(b);
@@ -3028,6 +3372,7 @@ export default function AdminMapPage() {
                 setSelected3D(null);
                 setSelectedWalkway(null);
                 setEditVertices3D(false);
+                setMode("customize_3d");
                 setSelectedElementId(elId);
                 setPanel3DCollapsed(false);
                 setInspectorTab("properties");
@@ -3110,7 +3455,7 @@ export default function AdminMapPage() {
                   type="button"
                   onClick={() => scrollTopBarBy(-240)}
                   aria-label="เลื่อนแถบเครื่องมือไปทางซ้าย"
-                  className="hidden md:flex absolute left-1 z-20 w-7 h-7 rounded-full bg-white/95 hover:bg-slate-100 border border-slate-200 shadow-md text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
+                  className="hidden md:flex shrink-0 w-7 self-stretch bg-white hover:bg-slate-100 border-r border-slate-200 text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
@@ -3126,7 +3471,7 @@ export default function AdminMapPage() {
                     el.scrollLeft += e.deltaY;
                   }
                 }}
-                className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar scroll-smooth"
+                className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 overflow-x-auto no-scrollbar scroll-smooth"
               >
                 {/* Left: Map Version Selector & Actions */}
                 <div className="flex items-center gap-1.5 shrink-0">
@@ -3262,24 +3607,20 @@ export default function AdminMapPage() {
 
                 <div className="h-5 w-px bg-slate-200 shrink-0" />
 
-                {/* Center: Universal Select Tool (first!) + Editing Mode Icon Strip */}
+                {/* Center: Unified Select & Inspect Tool + Editing Mode Icon Strip */}
                 <div className="flex items-center gap-1 shrink-0">
                   <button
                     type="button"
-                    onClick={() => {
-                      setIsDrawingWalkway(false);
-                      setDraftWalkwayPoints([]);
-                      handleModeChange("select");
-                    }}
-                    title="เลือก / แก้ไขวัตถุทั้งหมด (V)"
-                    aria-label="เลือก / แก้ไขวัตถุทั้งหมด (V)"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "select" && !isDrawingWalkway
+                    onClick={() => handleModeChange("select")}
+                    title="เลือก / แก้ไขวัตถุและอาคาร 3D ทั้งหมด (V)"
+                    aria-label="เลือก / แก้ไขวัตถุและอาคาร 3D ทั้งหมด (V)"
+                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "select" && !isDrawingWalkway && !clickToPlace3D && placingElementKind === null
                       ? "bg-[#0F766E] text-white shadow-xs"
                       : "text-slate-600 hover:bg-slate-100"
                       }`}
                   >
                     <MousePointer2 className="w-4 h-4 shrink-0" />
-                    {mode === "select" && !isDrawingWalkway && (
+                    {mode === "select" && !isDrawingWalkway && !clickToPlace3D && placingElementKind === null && (
                       <span className="hidden xl:inline">{modeLabel.select}</span>
                     )}
                   </button>
@@ -3392,20 +3733,19 @@ export default function AdminMapPage() {
                     <>
                       <button
                         type="button"
-                        onClick={() => {
-                          setSelectedWalkway(null);
-                          setDraftWalkwayPoints([]);
-                          setIsDrawingWalkway((prev) => !prev);
-                        }}
-                        title="วาดเส้นทางเดินสีส้มใหม่ (ทางเชื่อมมีหลังคา)"
-                        aria-label="วาดเส้นส้มใหม่"
+                        onClick={handleToggleDrawCoveredWalkway}
+                        title="วาดเส้นทางเดินมีหลังคา (W)"
+                        aria-label="วาดเส้นทางเดินมีหลังคา"
                         className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${isDrawingWalkway
                           ? "bg-orange-600 text-white shadow-xs"
                           : "text-orange-700 hover:bg-orange-50"
                           }`}
                       >
-                        <Umbrella className="w-4 h-4 shrink-0" />
-                        <span className="hidden xl:inline">วาดเส้นส้ม</span>
+                        <span className="relative inline-flex items-center shrink-0">
+                          <Footprints className="w-4 h-4" />
+                          <Umbrella className="w-2.5 h-2.5 -ml-1 -mt-2" />
+                        </span>
+                        <span className="hidden xl:inline">วาดเส้นทางเดินมีหลังคา</span>
                       </button>
 
                       <button
@@ -3417,8 +3757,8 @@ export default function AdminMapPage() {
                             handleModeChange("customize_3d");
                           }
                         }}
-                        title="6. ปรับแต่ง/ยื่นโมเดล 3D"
-                        aria-label="6. ปรับแต่ง/ยื่นโมเดล 3D"
+                        title="ปรับแต่งและวางโมเดล 3D"
+                        aria-label="โมเดล 3D"
                         className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "customize_3d"
                           ? "bg-sky-600 text-white shadow-xs"
                           : "text-slate-600 hover:bg-slate-100"
@@ -3542,25 +3882,33 @@ export default function AdminMapPage() {
                   type="button"
                   onClick={() => scrollTopBarBy(240)}
                   aria-label="เลื่อนแถบเครื่องมือไปทางขวา"
-                  className="hidden md:flex absolute right-1 z-20 w-7 h-7 rounded-full bg-white/95 hover:bg-slate-100 border border-slate-200 shadow-md text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
+                  className="hidden md:flex shrink-0 w-7 self-stretch bg-white hover:bg-slate-100 border-l border-slate-200 text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
               )}
             </div>
 
-            {/* LIVE Version Read-Only Slim Floating Pill (clean, minimal, dismissible via X) */}
+            {/* LIVE Version Status Bar — Read-Only Lock or Active Live-Editing Warning */}
             {isReadOnly && activeVersion && !liveWarningDismissed && (
-              <div className="pointer-events-auto self-start bg-white/90 backdrop-blur-md border border-slate-200/80 shadow-sm rounded-full py-1.5 px-3 inline-flex items-center gap-2 text-xs text-slate-700">
-                <span className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
-                  <Lock className="w-[13px] h-[13px] text-teal-600 shrink-0" />
+              <div className="pointer-events-auto self-start bg-white/95 backdrop-blur-md border border-slate-200 shadow-sm rounded-lg py-1.5 px-3 inline-flex items-center gap-2 text-xs text-slate-700">
+                <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
+                  <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                   <span>โหมดดูอย่างเดียว (LIVE)</span>
                 </span>
+                <span className="w-px h-3.5 bg-slate-200" />
+                <button
+                  type="button"
+                  onClick={handleRequestUnlockLiveEdit}
+                  className="h-7 px-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                >
+                  <span>แก้ไขแมพจริง</span>
+                </button>
                 <button
                   type="button"
                   onClick={handleQuickCreateDraftFromLive}
                   disabled={isVersionBusy}
-                  className="bg-teal-600 hover:bg-teal-700 disabled:opacity-60 text-white text-xs font-semibold px-2.5 py-1 rounded-full inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                  className="h-7 px-2 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
                 >
                   {isVersionBusy && (
                     <Loader2 className="w-3 h-3 animate-spin shrink-0" />
@@ -3572,9 +3920,29 @@ export default function AdminMapPage() {
                   onClick={() => setLiveWarningDismissed(true)}
                   title="ซ่อนแถบแจ้งเตือนนี้"
                   aria-label="ปิดแถบแจ้งเตือนโหมดดูอย่างเดียว"
-                  className="w-5 h-5 rounded-full hover:bg-slate-200/70 text-slate-400 hover:text-slate-600 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                  className="w-6 h-6 rounded-md hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
                 >
                   <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {isLiveEditing && activeVersion && (
+              <div
+                role="status"
+                className="pointer-events-auto self-start bg-white/95 backdrop-blur-md border border-amber-300/90 shadow-sm rounded-lg py-1.5 px-3 inline-flex items-center gap-2.5 text-xs"
+              >
+                <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                <span className="font-medium text-slate-800">
+                  กำลังแก้ไขแมพใช้งานจริง
+                </span>
+                <span className="w-px h-3.5 bg-slate-200" />
+                <button
+                  type="button"
+                  onClick={() => setLiveEditUnlocked(false)}
+                  className="text-xs font-medium text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
+                >
+                  ล็อกกลับ
                 </button>
               </div>
             )}
@@ -3609,21 +3977,37 @@ export default function AdminMapPage() {
             {/* Placement Mode Active Banner */}
             {(mode === "customize_3d" || mode === "select") &&
               (clickToPlace3D || placingElementKind) && (
-                <div className="pointer-events-auto self-center bg-sky-600 text-white shadow-lg rounded-xl px-3.5 py-2 flex items-center gap-2.5 text-xs font-bold">
+                <div className="pointer-events-auto self-center bg-sky-600 text-white shadow-lg rounded-xl px-3.5 py-2 flex flex-wrap items-center gap-2.5 text-xs font-bold">
                   <Box className="w-4 h-4 shrink-0" />
                   <span>
                     {placingElementKind
-                      ? `คลิกวาง "${ELEMENT_PALETTE.find((p) => p.kind === placingElementKind)?.label || placingElementKind}" บนแผนที่ (Esc ยกเลิก)`
+                      ? `คลิกวาง "${ELEMENT_PALETTE.find((p) => p.kind === placingElementKind)?.label || placingElementKind}" บนแผนที่`
                       : placingBuilding
-                        ? `คลิกวางบล็อก 3D "${placingBuilding.name}" บนแผนที่ (Esc ยกเลิก)`
-                        : "คลิกวางบล็อก 3D บนแผนที่ (Esc ยกเลิก)"}
+                        ? `คลิกวางบล็อก 3D "${placingBuilding.name}" บนแผนที่`
+                        : "คลิกวางบล็อก 3D บนแผนที่"}
+                  </span>
+                  {(!clickToPlace3D || placingBuildingNodeId === null) && (
+                    <button
+                      type="button"
+                      onClick={() => setContinuousPlaceMode((prev) => !prev)}
+                      title="วางต่อเนื่องโดยไม่ต้องกดเครื่องมือใหม่ทุกครั้ง (หรือกด Shift ค้างไว้ขณะคลิก)"
+                      className={`px-2 py-0.5 rounded-lg text-[11px] inline-flex items-center gap-1 transition-colors cursor-pointer ${continuousPlaceMode
+                        ? "bg-white text-sky-700 shadow-xs"
+                        : "bg-white/15 hover:bg-white/25 text-white"
+                        }`}
+                    >
+                      <Repeat className="w-3 h-3 shrink-0" />
+                      <span>{continuousPlaceMode ? "วางต่อเนื่อง: เปิด" : "วางต่อเนื่อง"}</span>
+                    </button>
+                  )}
+                  <span className="hidden sm:inline text-[11px] font-medium text-sky-100">
+                    (Shift ค้าง / คลิกขวาหรือ Esc ยกเลิก)
                   </span>
                   <button
                     type="button"
                     onClick={() => {
-                      setClickToPlace3D(false);
-                      setPlacingBuildingNodeId(null);
-                      setPlacingElementKind(null);
+                      clearAllPlacementTools();
+                      setMode("select");
                     }}
                     className="px-2 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[11px] cursor-pointer"
                   >
@@ -3943,11 +4327,16 @@ export default function AdminMapPage() {
       </div>{/* End Left/Main Map Canvas Flex Child */}
 
       {/* ==================== ADOBE-STYLE VERTICAL TOOL RAIL (Creation Tools + Shortcuts) ==================== */}
-      {mapViewMode === "3d" && (
-        <div className="w-12 shrink-0 h-full bg-white border-l border-slate-200 flex flex-col items-center py-2.5 gap-1.5 z-[430] shadow-xs overflow-y-auto no-scrollbar">
+      <div className="w-12 shrink-0 h-full bg-white border-l border-slate-200 flex flex-col items-center py-2.5 gap-1.5 z-[430] shadow-xs overflow-y-auto no-scrollbar">
           <button
             type="button"
             onClick={() => {
+              if (mapViewMode !== "3d") {
+                setMapViewMode("3d");
+                setPanel3DCollapsed(false);
+                setPanel3DForcedOpen(true);
+                return;
+              }
               if (isDockedInspectorOpen) {
                 setPanel3DCollapsed(true);
                 setPanel3DForcedOpen(false);
@@ -3980,22 +4369,7 @@ export default function AdminMapPage() {
           <button
             type="button"
             disabled={isReadOnly}
-            onClick={() => {
-              if (isReadOnly) return;
-              setClickToMove3D(false);
-              setPlacingElementKind(null);
-              if (clickToPlace3D) {
-                setClickToPlace3D(false);
-                setPlacingBuildingNodeId(null);
-                setPlacePickerOpen(false);
-              } else {
-                setPanel3DCollapsed(false);
-                setPanel3DForcedOpen(true);
-                setInspectorTab("properties");
-                setPlacePickerSearch("");
-                setPlacePickerOpen((prev) => !prev);
-              }
-            }}
+            onClick={handleActivateBlock3DPicker}
             title={
               isReadOnly
                 ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
@@ -4019,15 +4393,7 @@ export default function AdminMapPage() {
                 key={`rail-${item.kind}`}
                 type="button"
                 disabled={isReadOnly}
-                onClick={() => {
-                  if (isReadOnly) return;
-                  setClickToPlace3D(false);
-                  setClickToMove3D(false);
-                  setPlacePickerOpen(false);
-                  setPlacingElementKind((prev) =>
-                    prev === item.kind ? null : item.kind
-                  );
-                }}
+                onClick={() => handleActivatePlacementElement(item.kind)}
                 title={
                   isReadOnly
                     ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
@@ -4096,8 +4462,7 @@ export default function AdminMapPage() {
           >
             <Globe className="w-4 h-4" />
           </button>
-        </div>
-      )}
+      </div>
 
       {/* ==================== ADOBE-STYLE DOCKED RIGHT INSPECTOR PANEL (Resizable + Collapsible via Tab) ==================== */}
       {isDockedInspectorOpen && (
@@ -4112,7 +4477,7 @@ export default function AdminMapPage() {
             className="hidden md:block absolute left-0 top-0 bottom-0 w-1.5 cursor-col-resize hover:bg-[#0F766E]/40 active:bg-[#0F766E]/70 z-30 transition-colors"
           />
 
-          {/* Compact Adobe Studio Header */}
+          {/* Compact Adobe Studio Header (Undo/Redo lives strictly on the main Top Bar) */}
           <div className="px-3.5 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2 bg-slate-50/90 shrink-0">
             <div className="flex items-center gap-2 min-w-0">
               <Box className="w-4 h-4 text-[#0F766E] shrink-0" />
@@ -4121,24 +4486,6 @@ export default function AdminMapPage() {
               </h2>
             </div>
             <div className="flex items-center gap-1 shrink-0">
-              <button
-                type="button"
-                onClick={handleUndo3D}
-                disabled={undoStack.length === 0}
-                title="เลิกทำ (Ctrl+Z)"
-                className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 text-slate-700 flex items-center justify-center cursor-pointer"
-              >
-                <Undo2 className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={handleRedo3D}
-                disabled={redoStack.length === 0}
-                title="ทำซ้ำ (Ctrl+Y)"
-                className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 text-slate-700 flex items-center justify-center cursor-pointer"
-              >
-                <Redo2 className="w-3.5 h-3.5" />
-              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -4279,857 +4626,1087 @@ export default function AdminMapPage() {
             {inspectorTab === "properties" && (
               <div className="space-y-4">
                 {isReadOnly && (
-                  <div className="rounded-xl bg-slate-100 border border-slate-200 p-3 space-y-2 text-xs">
-                    <div className="flex items-center gap-1.5 font-bold text-slate-800">
-                      <Lock className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
-                      <span>โหมดดูอย่างเดียว (เวอร์ชัน LIVE)</span>
+                  <div className="rounded-lg bg-slate-50 border border-slate-200/90 p-3 space-y-2.5 text-xs">
+                    <div className="flex items-center gap-1.5 font-semibold text-slate-800">
+                      <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                      <span>โหมดดูอย่างเดียว (LIVE)</span>
                     </div>
-                    <p className="text-[11px] text-slate-600 leading-relaxed">
-                      สามารถคลิกดูรายละเอียดตึกและพื้นที่ได้ แต่ต้องสร้างฉบับร่างก่อนจึงจะแก้ไขตำแหน่งหรือขนาดได้
+                    <p className="text-[11px] text-slate-500 leading-relaxed">
+                      ล็อกกันแก้ไขโดยไม่ตั้งใจ กดยืนยันเพื่อแก้ไขแมพจริงหรือคัดลอกเป็นฉบับร่าง
                     </p>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleRequestUnlockLiveEdit}
+                        className="flex-1 h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                      >
+                        <span>แก้ไขแมพจริง</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleQuickCreateDraftFromLive}
+                        disabled={isVersionBusy}
+                        className="h-8 px-2.5 rounded-lg text-slate-600 hover:bg-slate-200/70 disabled:opacity-60 text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                      >
+                        {isVersionBusy ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>ฉบับร่าง</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isLiveEditing && (
+                  <div className="rounded-lg bg-amber-50/70 border border-amber-200/80 px-3 py-2 flex items-center justify-between gap-2 text-xs">
+                    <span className="inline-flex items-center gap-2 font-medium text-amber-950">
+                      <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
+                      <span>กำลังแก้ไขแมพใช้งานจริง</span>
+                    </span>
                     <button
                       type="button"
-                      onClick={handleQuickCreateDraftFromLive}
-                      disabled={isVersionBusy}
-                      className="w-full h-8 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                      onClick={() => setLiveEditUnlocked(false)}
+                      className="text-[11px] font-medium text-amber-800 hover:text-amber-950 underline underline-offset-2 shrink-0 cursor-pointer"
                     >
-                      {isVersionBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                      ) : (
-                        <Copy className="w-3.5 h-3.5" />
-                      )}
-                      <span>สร้างฉบับร่างเพื่อแก้ไข</span>
+                      ล็อกกลับ
                     </button>
                   </div>
                 )}
 
                 <div className={isReadOnly ? "pointer-events-none opacity-65 space-y-4" : "space-y-4"}>
-                {/* Lock Status Warning Banner if selected item is locked */}
-                {((selected3D && lockedIds.has(selected3D.id)) ||
-                  (selectedElement && lockedIds.has(selectedElement.id))) && (
-                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-xs font-bold text-amber-900">
-                      <span className="inline-flex items-center gap-1.5">
-                        <Lock className="w-3.5 h-3.5 text-amber-700" />
-                        <span>วัตถุนี้ถูกล็อกกันลาก/ลบอยู่</span>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          toggleLockId(
-                            selected3D?.id || selectedElement?.id || ""
-                          )
-                        }
-                        className="px-2 py-0.5 rounded-md bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 text-[11px] cursor-pointer"
-                      >
-                        ปลดล็อก
-                      </button>
-                    </div>
-                  )}
-
-                {/* Building Picker when admin triggered Add 3D Block (B) */}
-                {placePickerOpen && !clickToPlace3D && (
-                  <div className="rounded-xl border border-teal-200 bg-white shadow-md overflow-hidden">
-                    <div className="p-2 border-b border-slate-100 bg-teal-50/50 space-y-1.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-bold text-[#0F766E]">
-                          เลือกตึกที่จะวางบนแผนที่ 3D
+                  {/* Lock Status Warning Banner if selected item is locked */}
+                  {((selected3D && lockedIds.has(selected3D.id)) ||
+                    (selectedElement && lockedIds.has(selectedElement.id))) && (
+                      <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 flex items-center justify-between gap-2 text-xs font-bold text-amber-900">
+                        <span className="inline-flex items-center gap-1.5">
+                          <Lock className="w-3.5 h-3.5 text-amber-700" />
+                          <span>วัตถุนี้ถูกล็อกกันลาก/ลบอยู่</span>
                         </span>
                         <button
                           type="button"
-                          onClick={() => setPlacePickerOpen(false)}
-                          className="w-5 h-5 rounded hover:bg-teal-100 text-slate-500 flex items-center justify-center cursor-pointer"
+                          onClick={() =>
+                            toggleLockId(
+                              selected3D?.id || selectedElement?.id || ""
+                            )
+                          }
+                          className="px-2 py-0.5 rounded-md bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 text-[11px] cursor-pointer"
+                        >
+                          ปลดล็อก
+                        </button>
+                      </div>
+                    )}
+
+                  {/* Building Picker when admin triggered Add 3D Block (B) */}
+                  {placePickerOpen && (
+                    <div className="rounded-xl border border-teal-200 bg-white shadow-md overflow-hidden">
+                      <div className="p-2 border-b border-slate-100 bg-teal-50/50 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-[#0F766E]">
+                            เลือกตึกที่จะวางบนแผนที่ 3D
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => setPlacePickerOpen(false)}
+                            className="w-5 h-5 rounded hover:bg-teal-100 text-slate-500 flex items-center justify-center cursor-pointer"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        <input
+                          type="text"
+                          value={placePickerSearch}
+                          onChange={(e) => setPlacePickerSearch(e.target.value)}
+                          placeholder="ค้นหาชื่อตึก..."
+                          autoFocus
+                          className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-[#0F766E]"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => handleStartBlock3DPlacement(null)}
+                          className="w-full h-8 px-2.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                        >
+                          <Box className="w-3.5 h-3.5 text-slate-500" />
+                          <span>วางบล็อกเปล่า (ไม่ผูกข้อมูลตึก)</span>
+                        </button>
+                      </div>
+                      <div className="max-h-52 overflow-y-auto divide-y divide-slate-100">
+                        {dbBuildings
+                          .filter((b) => {
+                            const q = placePickerSearch.trim().toLowerCase();
+                            if (!q) return true;
+                            return `${b.name} ${b.badge_label || ""} ${b.keywords || ""}`
+                              .toLowerCase()
+                              .includes(q);
+                          })
+                          .sort((a, b) => {
+                            const aPlaced = placed3DNodeIds.has(a.id) ? 1 : 0;
+                            const bPlaced = placed3DNodeIds.has(b.id) ? 1 : 0;
+                            if (aPlaced !== bPlaced) return aPlaced - bPlaced;
+                            return a.name.localeCompare(b.name, "th");
+                          })
+                          .map((b) => {
+                            const isPlaced = placed3DNodeIds.has(b.id);
+                            const cat = b.category_id
+                              ? categories.find((c) => c.id === b.category_id)
+                              : null;
+                            return (
+                              <button
+                                key={`place-bldg-${b.id}`}
+                                type="button"
+                                onClick={() => handleStartBlock3DPlacement(b.id)}
+                                className="w-full px-3 py-2 text-left hover:bg-teal-50/70 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0">
+                                  <span
+                                    className="w-2 h-2 rounded-full shrink-0"
+                                    style={{
+                                      backgroundColor: cat?.color_hex || "#0F766E",
+                                    }}
+                                  />
+                                  <span className="text-xs font-bold text-slate-800 truncate">
+                                    {b.name}
+                                  </span>
+                                </div>
+                                <span
+                                  className={`shrink-0 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold ${isPlaced
+                                    ? "bg-emerald-50 text-emerald-700"
+                                    : "bg-amber-100 text-amber-800"
+                                    }`}
+                                >
+                                  {isPlaced ? "วางแล้ว" : "ยังไม่วาง 3D"}
+                                </span>
+                              </button>
+                            );
+                          })}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Polygon Vertex Editor Toggle for Selected Building or Polygon Element */}
+                  {(selected3D ||
+                    (selectedElement &&
+                      ["parking", "green", "water", "walkway", "tree"].includes(
+                        selectedElement.kind
+                      ))) && (
+                      <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 space-y-2">
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={handleToggleVertexEdit}
+                            className={`flex-1 min-h-[36px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${editVertices3D
+                              ? "bg-sky-600 text-white shadow-xs"
+                              : "bg-white border border-sky-200 text-sky-800 hover:bg-sky-100"
+                              }`}
+                          >
+                            <Pentagon className="w-3.5 h-3.5" />
+                            <span>
+                              {editVertices3D
+                                ? "กำลังดัดจุดมุม (กดเพื่อออก)"
+                                : "ดัดจุดมุม (Polygon)"}
+                            </span>
+                          </button>
+                          {(selected3D?.polygon_ring || selectedElement?.polygon_ring) && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditVertices3D(false);
+                                if (selected3D) {
+                                  updateSelected3DField(
+                                    { polygon_ring: undefined },
+                                    undefined,
+                                    true
+                                  );
+                                } else if (selectedElement) {
+                                  updateSelectedElement({ polygon_ring: undefined }, true);
+                                }
+                              }}
+                              title="กลับเป็นทรงสี่เหลี่ยม"
+                              className="min-h-[36px] px-2.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-bold text-slate-600 cursor-pointer"
+                            >
+                              สี่เหลี่ยม
+                            </button>
+                          )}
+                        </div>
+                        {editVertices3D && (
+                          <p className="text-[11px] text-sky-900/80 leading-snug">
+                            ลากจุดขาวเพื่อดัดมุม • กดจุดเขียว + เพื่อเพิ่มมุม • คลิกขวาที่มุมเพื่อลบ
+                          </p>
+                        )}
+                      </div>
+                    )}
+
+                  {/* Selected Custom Campus Element Inspector */}
+                  {selectedElement && !selected3D && (
+                    <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-bold text-[#0F766E]">
+                          {ELEMENT_PALETTE.find((p) => p.kind === selectedElement.kind)
+                            ?.label || selectedElement.kind}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelectedElementId(null);
+                            setEditVertices3D(false);
+                          }}
+                          className="w-6 h-6 rounded-md hover:bg-teal-100 text-slate-500 flex items-center justify-center cursor-pointer"
                         >
                           <X className="w-3.5 h-3.5" />
                         </button>
                       </div>
+
                       <input
                         type="text"
-                        value={placePickerSearch}
-                        onChange={(e) => setPlacePickerSearch(e.target.value)}
-                        placeholder="ค้นหาชื่อตึก..."
-                        autoFocus
-                        className="w-full h-8 px-2.5 rounded-lg bg-white border border-slate-200 text-xs text-slate-800 focus:outline-none focus:border-[#0F766E]"
+                        value={selectedElement.name}
+                        onChange={(e) =>
+                          updateSelectedElement({ name: e.target.value })
+                        }
+                        placeholder="ชื่อป้าย / คำอธิบาย"
+                        className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A]"
                       />
-                    </div>
-                    <div className="max-h-52 overflow-y-auto divide-y divide-slate-100">
-                      {dbBuildings
-                        .filter((b) => {
-                          const q = placePickerSearch.trim().toLowerCase();
-                          if (!q) return true;
-                          return `${b.name} ${b.building_code || ""} ${b.badge_label || ""} ${b.keywords || ""}`
-                            .toLowerCase()
-                            .includes(q);
-                        })
-                        .sort((a, b) => {
-                          const aPlaced = placed3DNodeIds.has(a.id) ? 1 : 0;
-                          const bPlaced = placed3DNodeIds.has(b.id) ? 1 : 0;
-                          if (aPlaced !== bPlaced) return aPlaced - bPlaced;
-                          return a.name.localeCompare(b.name, "th");
-                        })
-                        .map((b) => {
-                          const isPlaced = placed3DNodeIds.has(b.id);
-                          const cat = b.category_id
-                            ? categories.find((c) => c.id === b.category_id)
-                            : null;
-                          return (
-                            <button
-                              key={`place-bldg-${b.id}`}
-                              type="button"
-                              onClick={() => {
-                                setPlacingBuildingNodeId(b.id);
-                                setClickToPlace3D(true);
-                                setPlacePickerOpen(false);
-                              }}
-                              className="w-full px-3 py-2 text-left hover:bg-teal-50/70 flex items-center justify-between gap-2 transition-colors cursor-pointer"
-                            >
-                              <div className="flex items-center gap-1.5 min-w-0">
-                                <span
-                                  className="w-2 h-2 rounded-full shrink-0"
-                                  style={{
-                                    backgroundColor: cat?.color_hex || "#0F766E",
-                                  }}
-                                />
-                                <span className="text-xs font-bold text-slate-800 truncate">
-                                  {b.name}
-                                </span>
-                              </div>
-                              <span
-                                className={`shrink-0 px-1.5 py-0.5 rounded-full text-[9.5px] font-bold ${isPlaced
-                                  ? "bg-emerald-50 text-emerald-700"
-                                  : "bg-amber-100 text-amber-800"
-                                  }`}
-                              >
-                                {isPlaced ? "วางแล้ว" : "ยังไม่วาง 3D"}
+
+                      {/* Live Dimensions, Area (sq.m) & Quick Scale/Rotate Controls for Area Elements */}
+                      {["parking", "green", "water", "walkway", "tree"].includes(
+                        selectedElement.kind
+                      ) && (() => {
+                        const metrics = computeElementAreaMetrics(selectedElement);
+                        return (
+                          <div className="rounded-lg bg-white/90 border border-teal-100 px-2.5 py-2 space-y-2">
+                            <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
+                              <span>
+                                ขนาด ~{metrics.widthM} × {metrics.depthM} ม.
                               </span>
-                            </button>
-                          );
-                        })}
-                    </div>
-                    <div className="p-2 border-t border-slate-100 bg-slate-50">
+                              <span className="font-bold text-[#0F766E] tabular-nums">
+                                ~{metrics.areaSqM.toLocaleString("th-TH")} ตร.ม.
+                              </span>
+                            </div>
+                            {selectedElement.polygon_ring &&
+                              selectedElement.polygon_ring.length >= 3 && (
+                                <div className="grid grid-cols-4 gap-1">
+                                  {[
+                                    {
+                                      label: "-10%",
+                                      title: "ย่อขนาดลง 10%",
+                                      action: () => {
+                                        const scaled = scalePolygonRingAroundAnchor(
+                                          selectedElement.polygon_ring!,
+                                          metrics.boxCenterLat,
+                                          metrics.boxCenterLng,
+                                          0.9,
+                                          0.9,
+                                          0
+                                        );
+                                        const c = ringCentroid(scaled);
+                                        updateSelectedElement(
+                                          {
+                                            polygon_ring: scaled,
+                                            center_lat: c.lat,
+                                            center_lng: c.lng,
+                                          },
+                                          true
+                                        );
+                                      },
+                                    },
+                                    {
+                                      label: "+10%",
+                                      title: "ขยายขนาดขึ้น 10%",
+                                      action: () => {
+                                        const scaled = scalePolygonRingAroundAnchor(
+                                          selectedElement.polygon_ring!,
+                                          metrics.boxCenterLat,
+                                          metrics.boxCenterLng,
+                                          1.1,
+                                          1.1,
+                                          0
+                                        );
+                                        const c = ringCentroid(scaled);
+                                        updateSelectedElement(
+                                          {
+                                            polygon_ring: scaled,
+                                            center_lat: c.lat,
+                                            center_lng: c.lng,
+                                          },
+                                          true
+                                        );
+                                      },
+                                    },
+                                    {
+                                      label: "-15°",
+                                      title: "หมุนทวนเข็ม 15°",
+                                      action: () => {
+                                        const rotated = rotatePolygonRingAroundCenter(
+                                          selectedElement.polygon_ring!,
+                                          metrics.boxCenterLat,
+                                          metrics.boxCenterLng,
+                                          -15
+                                        );
+                                        const c = ringCentroid(rotated);
+                                        updateSelectedElement(
+                                          {
+                                            polygon_ring: rotated,
+                                            center_lat: c.lat,
+                                            center_lng: c.lng,
+                                          },
+                                          true
+                                        );
+                                      },
+                                    },
+                                    {
+                                      label: "+15°",
+                                      title: "หมุนตามเข็ม 15°",
+                                      action: () => {
+                                        const rotated = rotatePolygonRingAroundCenter(
+                                          selectedElement.polygon_ring!,
+                                          metrics.boxCenterLat,
+                                          metrics.boxCenterLng,
+                                          15
+                                        );
+                                        const c = ringCentroid(rotated);
+                                        updateSelectedElement(
+                                          {
+                                            polygon_ring: rotated,
+                                            center_lat: c.lat,
+                                            center_lng: c.lng,
+                                          },
+                                          true
+                                        );
+                                      },
+                                    },
+                                  ].map((btn) => (
+                                    <button
+                                      key={btn.label}
+                                      type="button"
+                                      title={btn.title}
+                                      onClick={btn.action}
+                                      className="h-7 rounded-md border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-300 hover:text-[#0F766E] text-[11px] font-bold text-slate-700 transition-colors cursor-pointer"
+                                    >
+                                      {btn.label}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            <p className="text-[10.5px] text-slate-500 leading-snug">
+                              ลากมุม/ขอบบนแผนที่เพื่อย่อ-ขยายอิสระ (กด Shift ล็อกสัดส่วน) · ดับเบิลคลิกเพื่อดัดจุดมุม
+                            </p>
+                          </div>
+                        );
+                      })()}
+
+                      {["parking", "green", "water", "walkway", "tree"].includes(
+                        selectedElement.kind
+                      ) &&
+                        !selectedElement.polygon_ring && (
+                          <div className="grid grid-cols-3 gap-1.5">
+                            <label className="text-[10.5px] font-semibold text-slate-600">
+                              กว้าง (ม.)
+                              <input
+                                type="number"
+                                min={2}
+                                max={200}
+                                value={Math.round(selectedElement.width_m ?? 26)}
+                                onChange={(e) =>
+                                  updateSelectedElement({
+                                    width_m: Math.max(2, Number(e.target.value) || 2),
+                                  })
+                                }
+                                className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
+                              />
+                            </label>
+                            <label className="text-[10.5px] font-semibold text-slate-600">
+                              ยาว (ม.)
+                              <input
+                                type="number"
+                                min={2}
+                                max={200}
+                                value={Math.round(selectedElement.depth_m ?? 16)}
+                                onChange={(e) =>
+                                  updateSelectedElement({
+                                    depth_m: Math.max(2, Number(e.target.value) || 2),
+                                  })
+                                }
+                                className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
+                              />
+                            </label>
+                            <label className="text-[10.5px] font-semibold text-slate-600">
+                              หมุน (°)
+                              <input
+                                type="number"
+                                min={-180}
+                                max={180}
+                                value={Math.round(selectedElement.angle_deg ?? -24)}
+                                onChange={(e) =>
+                                  updateSelectedElement({
+                                    angle_deg: Number(e.target.value) || 0,
+                                  })
+                                }
+                                className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
+                              />
+                            </label>
+                          </div>
+                        )}
+
+                      {selectedElement.kind === "tree" && (
+                        <div className="grid grid-cols-2 gap-1.5">
+                          <label className="text-[10.5px] font-semibold text-slate-600">
+                            รัศมีพุ่ม (ม.)
+                            <input
+                              type="number"
+                              min={1}
+                              max={20}
+                              step={0.5}
+                              value={selectedElement.radius_m ?? 3.5}
+                              onChange={(e) =>
+                                updateSelectedElement({
+                                  radius_m: Math.max(1, Number(e.target.value) || 1),
+                                })
+                              }
+                              className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
+                            />
+                          </label>
+                          <label className="text-[10.5px] font-semibold text-slate-600">
+                            ความสูง (ม.)
+                            <input
+                              type="number"
+                              min={2}
+                              max={25}
+                              value={selectedElement.height ?? 6.5}
+                              onChange={(e) =>
+                                updateSelectedElement({
+                                  height: Math.max(2, Number(e.target.value) || 2),
+                                })
+                              }
+                              className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
+                            />
+                          </label>
+                        </div>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => {
-                          setPlacingBuildingNodeId(null);
-                          setClickToPlace3D(true);
-                          setPlacePickerOpen(false);
-                        }}
-                        className="w-full h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-600 cursor-pointer"
+                        onClick={handleDeleteSelectedElement}
+                        className="w-full min-h-[36px] px-3 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-bold text-[#BE123C] inline-flex items-center justify-center gap-1.5 cursor-pointer"
                       >
-                        วางบล็อกเปล่า (เลือกผูกตึกทีหลัง)
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>ลบองค์ประกอบนี้</span>
                       </button>
-                    </div>
-                  </div>
-                )}
-
-                {/* Polygon Vertex Editor Toggle for Selected Building or Polygon Element */}
-                {(selected3D ||
-                  (selectedElement &&
-                    ["parking", "green", "water", "walkway", "tree"].includes(
-                      selectedElement.kind
-                    ))) && (
-                    <div className="rounded-xl border border-sky-200 bg-sky-50/70 p-2.5 space-y-2">
-                      <div className="flex items-center gap-1.5">
-                        <button
-                          type="button"
-                          onClick={handleToggleVertexEdit}
-                          className={`flex-1 min-h-[36px] px-2.5 rounded-lg text-xs font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${editVertices3D
-                            ? "bg-sky-600 text-white shadow-xs"
-                            : "bg-white border border-sky-200 text-sky-800 hover:bg-sky-100"
-                            }`}
-                        >
-                          <Pentagon className="w-3.5 h-3.5" />
-                          <span>
-                            {editVertices3D
-                              ? "กำลังดัดจุดมุม (กดเพื่อออก)"
-                              : "ดัดจุดมุม (Polygon)"}
-                          </span>
-                        </button>
-                        {(selected3D?.polygon_ring || selectedElement?.polygon_ring) && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setEditVertices3D(false);
-                              if (selected3D) {
-                                updateSelected3DField(
-                                  { polygon_ring: undefined },
-                                  undefined,
-                                  true
-                                );
-                              } else if (selectedElement) {
-                                updateSelectedElement({ polygon_ring: undefined }, true);
-                              }
-                            }}
-                            title="กลับเป็นทรงสี่เหลี่ยม"
-                            className="min-h-[36px] px-2.5 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-bold text-slate-600 cursor-pointer"
-                          >
-                            สี่เหลี่ยม
-                          </button>
-                        )}
-                      </div>
-                      {editVertices3D && (
-                        <p className="text-[11px] text-sky-900/80 leading-snug">
-                          ลากจุดขาวเพื่อดัดมุม • กดจุดเขียว + เพื่อเพิ่มมุม • คลิกขวาที่มุมเพื่อลบ
-                        </p>
-                      )}
                     </div>
                   )}
 
-                {/* Selected Custom Campus Element Inspector */}
-                {selectedElement && !selected3D && (
-                  <div className="rounded-xl border border-teal-200 bg-teal-50/50 p-3 space-y-2.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-[#0F766E]">
-                        {ELEMENT_PALETTE.find((p) => p.kind === selectedElement.kind)
-                          ?.label || selectedElement.kind}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedElementId(null);
-                          setEditVertices3D(false);
-                        }}
-                        className="w-6 h-6 rounded-md hover:bg-teal-100 text-slate-500 flex items-center justify-center cursor-pointer"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
+                  {!selected3D && !selectedElement ? (
+                    <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center space-y-1.5">
+                      <Box className="w-7 h-7 text-slate-400 mx-auto" />
+                      <p className="text-xs font-bold text-slate-600">
+                        คลิกเลือกบล็อกหรือองค์ประกอบบนแผนที่เพื่อแก้ไข
+                      </p>
                     </div>
-
-                    <input
-                      type="text"
-                      value={selectedElement.name}
-                      onChange={(e) =>
-                        updateSelectedElement({ name: e.target.value })
-                      }
-                      placeholder="ชื่อป้าย / คำอธิบาย"
-                      className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A]"
-                    />
-
-                    {/* Live Dimensions, Area (sq.m) & Quick Scale/Rotate Controls for Area Elements */}
-                    {["parking", "green", "water", "walkway", "tree"].includes(
-                      selectedElement.kind
-                    ) && (() => {
-                      const metrics = computeElementAreaMetrics(selectedElement);
-                      return (
-                        <div className="rounded-lg bg-white/90 border border-teal-100 px-2.5 py-2 space-y-2">
-                          <div className="flex items-center justify-between text-[11px] font-semibold text-slate-600">
-                            <span>
-                              ขนาด ~{metrics.widthM} × {metrics.depthM} ม.
-                            </span>
-                            <span className="font-bold text-[#0F766E] tabular-nums">
-                              ~{metrics.areaSqM.toLocaleString("th-TH")} ตร.ม.
-                            </span>
-                          </div>
-                          {selectedElement.polygon_ring &&
-                            selectedElement.polygon_ring.length >= 3 && (
-                              <div className="grid grid-cols-4 gap-1">
-                                {[
-                                  {
-                                    label: "-10%",
-                                    title: "ย่อขนาดลง 10%",
-                                    action: () => {
-                                      const scaled = scalePolygonRingAroundAnchor(
-                                        selectedElement.polygon_ring!,
-                                        metrics.boxCenterLat,
-                                        metrics.boxCenterLng,
-                                        0.9,
-                                        0.9,
-                                        0
-                                      );
-                                      const c = ringCentroid(scaled);
-                                      updateSelectedElement(
-                                        {
-                                          polygon_ring: scaled,
-                                          center_lat: c.lat,
-                                          center_lng: c.lng,
-                                        },
-                                        true
-                                      );
-                                    },
-                                  },
-                                  {
-                                    label: "+10%",
-                                    title: "ขยายขนาดขึ้น 10%",
-                                    action: () => {
-                                      const scaled = scalePolygonRingAroundAnchor(
-                                        selectedElement.polygon_ring!,
-                                        metrics.boxCenterLat,
-                                        metrics.boxCenterLng,
-                                        1.1,
-                                        1.1,
-                                        0
-                                      );
-                                      const c = ringCentroid(scaled);
-                                      updateSelectedElement(
-                                        {
-                                          polygon_ring: scaled,
-                                          center_lat: c.lat,
-                                          center_lng: c.lng,
-                                        },
-                                        true
-                                      );
-                                    },
-                                  },
-                                  {
-                                    label: "-15°",
-                                    title: "หมุนทวนเข็ม 15°",
-                                    action: () => {
-                                      const rotated = rotatePolygonRingAroundCenter(
-                                        selectedElement.polygon_ring!,
-                                        metrics.boxCenterLat,
-                                        metrics.boxCenterLng,
-                                        -15
-                                      );
-                                      const c = ringCentroid(rotated);
-                                      updateSelectedElement(
-                                        {
-                                          polygon_ring: rotated,
-                                          center_lat: c.lat,
-                                          center_lng: c.lng,
-                                        },
-                                        true
-                                      );
-                                    },
-                                  },
-                                  {
-                                    label: "+15°",
-                                    title: "หมุนตามเข็ม 15°",
-                                    action: () => {
-                                      const rotated = rotatePolygonRingAroundCenter(
-                                        selectedElement.polygon_ring!,
-                                        metrics.boxCenterLat,
-                                        metrics.boxCenterLng,
-                                        15
-                                      );
-                                      const c = ringCentroid(rotated);
-                                      updateSelectedElement(
-                                        {
-                                          polygon_ring: rotated,
-                                          center_lat: c.lat,
-                                          center_lng: c.lng,
-                                        },
-                                        true
-                                      );
-                                    },
-                                  },
-                                ].map((btn) => (
-                                  <button
-                                    key={btn.label}
-                                    type="button"
-                                    title={btn.title}
-                                    onClick={btn.action}
-                                    className="h-7 rounded-md border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-300 hover:text-[#0F766E] text-[11px] font-bold text-slate-700 transition-colors cursor-pointer"
-                                  >
-                                    {btn.label}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          <p className="text-[10.5px] text-slate-500 leading-snug">
-                            ลากมุม/ขอบบนแผนที่เพื่อย่อ-ขยายอิสระ (กด Shift ล็อกสัดส่วน) · ดับเบิลคลิกเพื่อดัดจุดมุม
-                          </p>
-                        </div>
-                      );
-                    })()}
-
-                    {["parking", "green", "water", "walkway", "tree"].includes(
-                      selectedElement.kind
-                    ) &&
-                      !selectedElement.polygon_ring && (
-                        <div className="grid grid-cols-3 gap-1.5">
-                          <label className="text-[10.5px] font-semibold text-slate-600">
-                            กว้าง (ม.)
-                            <input
-                              type="number"
-                              min={2}
-                              max={200}
-                              value={Math.round(selectedElement.width_m ?? 26)}
-                              onChange={(e) =>
-                                updateSelectedElement({
-                                  width_m: Math.max(2, Number(e.target.value) || 2),
-                                })
-                              }
-                              className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
-                            />
-                          </label>
-                          <label className="text-[10.5px] font-semibold text-slate-600">
-                            ยาว (ม.)
-                            <input
-                              type="number"
-                              min={2}
-                              max={200}
-                              value={Math.round(selectedElement.depth_m ?? 16)}
-                              onChange={(e) =>
-                                updateSelectedElement({
-                                  depth_m: Math.max(2, Number(e.target.value) || 2),
-                                })
-                              }
-                              className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
-                            />
-                          </label>
-                          <label className="text-[10.5px] font-semibold text-slate-600">
-                            หมุน (°)
-                            <input
-                              type="number"
-                              min={-180}
-                              max={180}
-                              value={Math.round(selectedElement.angle_deg ?? -24)}
-                              onChange={(e) =>
-                                updateSelectedElement({
-                                  angle_deg: Number(e.target.value) || 0,
-                                })
-                              }
-                              className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
-                            />
-                          </label>
-                        </div>
-                      )}
-
-                    {selectedElement.kind === "tree" && (
-                      <div className="grid grid-cols-2 gap-1.5">
-                        <label className="text-[10.5px] font-semibold text-slate-600">
-                          รัศมีพุ่ม (ม.)
-                          <input
-                            type="number"
-                            min={1}
-                            max={20}
-                            step={0.5}
-                            value={selectedElement.radius_m ?? 3.5}
-                            onChange={(e) =>
-                              updateSelectedElement({
-                                radius_m: Math.max(1, Number(e.target.value) || 1),
-                              })
-                            }
-                            className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
-                          />
-                        </label>
-                        <label className="text-[10.5px] font-semibold text-slate-600">
-                          ความสูง (ม.)
-                          <input
-                            type="number"
-                            min={2}
-                            max={25}
-                            value={selectedElement.height ?? 6.5}
-                            onChange={(e) =>
-                              updateSelectedElement({
-                                height: Math.max(2, Number(e.target.value) || 2),
-                              })
-                            }
-                            className="mt-0.5 w-full h-8 px-2 rounded-lg bg-white border border-slate-200 text-xs font-bold"
-                          />
-                        </label>
-                      </div>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={handleDeleteSelectedElement}
-                      className="w-full min-h-[36px] px-3 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-xs font-bold text-[#BE123C] inline-flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                      <span>ลบองค์ประกอบนี้</span>
-                    </button>
-                  </div>
-                )}
-
-                {!selected3D && !selectedElement ? (
-                  <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center space-y-1.5">
-                    <Box className="w-7 h-7 text-slate-400 mx-auto" />
-                    <p className="text-xs font-bold text-slate-600">
-                      คลิกเลือกบล็อกหรือองค์ประกอบบนแผนที่เพื่อแก้ไข
-                    </p>
-                  </div>
-                ) : selected3D ? (
-                  <div className="space-y-4">
-                    <div className="rounded-xl bg-sky-50/70 border border-sky-200 p-3 space-y-2.5">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-[11px] font-bold uppercase tracking-wide text-sky-700">
-                          {selected3DIsCustom
-                            ? "บล็อก 3D ที่สร้างเอง"
-                            : "บล็อก 3D ที่เลือก"}
-                        </span>
-                        <span className="text-[11px] font-mono text-slate-500 truncate max-w-[140px]">
-                          {selected3D.id}
-                        </span>
-                      </div>
-
-                      <BuildingPicker3D
-                        buildings={dbBuildings}
-                        categories={categories}
-                        placed3DNodeIds={placed3DNodeIds}
-                        linkedNodeId={selected3D.linked_node_id ?? null}
-                        blockCenter={{
-                          lat: selected3D.center_lat,
-                          lng: selected3D.center_lng,
-                        }}
-                        versionId={activeVersionId}
-                        showToast={showToast}
-                        onSelectBuilding={(building, categoryColor) => {
-                          if (!building) {
-                            updateSelected3DField(
-                              { linked_node_id: null },
-                              undefined,
-                              true
-                            );
-                            return;
-                          }
-                          const patch: Partial<Building3DOverride> = {
-                            linked_node_id: building.id,
-                            name: building.name,
-                            short_name: selected3DIsWing ? "" : building.name,
-                          };
-                          if (categoryColor) {
-                            patch.color = categoryColor;
-                          }
-                          const inferredHeight = inferHeightFromBuilding(
-                            building,
-                            selected3D.height
-                          );
-                          if (inferredHeight > 0) {
-                            patch.height = inferredHeight;
-                          }
-                          updateSelected3DField(patch, undefined, true);
-                          showToast(
-                            "success",
-                            `ผูกบล็อก 3D กับ "${building.name}" แล้ว`
-                          );
-                        }}
-                        onBuildingCreated={(created, categoryColor) => {
-                          setNodes((prev) => [...prev, created]);
-                          const patch: Partial<Building3DOverride> = {
-                            linked_node_id: created.id,
-                            name: created.name,
-                            short_name: selected3DIsWing ? "" : created.name,
-                            height: inferHeightFromBuilding(
-                              created,
-                              selected3D.height
-                            ),
-                          };
-                          if (categoryColor) {
-                            patch.color = categoryColor;
-                          }
-                          updateSelected3DField(patch, undefined, true);
-                        }}
-                      />
-
-                      <input
-                        type="text"
-                        value={selected3D.short_name ?? ""}
-                        onChange={(e) =>
-                          updateSelected3DField({
-                            short_name: e.target.value,
-                            name: e.target.value || selected3D.name,
-                          })
-                        }
-                        placeholder="ชื่อป้ายแสดงบนแผนที่ (ซิงค์อัตโนมัติเมื่อผูกตึกด้านบน)"
-                        className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-sky-500"
-                      />
-
-                      {selected3DIsCustom && (
-                        <label className="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={selected3DIsWing}
-                            onChange={(e) =>
-                              updateSelected3DField({}, e.target.checked, true)
-                            }
-                            className="w-4 h-4 accent-sky-600"
-                          />
-                          <span>เป็นส่วนยื่นของอาคาร (ไม่แสดงป้ายชื่อซ้ำ)</span>
-                        </label>
-                      )}
-
-                      {/* Quick Duplicate / Add Wing / Skybridge */}
-                      <div className="grid grid-cols-3 gap-1.5 pt-1">
-                        <button
-                          type="button"
-                          onClick={handleDuplicateSelected3D}
-                          className="min-h-[34px] px-2 rounded-lg bg-white border border-sky-200 hover:bg-sky-100 text-sky-800 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
-                        >
-                          <Copy className="w-3.5 h-3.5 shrink-0" />
-                          <span>คัดลอก</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleAddBlock3D(true)}
-                          className="min-h-[34px] px-2 rounded-lg bg-white border border-sky-200 hover:bg-sky-100 text-sky-800 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
-                        >
-                          <CopyPlus className="w-3.5 h-3.5 shrink-0" />
-                          <span>เพิ่มปีกยื่น</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            updateSelected3DField(
-                              { base_height: 4, height: 8 },
-                              undefined,
-                              true
-                            )
-                          }
-                          title="ตั้งค่าระดับฐานยกลอยจากพื้น 4 ม. สำหรับทำทางเชื่อมลอยฟ้า"
-                          className="min-h-[34px] px-2 rounded-lg bg-white border border-amber-200 hover:bg-amber-50 text-amber-800 text-[11px] font-bold inline-flex items-center justify-center cursor-pointer"
-                        >
-                          <span>ทางเชื่อมลอยฟ้า</span>
-                        </button>
-                      </div>
-                    </div>
-
-                    {/* Width (Stretch X) */}
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                        <span>ความกว้าง (ยืด-หดซ้ายขวา)</span>
-                        <span className="tabular-nums text-sky-700">
-                          {selected3D.width_m} ม.
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={3}
-                        max={160}
-                        step={0.5}
-                        value={selected3D.width_m}
-                        onPointerDown={pushUndoSnapshot}
-                        onChange={(e) =>
-                          updateSelected3DField({ width_m: Number(e.target.value) })
-                        }
-                        className="w-full accent-sky-600 cursor-pointer"
-                      />
-                    </div>
-
-                    {/* Depth (Stretch Y / Extrude Wing) */}
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                        <span>ความยาว / ลึก (ยื่นหน้า-หลัง)</span>
-                        <span className="tabular-nums text-sky-700">
-                          {selected3D.depth_m} ม.
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={3}
-                        max={160}
-                        step={0.5}
-                        value={selected3D.depth_m}
-                        onPointerDown={pushUndoSnapshot}
-                        onChange={(e) =>
-                          updateSelected3DField({ depth_m: Number(e.target.value) })
-                        }
-                        className="w-full accent-sky-600 cursor-pointer"
-                      />
-                    </div>
-
-                    {/* Height & Base Height */}
-                    <div className="grid grid-cols-2 gap-3">
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                          <span>ความสูง</span>
-                          <span className="tabular-nums text-sky-700">
-                            {Math.round(selected3D.height)} ม.
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={3}
-                          max={60}
-                          step={1}
-                          value={Math.round(selected3D.height)}
-                          onPointerDown={pushUndoSnapshot}
-                          onChange={(e) =>
-                            updateSelected3DField({ height: Number(e.target.value) })
-                          }
-                          className="w-full accent-sky-600 cursor-pointer"
-                        />
-                      </div>
-                      <div className="space-y-1">
-                        <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                          <span>ระดับฐาน</span>
-                          <span className="tabular-nums text-sky-700">
-                            {Math.round(selected3D.base_height)} ม.
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={45}
-                          step={1}
-                          value={Math.round(selected3D.base_height)}
-                          onPointerDown={pushUndoSnapshot}
-                          onChange={(e) =>
-                            updateSelected3DField({
-                              base_height: Number(e.target.value),
-                            })
-                          }
-                          className="w-full accent-sky-600 cursor-pointer"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Rotation Angle */}
-                    <div className="space-y-1">
-                      <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                        <span>มุมหมุนอาคาร</span>
-                        <span className="tabular-nums text-sky-700">
-                          {Math.round(selected3D.angle_deg)}°
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min={-180}
-                        max={180}
-                        step={1}
-                        value={Math.round(selected3D.angle_deg)}
-                        onPointerDown={pushUndoSnapshot}
-                        onChange={(e) =>
-                          updateSelected3DField({ angle_deg: Number(e.target.value) })
-                        }
-                        className="w-full accent-sky-600 cursor-pointer"
-                      />
-                    </div>
-
-                    {/* Fine Position Nudge (0.5m / 1m / 2m) & Click-to-Move */}
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="text-xs font-bold text-slate-700">
-                          ขยับตำแหน่งละเอียด
-                        </span>
-                        <div className="inline-flex rounded-lg bg-slate-100 p-0.5">
-                          {[0.5, 1, 2].map((step) => (
-                            <button
-                              key={`nudge-${step}`}
-                              type="button"
-                              onClick={() => setNudgeStepM(step)}
-                              className={`px-2 py-0.5 rounded-md text-[11px] font-bold cursor-pointer ${nudgeStepM === step
-                                ? "bg-sky-600 text-white"
-                                : "text-slate-600 hover:bg-white"
-                                }`}
-                            >
-                              {step} ม.
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="grid grid-cols-4 gap-1.5">
-                        <button
-                          type="button"
-                          onClick={() => nudgeSelected3D(nudgeStepM, 0)}
-                          className="min-h-[36px] rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-                          title={`เลื่อนขึ้นเหนือ ${nudgeStepM} ม.`}
-                        >
-                          <ArrowUp className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => nudgeSelected3D(-nudgeStepM, 0)}
-                          className="min-h-[36px] rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-                          title={`เลื่อนลงใต้ ${nudgeStepM} ม.`}
-                        >
-                          <ArrowDown className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => nudgeSelected3D(0, -nudgeStepM)}
-                          className="min-h-[36px] rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-                          title={`เลื่อนซ้ายตะวันตก ${nudgeStepM} ม.`}
-                        >
-                          <ArrowLeft className="w-4 h-4" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => nudgeSelected3D(0, nudgeStepM)}
-                          className="min-h-[36px] rounded-lg border border-slate-200 hover:bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
-                          title={`เลื่อนขวาตะวันออก ${nudgeStepM} ม.`}
-                        >
-                          <ArrowRight className="w-4 h-4" />
-                        </button>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setClickToPlace3D(false);
-                          setClickToMove3D((prev) => !prev);
-                        }}
-                        className={`w-full min-h-[34px] px-2.5 rounded-lg text-xs font-bold border cursor-pointer ${clickToMove3D
-                          ? "bg-amber-500 border-amber-600 text-white"
-                          : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                  ) : selected3D ? (
+                    <div className="space-y-4">
+                      <div
+                        className={`rounded-xl border p-3 space-y-2.5 ${selected3D.is_blank
+                          ? "bg-slate-50 border-slate-200"
+                          : "bg-sky-50/70 border-sky-200"
                           }`}
                       >
-                        {clickToMove3D
-                          ? "คลิกบนแผนที่เพื่อย้ายมาวางจุดนั้น..."
-                          : "คลิกบนแผนที่เพื่อย้ายจุดกึ่งกลาง"}
-                      </button>
-                    </div>
+                        <div className="flex items-center justify-between gap-2">
+                          <span
+                            className={`text-[11px] font-bold uppercase tracking-wide ${selected3D.is_blank
+                              ? "text-slate-600"
+                              : "text-sky-700"
+                              }`}
+                          >
+                            {selected3D.is_blank
+                              ? "ไม่มีข้อมูล (ไม่อิงจากตึก)"
+                              : selected3DIsCustom
+                                ? "บล็อก 3D ที่สร้างเอง"
+                                : "บล็อก 3D ที่เลือก"}
+                          </span>
+                          <span className="text-[11px] font-mono text-slate-500 truncate max-w-[140px]">
+                            {selected3D.id}
+                          </span>
+                        </div>
 
-                    {/* Wall Map Color Presets + Color Picker */}
-                    <div className="space-y-2">
-                      <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                        <span>สีบล็อก (โทนสีแผนผัง รพ.)</span>
-                        <input
-                          type="color"
-                          value={selected3D.color || "#E2E8F0"}
-                          onClick={pushUndoSnapshot}
-                          onChange={(e) =>
-                            updateSelected3DField({ color: e.target.value })
-                          }
-                          className="w-7 h-6 rounded border border-slate-200 cursor-pointer"
-                          aria-label="เลือกสีบล็อกอิสระ"
+                        <BuildingPicker3D
+                          buildings={dbBuildings}
+                          categories={categories}
+                          placed3DNodeIds={placed3DNodeIds}
+                          linkedNodeId={selected3D.linked_node_id ?? null}
+                          isBlank={Boolean(selected3D.is_blank)}
+                          blockCenter={{
+                            lat: selected3D.center_lat,
+                            lng: selected3D.center_lng,
+                          }}
+                          versionId={activeVersionId}
+                          showToast={showToast}
+                          onSelectBuilding={(building, categoryColor) => {
+                            if (!building) {
+                              updateSelected3DField(
+                                {
+                                  linked_node_id: null,
+                                  is_blank: true,
+                                  short_name: "",
+                                  name: "บล็อกเปล่า",
+                                },
+                                undefined,
+                                true
+                              );
+                              showToast(
+                                "success",
+                                "เปลี่ยนเป็นบล็อกเปล่าแล้ว (ไม่ผูกข้อมูลตึก)"
+                              );
+                              return;
+                            }
+                            const patch: Partial<Building3DOverride> = {
+                              linked_node_id: building.id,
+                              is_blank: false,
+                              name: building.name,
+                              short_name: selected3DIsWing ? "" : building.name,
+                            };
+                            if (categoryColor) {
+                              patch.color = categoryColor;
+                            }
+                            const inferredHeight = inferHeightFromBuilding(
+                              building,
+                              selected3D.height
+                            );
+                            if (inferredHeight > 0) {
+                              patch.height = inferredHeight;
+                            }
+                            updateSelected3DField(patch, undefined, true);
+                            showToast(
+                              "success",
+                              "ตั้งเป็นไม่มีข้อมูลแล้ว (พิมพ์ชื่อป้ายเองได้อิสระ)"
+                            );
+                          }}
+                          onBuildingCreated={(created, categoryColor) => {
+                            setNodes((prev) => [...prev, created]);
+                            const patch: Partial<Building3DOverride> = {
+                              linked_node_id: created.id,
+                              is_blank: false,
+                              name: created.name,
+                              short_name: selected3DIsWing ? "" : created.name,
+                              height: inferHeightFromBuilding(
+                                created,
+                                selected3D.height
+                              ),
+                            };
+                            if (categoryColor) {
+                              patch.color = categoryColor;
+                            }
+                            updateSelected3DField(patch, undefined, true);
+                          }}
                         />
-                      </div>
-                      <div className="grid grid-cols-6 gap-1.5">
-                        {WALL_MAP_COLOR_PRESETS.map((preset) => (
+
+                        <input
+                          type="text"
+                          value={selected3D.short_name ?? ""}
+                          onChange={(e) =>
+                            updateSelected3DField({
+                              short_name: e.target.value,
+                              name:
+                                e.target.value ||
+                                (selected3D.is_blank
+                                  ? "บล็อกเปล่า"
+                                  : selected3D.name),
+                            })
+                          }
+                          placeholder={
+                            selected3D.is_blank
+                              ? "ชื่อป้ายบนแผนที่ (เว้นว่างได้ถ้าไม่ต้องการแสดงชื่อ)"
+                              : "ชื่อป้ายแสดงบนแผนที่ (ซิงค์อัตโนมัติเมื่อผูกตึก)"
+                          }
+                          className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-sky-500"
+                        />
+
+                        <input
+                          type="text"
+                          value={selected3D.short_name ?? ""}
+                          onChange={(e) =>
+                            updateSelected3DField({
+                              short_name: e.target.value,
+                              name:
+                                e.target.value ||
+                                (selected3D.is_blank
+                                  ? "บล็อกเปล่า"
+                                  : selected3D.name),
+                            })
+                          }
+                          placeholder={
+                            selected3D.is_blank
+                              ? "พิมพ์ชื่อป้ายอิสระ (เช่น ป้อมยาม, โรงจอดรถ) หรือเว้นว่าง"
+                              : "ชื่อป้ายแสดงบนแผนที่ (ซิงค์อัตโนมัติเมื่อผูกตึก)"
+                          }
+                          className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-sky-500"
+                        />
+
+                        {/* Quick Duplicate / Add Wing / Skybridge */}
+                        <div className="grid grid-cols-3 gap-1.5 pt-1">
                           <button
-                            key={preset.color}
+                            type="button"
+                            onClick={handleDuplicateSelected3D}
+                            className="min-h-[34px] px-2 rounded-lg bg-white border border-sky-200 hover:bg-sky-100 text-sky-800 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5 shrink-0" />
+                            <span>คัดลอก</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleAddBlock3D(true)}
+                            className="min-h-[34px] px-2 rounded-lg bg-white border border-sky-200 hover:bg-sky-100 text-sky-800 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                          >
+                            <CopyPlus className="w-3.5 h-3.5 shrink-0" />
+                            <span>เพิ่มปีกยื่น</span>
+                          </button>
+                          <button
                             type="button"
                             onClick={() =>
                               updateSelected3DField(
-                                { color: preset.color },
+                                { base_height: 4, height: 8 },
                                 undefined,
                                 true
                               )
                             }
-                            title={preset.label}
-                            className={`h-7 rounded-lg border-2 cursor-pointer transition-transform ${selected3D.color?.toLowerCase() ===
-                              preset.color.toLowerCase()
-                              ? "border-sky-600 scale-105"
-                              : "border-slate-200 hover:scale-105"
-                              }`}
-                            style={{ backgroundColor: preset.color }}
-                          />
-                        ))}
+                            title="ตั้งค่าระดับฐานยกลอยจากพื้น 4 ม. สำหรับทำทางเชื่อมลอยฟ้า"
+                            className="min-h-[34px] px-2 rounded-lg bg-white border border-amber-200 hover:bg-amber-50 text-amber-800 text-[11px] font-bold inline-flex items-center justify-center cursor-pointer"
+                          >
+                            <span>ทางเชื่อมลอยฟ้า</span>
+                          </button>
+                        </div>
                       </div>
-                    </div>
 
-                    {/* Delete / Reset Selected Building */}
-                    <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={handleDeleteSelected3D}
-                        className="min-h-[38px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-[#BE123C] inline-flex items-center gap-1.5 cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                        <span>ลบบล็อกนี้</span>
-                      </button>
-                      {!selected3DIsCustom && (
+                      {/* Width (Stretch X) */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                          <span>ความกว้าง (ซ้าย-ขวา)</span>
+                          <InlineNumberInput
+                            value={selected3D.width_m}
+                            min={1}
+                            max={160}
+                            precision={1}
+                            unit=" ม."
+                            ariaLabel="ความกว้าง (เมตร)"
+                            onCommit={(nextVal) =>
+                              updateSelected3DField({ width_m: nextVal }, undefined, true)
+                            }
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={160}
+                          step={0.5}
+                          value={selected3D.width_m}
+                          onPointerDown={pushUndoSnapshot}
+                          onChange={(e) =>
+                            updateSelected3DField({ width_m: Number(e.target.value) })
+                          }
+                          className="w-full accent-teal-700 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Depth (Stretch Y / Extrude Wing) */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                          <span>ความยาว / ลึก (หน้า-หลัง)</span>
+                          <InlineNumberInput
+                            value={selected3D.depth_m}
+                            min={1}
+                            max={160}
+                            precision={1}
+                            unit=" ม."
+                            ariaLabel="ความยาว (เมตร)"
+                            onCommit={(nextVal) =>
+                              updateSelected3DField({ depth_m: nextVal }, undefined, true)
+                            }
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={1}
+                          max={160}
+                          step={0.5}
+                          value={selected3D.depth_m}
+                          onPointerDown={pushUndoSnapshot}
+                          onChange={(e) =>
+                            updateSelected3DField({ depth_m: Number(e.target.value) })
+                          }
+                          className="w-full accent-teal-700 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Height & Base Height */}
+                      <div className="grid grid-cols-2 gap-3">
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                            <span>ความสูง</span>
+                            <InlineNumberInput
+                              value={selected3D.height}
+                              min={Math.max(1, Number((selected3D.base_height + 0.5).toFixed(1)))}
+                              max={80}
+                              precision={1}
+                              unit=" ม."
+                              ariaLabel="ความสูงยอด (เมตร)"
+                              onCommit={(nextVal) =>
+                                updateSelected3DField({ height: nextVal }, undefined, true)
+                              }
+                            />
+                          </div>
+                          <input
+                            type="range"
+                            min={1}
+                            max={60}
+                            step={0.5}
+                            value={Math.min(60, selected3D.height)}
+                            onPointerDown={pushUndoSnapshot}
+                            onChange={(e) => {
+                              const nextH = Number(e.target.value);
+                              updateSelected3DField({
+                                height: Math.max(selected3D.base_height + 0.5, nextH),
+                              });
+                            }}
+                            className="w-full accent-teal-700 cursor-pointer"
+                          />
+                        </div>
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                            <span>ระดับฐาน</span>
+                            <InlineNumberInput
+                              value={selected3D.base_height}
+                              min={0}
+                              max={60}
+                              precision={1}
+                              unit=" ม."
+                              ariaLabel="ระดับฐาน (เมตร)"
+                              onCommit={(nextBase) => {
+                                const patch: Partial<Building3DOverride> = {
+                                  base_height: nextBase,
+                                };
+                                if (nextBase >= selected3D.height) {
+                                  patch.height = Number((nextBase + 1).toFixed(1));
+                                }
+                                updateSelected3DField(patch, undefined, true);
+                              }}
+                            />
+                          </div>
+                          <input
+                            type="range"
+                            min={0}
+                            max={45}
+                            step={0.5}
+                            value={Math.min(45, selected3D.base_height)}
+                            onPointerDown={pushUndoSnapshot}
+                            onChange={(e) => {
+                              const nextBase = Number(e.target.value);
+                              const patch: Partial<Building3DOverride> = {
+                                base_height: nextBase,
+                              };
+                              if (nextBase >= selected3D.height) {
+                                patch.height = Number((nextBase + 1).toFixed(1));
+                              }
+                              updateSelected3DField(patch);
+                            }}
+                            className="w-full accent-teal-700 cursor-pointer"
+                          />
+                        </div>
+                      </div>
+
+                      {/* Rotation Angle */}
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                          <span>มุมหมุนอาคาร</span>
+                          <InlineNumberInput
+                            value={selected3D.angle_deg}
+                            min={-180}
+                            max={180}
+                            precision={1}
+                            unit="°"
+                            ariaLabel="มุมหมุนอาคาร (องศา)"
+                            onCommit={(nextVal) =>
+                              updateSelected3DField({ angle_deg: nextVal }, undefined, true)
+                            }
+                          />
+                        </div>
+                        <input
+                          type="range"
+                          min={-180}
+                          max={180}
+                          step={1}
+                          value={Math.round(selected3D.angle_deg)}
+                          onPointerDown={pushUndoSnapshot}
+                          onChange={(e) =>
+                            updateSelected3DField({ angle_deg: Number(e.target.value) })
+                          }
+                          className="w-full accent-teal-700 cursor-pointer"
+                        />
+                      </div>
+
+                      {/* Per-Block Opacity / Transparency (10% - 100%) */}
+                      {(() => {
+                        const currentOpacityPct = Math.round(
+                          normalizeBuildingOpacity(selected3D.opacity) * 100
+                        );
+                        return (
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-xs font-medium text-slate-700">
+                              <span>ความทึบแสง</span>
+                              <InlineNumberInput
+                                value={currentOpacityPct}
+                                min={10}
+                                max={100}
+                                precision={0}
+                                unit="%"
+                                ariaLabel="ความทึบแสง (เปอร์เซ็นต์)"
+                                onCommit={(nextPct) =>
+                                  updateSelected3DField(
+                                    {
+                                      opacity: normalizeBuildingOpacity(
+                                        nextPct / 100
+                                      ),
+                                    },
+                                    undefined,
+                                    true
+                                  )
+                                }
+                              />
+                            </div>
+                            <input
+                              type="range"
+                              min={10}
+                              max={100}
+                              step={10}
+                              value={currentOpacityPct}
+                              onPointerDown={pushUndoSnapshot}
+                              onChange={(e) =>
+                                updateSelected3DField({
+                                  opacity: normalizeBuildingOpacity(
+                                    Number(e.target.value) / 100
+                                  ),
+                                })
+                              }
+                              className="w-full accent-teal-700 cursor-pointer"
+                            />
+                            <div className="grid grid-cols-4 gap-1">
+                              {[100, 70, 50, 30].map((pct) => {
+                                const active = currentOpacityPct === pct;
+                                return (
+                                  <button
+                                    key={`op-preset-${pct}`}
+                                    type="button"
+                                    onClick={() =>
+                                      updateSelected3DField(
+                                        { opacity: pct / 100 },
+                                        undefined,
+                                        true
+                                      )
+                                    }
+                                    className={`h-6 rounded-md border text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                                      active
+                                        ? "bg-slate-900 border-slate-900 text-white"
+                                        : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
+                                    }`}
+                                  >
+                                    {pct}%
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        );
+                      })()}
+
+                      {/* Complete 6-Way Precision Nudge (4 Horizontal + Vertical Up/Down) & Click-to-Move */}
+                      <div className="space-y-2 pt-1 border-t border-slate-100">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-xs font-medium text-slate-700">
+                            ขยับตำแหน่งละเอียด
+                          </span>
+                          <div className="inline-flex items-center gap-0.5 rounded-lg bg-slate-100 p-0.5">
+                            {[0.5, 1, 2].map((step) => (
+                              <button
+                                key={`nudge-${step}`}
+                                type="button"
+                                onClick={() => setNudgeStepM(step)}
+                                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
+                                  nudgeStepM === step
+                                    ? "bg-white text-slate-900 shadow-2xs"
+                                    : "text-slate-600 hover:text-slate-900"
+                                }`}
+                              >
+                                {step} ม.
+                              </button>
+                            ))}
+                            <InlineNumberInput
+                              value={nudgeStepM}
+                              min={0.1}
+                              max={20}
+                              precision={1}
+                              unit=" ม."
+                              ariaLabel="ระยะขยับ (เมตร)"
+                              onCommit={(val) => setNudgeStepM(val)}
+                              className="text-[11px] px-1"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Horizontal 4-Way Nudge */}
+                        <div className="grid grid-cols-4 gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => nudgeSelected3D(nudgeStepM, 0)}
+                            className="h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                            title={`เลื่อนขึ้นเหนือ ${nudgeStepM} ม.`}
+                            aria-label={`เลื่อนขึ้นเหนือ ${nudgeStepM} เมตร`}
+                          >
+                            <ArrowUp className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => nudgeSelected3D(-nudgeStepM, 0)}
+                            className="h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                            title={`เลื่อนลงใต้ ${nudgeStepM} ม.`}
+                            aria-label={`เลื่อนลงใต้ ${nudgeStepM} เมตร`}
+                          >
+                            <ArrowDown className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => nudgeSelected3D(0, -nudgeStepM)}
+                            className="h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                            title={`เลื่อนซ้ายตะวันตก ${nudgeStepM} ม.`}
+                            aria-label={`เลื่อนซ้ายตะวันตก ${nudgeStepM} เมตร`}
+                          >
+                            <ArrowLeft className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => nudgeSelected3D(0, nudgeStepM)}
+                            className="h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
+                            title={`เลื่อนขวาตะวันออก ${nudgeStepM} ม.`}
+                            aria-label={`เลื่อนขวาตะวันออก ${nudgeStepM} เมตร`}
+                          >
+                            <ArrowRight className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {/* Vertical Elevation Nudge (Up / Down preserving exact thickness) */}
+                        <div className="space-y-1">
+                          <span className="block text-[11px] font-medium text-slate-400">
+                            แนวตั้ง (สูง / ต่ำ)
+                          </span>
+                          <div className="grid grid-cols-2 gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => nudgeSelected3DVertical(nudgeStepM)}
+                              title={`ยกสูงขึ้น +${nudgeStepM} ม. (คงความหนาบล็อก)`}
+                              className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                            >
+                              <ArrowUpFromLine className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span>สูงขึ้น</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={(selected3D.base_height ?? 0) <= 0}
+                              onClick={() => nudgeSelected3DVertical(-nudgeStepM)}
+                              title={`ลดระดับลง -${nudgeStepM} ม. (คงความหนาบล็อก)`}
+                              className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-40 text-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
+                            >
+                              <ArrowDownToLine className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span>ต่ำลง</span>
+                            </button>
+                          </div>
+                        </div>
+
                         <button
                           type="button"
-                          onClick={handleResetSelected3D}
-                          className="min-h-[38px] px-3 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                          onClick={() => {
+                            setClickToPlace3D(false);
+                            setClickToMove3D((prev) => !prev);
+                          }}
+                          className={`w-full h-8 px-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
+                            clickToMove3D
+                              ? "bg-amber-500 border-amber-600 text-white"
+                              : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                          }`}
                         >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>รีเซ็ตตึกนี้</span>
+                          {clickToMove3D
+                            ? "คลิกบนแผนที่เพื่อย้ายมาวางจุดนั้น..."
+                            : "คลิกบนแผนที่เพื่อย้ายจุดกึ่งกลาง"}
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelected3D(null);
-                          setEditVertices3D(false);
-                        }}
-                        className="min-h-[38px] px-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-600 cursor-pointer"
-                      >
-                        ปิด
-                      </button>
+                      </div>
+
+                      {/* Wall Map Color Presets + Color Picker */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                          <span>สีบล็อก (โทนสีแผนผัง รพ.)</span>
+                          <input
+                            type="color"
+                            value={selected3D.color || "#E2E8F0"}
+                            onClick={pushUndoSnapshot}
+                            onChange={(e) =>
+                              updateSelected3DField({ color: e.target.value })
+                            }
+                            className="w-7 h-6 rounded border border-slate-200 cursor-pointer"
+                            aria-label="เลือกสีบล็อกอิสระ"
+                          />
+                        </div>
+                        <div className="grid grid-cols-6 gap-1.5">
+                          {WALL_MAP_COLOR_PRESETS.map((preset) => (
+                            <button
+                              key={preset.color}
+                              type="button"
+                              onClick={() =>
+                                updateSelected3DField(
+                                  { color: preset.color },
+                                  undefined,
+                                  true
+                                )
+                              }
+                              title={preset.label}
+                              className={`h-7 rounded-lg border-2 cursor-pointer transition-transform ${selected3D.color?.toLowerCase() ===
+                                preset.color.toLowerCase()
+                                ? "border-sky-600 scale-105"
+                                : "border-slate-200 hover:scale-105"
+                                }`}
+                              style={{ backgroundColor: preset.color }}
+                            />
+                          ))}
+                        </div>
+                      </div>
+
+                      {/* Delete / Reset Selected Building */}
+                      <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={handleDeleteSelected3D}
+                          className="min-h-[38px] px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-[#BE123C] inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>ลบบล็อกนี้</span>
+                        </button>
+                        {!selected3DIsCustom && (
+                          <button
+                            type="button"
+                            onClick={handleResetSelected3D}
+                            className="min-h-[38px] px-3 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-bold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>รีเซ็ตตึกนี้</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSelected3D(null);
+                            setEditVertices3D(false);
+                          }}
+                          className="min-h-[38px] px-2.5 rounded-xl border border-slate-200 hover:bg-slate-100 text-xs font-semibold text-slate-600 cursor-pointer"
+                        >
+                          ปิด
+                        </button>
+                      </div>
                     </div>
-                  </div>
-                ) : null}
+                  ) : null}
                 </div>
               </div>
             )}

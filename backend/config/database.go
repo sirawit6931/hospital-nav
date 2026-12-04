@@ -513,10 +513,12 @@ func MigrateAndSeedAdminTables() error {
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS node_type VARCHAR(40) NOT NULL DEFAULT 'junction'`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor VARCHAR(40) NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL`,
-		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_code VARCHAR(50) NOT NULL DEFAULT ''`,
+		`ALTER TABLE map_nodes DROP COLUMN IF EXISTS building_code`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS badge_label VARCHAR(50) NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor_range VARCHAR(50) NOT NULL DEFAULT ''`,
-		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS service_status VARCHAR(40) NOT NULL DEFAULT 'open'`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS service_status VARCHAR(120) NOT NULL DEFAULT 'open'`,
+		`ALTER TABLE map_nodes ALTER COLUMN service_status TYPE VARCHAR(120)`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS status_color TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS category_id INTEGER`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS image_urls JSONB NOT NULL DEFAULT '[]'::jsonb`,
 		`UPDATE map_nodes SET image_urls = jsonb_build_array(image_url) WHERE COALESCE(TRIM(image_url), '') <> '' AND (image_urls IS NULL OR image_urls = '[]'::jsonb)`,
@@ -549,6 +551,21 @@ func MigrateAndSeedAdminTables() error {
 		&models.AuditLog{},
 	); err != nil {
 		return fmt.Errorf("failed to auto-migrate admin tables: %w", err)
+	}
+
+	// Ensure optional announcement attachment & scheduling columns exist safely on existing databases
+	announcementMigrations := []string{
+		`ALTER TABLE announcements ADD COLUMN IF NOT EXISTS images JSONB NOT NULL DEFAULT '[]'::jsonb`,
+		`ALTER TABLE announcements ADD COLUMN IF NOT EXISTS target_building_id TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE announcements ADD COLUMN IF NOT EXISTS starts_at TIMESTAMPTZ NULL`,
+		`ALTER TABLE announcements ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ NULL`,
+		`CREATE INDEX IF NOT EXISTS idx_announcements_expires_at ON announcements(expires_at) WHERE expires_at IS NOT NULL`,
+		`UPDATE announcements SET images = '[]'::jsonb WHERE images IS NULL`,
+	}
+	for _, stmt := range announcementMigrations {
+		if err := DB.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("failed to alter announcements table: %w", err)
+		}
 	}
 
 	// 2.5 Seed default Live Map Version (v1) and bind all existing unversioned nodes/edges to it
@@ -935,8 +952,8 @@ func applyLatestHospitalRelocations() error {
 			Count(&medEdCount)
 		if medEdCount == 0 {
 			_ = DB.Exec(`
-				INSERT INTO map_nodes (version_id, name, is_building, node_type, building_code, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-				VALUES (?, ?, true, 'building', 'BLD-MED', 'ศูนย์แพทย์ฯ', '1 - 4', 'open', ?, ?, ?, '', '[]'::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				INSERT INTO map_nodes (version_id, name, is_building, node_type, badge_label, floor_range, service_status, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, true, 'building', 'ศูนย์แพทย์ฯ', '1 - 4', 'open', ?, ?, ?, '', '[]'::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 			`,
 				ver.ID,
 				"อาคารศูนย์แพทยศาสตรศึกษาชั้นคลินิก โรงพยาบาลสกลนคร",
@@ -1071,7 +1088,7 @@ func applyLatestHospitalRelocations() error {
 	return nil
 }
 
-// backfillBuildingMetadata populates default building_code, badge_label, floor_range, service_status,
+// backfillBuildingMetadata populates default badge_label, floor_range, service_status,
 // and category_id for existing building rows without overwriting any values already set by admins.
 func backfillBuildingMetadata() error {
 	var cats []models.Category
@@ -1093,7 +1110,6 @@ func backfillBuildingMetadata() error {
 		nameLower := strings.ToLower(b.Name)
 		allText := strings.ToLower(b.Name + " " + b.Keywords + " " + b.IndoorGuide)
 
-		nextCode := strings.TrimSpace(b.BuildingCode)
 		nextBadge := strings.TrimSpace(b.BadgeLabel)
 		nextFloors := strings.TrimSpace(b.FloorRange)
 		nextStatus := strings.TrimSpace(b.ServiceStatus)
@@ -1107,14 +1123,11 @@ func backfillBuildingMetadata() error {
 			}
 		}
 
-		// Match category slug, default badge, code, and floor range
+		// Match category slug, default badge, and floor range
 		var matchedSlug string
 		switch {
 		case strings.Contains(nameLower, "10 ชั้น") || strings.Contains(nameLower, "ร่มเย็น"):
 			matchedSlug = "maternal_child"
-			if nextCode == "" {
-				nextCode = "BLD-10"
-			}
 			if nextBadge == "" {
 				nextBadge = "10 ชั้น"
 			}
@@ -1123,9 +1136,6 @@ func backfillBuildingMetadata() error {
 			}
 		case strings.Contains(nameLower, "8 ชั้น") || strings.Contains(nameLower, "ร่มธรรม"):
 			matchedSlug = "specialty"
-			if nextCode == "" {
-				nextCode = "BLD-08"
-			}
 			if nextBadge == "" {
 				nextBadge = "8 ชั้น"
 			}
@@ -1138,9 +1148,6 @@ func backfillBuildingMetadata() error {
 			} else {
 				matchedSlug = "specialty"
 			}
-			if nextCode == "" {
-				nextCode = "BLD-HRT"
-			}
 			if nextBadge == "" {
 				nextBadge = "CICU"
 			}
@@ -1149,9 +1156,6 @@ func backfillBuildingMetadata() error {
 			}
 		case strings.Contains(nameLower, "ฉุกเฉิน") || strings.Contains(nameLower, "อุบัติเหตุ"):
 			matchedSlug = "er_opd"
-			if nextCode == "" {
-				nextCode = "BLD-ER"
-			}
 			if nextBadge == "" {
 				nextBadge = "ER / OPD"
 			}
@@ -1160,9 +1164,6 @@ func backfillBuildingMetadata() error {
 			}
 		case strings.Contains(nameLower, "รังสีรักษา") || strings.Contains(nameLower, "mri"):
 			matchedSlug = "diagnostic"
-			if nextCode == "" {
-				nextCode = "BLD-MRI"
-			}
 			if nextBadge == "" {
 				nextBadge = "MRI"
 			}
@@ -1171,9 +1172,6 @@ func backfillBuildingMetadata() error {
 			}
 		case strings.Contains(nameLower, "วิเคราะห์"):
 			matchedSlug = "diagnostic"
-			if nextCode == "" {
-				nextCode = "BLD-LAB"
-			}
 			if nextBadge == "" {
 				nextBadge = "LAB"
 			}
@@ -1213,9 +1211,6 @@ func backfillBuildingMetadata() error {
 			}
 		}
 
-		if nextCode == "" {
-			nextCode = fmt.Sprintf("BLD-%02d", b.ID)
-		}
 		if nextCatID == nil {
 			if cid, ok := catIDBySlug[matchedSlug]; ok {
 				cCopy := cid
@@ -1223,8 +1218,7 @@ func backfillBuildingMetadata() error {
 			}
 		}
 
-		changed := nextCode != b.BuildingCode ||
-			nextBadge != b.BadgeLabel ||
+		changed := nextBadge != b.BadgeLabel ||
 			nextFloors != b.FloorRange ||
 			nextStatus != b.ServiceStatus ||
 			(b.CategoryID == nil && nextCatID != nil)
@@ -1232,13 +1226,12 @@ func backfillBuildingMetadata() error {
 		if changed {
 			if err := DB.Exec(`
 				UPDATE map_nodes
-				SET building_code = ?,
-				    badge_label = ?,
+				SET badge_label = ?,
 				    floor_range = ?,
 				    service_status = ?,
 				    category_id = ?
 				WHERE id = ?
-			`, nextCode, nextBadge, nextFloors, nextStatus, nextCatID, b.ID).Error; err != nil {
+			`, nextBadge, nextFloors, nextStatus, nextCatID, b.ID).Error; err != nil {
 				return err
 			}
 			updatedCount++
@@ -1249,4 +1242,63 @@ func backfillBuildingMetadata() error {
 		log.Printf("Backfilled building metadata for %d existing buildings", updatedCount)
 	}
 	return nil
+}
+
+// PruneOldAuditLogs deletes edit history entries older than 7 days while safely preserving
+// the latest 3 records per target (entity_type, entity_id) so history never appears empty.
+func PruneOldAuditLogs() (int64, error) {
+	if DB == nil {
+		return 0, errors.New("database connection is not initialized")
+	}
+
+	result := DB.Exec(`
+		WITH ranked AS (
+			SELECT
+				id,
+				created_at,
+				ROW_NUMBER() OVER (
+					PARTITION BY entity_type, entity_id
+					ORDER BY created_at DESC, id DESC
+				) AS rn
+			FROM audit_logs
+		)
+		DELETE FROM audit_logs
+		WHERE id IN (
+			SELECT id
+			FROM ranked
+			WHERE created_at < NOW() - INTERVAL '7 days'
+			  AND rn > 3
+		)
+	`)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to prune audit_logs older than 7 days: %w", result.Error)
+	}
+
+	if result.RowsAffected > 0 {
+		log.Printf("[Retention] Cleaned up %d history entries older than 7 days", result.RowsAffected)
+	}
+	return result.RowsAffected, nil
+}
+
+// StartAuditRetentionWorker runs an initial 7-day history cleanup on startup and schedules
+// periodic pruning at the given interval in a background goroutine.
+func StartAuditRetentionWorker(interval time.Duration) {
+	if interval <= 0 {
+		interval = 6 * time.Hour
+	}
+
+	go func() {
+		log.Printf("[Retention] History retention worker started (cutoff: 7 days, preserving latest 3 per target)")
+		if _, err := PruneOldAuditLogs(); err != nil {
+			log.Printf("[Retention] Warning: initial history cleanup failed: %v", err)
+		}
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range ticker.C {
+			if _, err := PruneOldAuditLogs(); err != nil {
+				log.Printf("[Retention] Warning: scheduled history cleanup failed: %v", err)
+			}
+		}
+	}()
 }

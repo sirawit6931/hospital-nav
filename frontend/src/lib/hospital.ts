@@ -30,6 +30,204 @@ export const FILTER_CHIPS: FilterChipOption[] = [
   { id: "maternal_child", label: "เด็ก / สูติฯ" },
 ];
 
+export type BuildingStatusPresetKey = "open" | "open_24h" | "maintenance" | "custom";
+export type BuildingStatusTone = "emerald" | "rose" | "amber" | "slate";
+
+export interface ResolvedBuildingStatus {
+  label: string;
+  labelEn: string;
+  presetKey: BuildingStatusPresetKey;
+  tone: BuildingStatusTone;
+  colorHex: string;
+  hasCustomColor: boolean;
+  dotCls: string;
+  badgeCls: string;
+  dotStyle: { backgroundColor: string };
+  badgeStyle: {
+    backgroundColor: string;
+    borderColor: string;
+    color: string;
+  };
+  isCustom: boolean;
+}
+
+export const BUILDING_STATUS_PRESETS: {
+  key: Exclude<BuildingStatusPresetKey, "custom">;
+  label: string;
+  labelEn: string;
+  colorHex: string;
+  dotCls: string;
+}[] = [
+  {
+    key: "open",
+    label: "เปิดบริการปกติ",
+    labelEn: "Open",
+    colorHex: "#10b981",
+    dotCls: "bg-emerald-500",
+  },
+  {
+    key: "open_24h",
+    label: "เปิด 24 ชั่วโมง",
+    labelEn: "Open 24 Hours",
+    colorHex: "#e11d48",
+    dotCls: "bg-rose-500",
+  },
+  {
+    key: "maintenance",
+    label: "ปิดปรับปรุง",
+    labelEn: "Under Maintenance",
+    colorHex: "#f59e0b",
+    dotCls: "bg-amber-500",
+  },
+];
+
+export const BUILDING_STATUS_COLOR_SWATCHES: {
+  name: string;
+  hex: string;
+}[] = [
+  { name: "Emerald", hex: "#10b981" },
+  { name: "Rose", hex: "#e11d48" },
+  { name: "Amber", hex: "#f59e0b" },
+  { name: "Sky", hex: "#0284c7" },
+  { name: "Violet", hex: "#7c3aed" },
+  { name: "Slate", hex: "#64748b" },
+];
+
+const STATUS_HEX_REGEX = /^#[0-9a-fA-F]{6}$/;
+
+export function normalizeStatusHexColor(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!STATUS_HEX_REGEX.test(trimmed)) return "";
+  return trimmed.toLowerCase();
+}
+
+function buildStatusColorTokens(hex: string): {
+  dotStyle: { backgroundColor: string };
+  badgeStyle: { backgroundColor: string; borderColor: string; color: string };
+} {
+  const clean = hex.replace("#", "");
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  const luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+
+  // Keep bright shades (yellow/lime/cyan) crisp & legible on soft tinted backgrounds
+  let textColor = "#1e293b";
+  if (luminance <= 0.42) {
+    textColor = hex;
+  } else if (luminance <= 0.62) {
+    const dr = Math.round(r * 0.58);
+    const dg = Math.round(g * 0.58);
+    const db = Math.round(b * 0.58);
+    textColor = `rgb(${dr}, ${dg}, ${db})`;
+  }
+
+  return {
+    dotStyle: { backgroundColor: hex },
+    badgeStyle: {
+      backgroundColor: `rgba(${r}, ${g}, ${b}, 0.10)`,
+      borderColor: `rgba(${r}, ${g}, ${b}, 0.24)`,
+      color: textColor,
+    },
+  };
+}
+
+/**
+ * Single source of truth for resolving building service_status + optional explicit status_color.
+ * When a valid custom HEX `rawColor` is provided, it ALWAYS overrides keyword-based color inference.
+ */
+export function resolveBuildingStatus(
+  rawStatus?: string | null,
+  rawColor?: string | null
+): ResolvedBuildingStatus {
+  const trimmed = (rawStatus ?? "").trim();
+  const explicitHex = normalizeStatusHexColor(rawColor);
+
+  let label = trimmed;
+  let labelEn = trimmed;
+  let presetKey: BuildingStatusPresetKey = "custom";
+  let tone: BuildingStatusTone = "slate";
+  let inferredHex = "#64748b";
+  let dotCls = "bg-slate-500";
+  let badgeCls = "text-slate-700 bg-slate-100 border-slate-200";
+  let isCustom = true;
+
+  if (!trimmed || trimmed === "open" || trimmed === "normal" || trimmed === "เปิดบริการปกติ") {
+    label = "เปิดบริการปกติ";
+    labelEn = "Open";
+    presetKey = "open";
+    tone = "emerald";
+    inferredHex = "#10b981";
+    dotCls = "bg-emerald-500";
+    badgeCls = "text-[#047857] bg-emerald-50 border-emerald-200";
+    isCustom = false;
+  } else if (trimmed === "open_24h" || trimmed === "24h" || trimmed === "เปิด 24 ชั่วโมง") {
+    label = "เปิด 24 ชั่วโมง";
+    labelEn = "Open 24 Hours";
+    presetKey = "open_24h";
+    tone = "rose";
+    inferredHex = "#e11d48";
+    dotCls = "bg-rose-500";
+    badgeCls = "text-[#BE123C] bg-rose-50 border-rose-200";
+    isCustom = false;
+  } else if (trimmed === "maintenance" || trimmed === "ปิดปรับปรุง") {
+    label = "ปิดปรับปรุง";
+    labelEn = "Under Maintenance";
+    presetKey = "maintenance";
+    tone = "amber";
+    inferredHex = "#f59e0b";
+    dotCls = "bg-amber-500";
+    badgeCls = "text-amber-800 bg-amber-50 border-amber-200";
+    isCustom = false;
+  } else {
+    const lower = trimmed.toLowerCase();
+    if (
+      trimmed.includes("ปิด") ||
+      trimmed.includes("งด") ||
+      trimmed.includes("ปรับปรุง") ||
+      trimmed.includes("ย้าย") ||
+      lower.includes("closed") ||
+      lower.includes("maintenance")
+    ) {
+      tone = "amber";
+      inferredHex = "#f59e0b";
+      dotCls = "bg-amber-500";
+      badgeCls = "text-amber-800 bg-amber-50 border-amber-200";
+    } else if (
+      trimmed.includes("24") ||
+      trimmed.includes("ฉุกเฉิน") ||
+      lower.includes("er")
+    ) {
+      tone = "rose";
+      inferredHex = "#e11d48";
+      dotCls = "bg-rose-500";
+      badgeCls = "text-[#BE123C] bg-rose-50 border-rose-200";
+    } else if (trimmed.includes("เปิด") || lower.includes("open")) {
+      tone = "emerald";
+      inferredHex = "#10b981";
+      dotCls = "bg-emerald-500";
+      badgeCls = "text-[#047857] bg-emerald-50 border-emerald-200";
+    }
+  }
+
+  const finalHex = explicitHex || inferredHex;
+  const tokens = buildStatusColorTokens(finalHex);
+
+  return {
+    label,
+    labelEn,
+    presetKey,
+    tone,
+    colorHex: finalHex,
+    hasCustomColor: Boolean(explicitHex),
+    dotCls,
+    badgeCls,
+    dotStyle: tokens.dotStyle,
+    badgeStyle: tokens.badgeStyle,
+    isCustom,
+  };
+}
+
 export interface BuildingBadgeInfo {
   category: string;
   badgeLabel: string;

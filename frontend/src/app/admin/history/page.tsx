@@ -1,15 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Calendar,
-  CheckCircle2,
-  History,
-  Loader2,
+  Info,
   RefreshCw,
   RotateCcw,
   Search,
-  ShieldAlert,
   User,
   X,
 } from "lucide-react";
@@ -17,28 +13,38 @@ import { api, extractApiError, type AuditLog } from "@/lib/api";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
 
-function getActionBadgeClass(actionType: string): string {
-  switch (actionType) {
-    case "status_change":
-      return "bg-amber-50 text-amber-800 border-amber-200";
-    case "category_create":
-    case "category_update":
-    case "category_delete":
-      return "bg-violet-50 text-violet-700 border-violet-200";
-    case "edge_create":
-    case "edge_update":
-    case "edge_delete":
-      return "bg-sky-50 text-sky-700 border-sky-200";
-    case "rollback":
-      return "bg-slate-100 text-slate-700 border-slate-200";
-    default:
-      return "bg-teal-50 text-[#0F766E] border-teal-200";
-  }
+type QuickScopeFilter = "all" | "building" | "map3d";
+
+function isMap3DAction(item: AuditLog): boolean {
+  const t = (item.action_type || "").toLowerCase();
+  const e = (item.entity_type || "").toLowerCase();
+  return (
+    t.startsWith("edge_") ||
+    t.startsWith("map_") ||
+    t.includes("3d") ||
+    t.includes("walkway") ||
+    e === "edge" ||
+    e === "map_edge" ||
+    e === "map_3d"
+  );
 }
 
-function formatThaiTimestamp(iso: string): string {
+function getActionDotClass(item: AuditLog): string {
+  const t = (item.action_type || "").toLowerCase();
+  if (t === "rollback" || t === "status_change") {
+    return "bg-amber-500";
+  }
+  if (isMap3DAction(item)) {
+    return "bg-sky-600";
+  }
+  return "bg-teal-600";
+}
+
+function getDateGroupKeyAndLabel(iso: string): { key: string; label: string } {
   const dt = new Date(iso);
-  if (Number.isNaN(dt.getTime())) return iso;
+  if (Number.isNaN(dt.getTime())) {
+    return { key: "unknown", label: "ไม่ระบุวันที่" };
+  }
 
   const now = new Date();
   const isSameDay = (a: Date, b: Date) =>
@@ -49,23 +55,31 @@ function formatThaiTimestamp(iso: string): string {
   const yesterday = new Date(now);
   yesterday.setDate(now.getDate() - 1);
 
+  const key = `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+
+  if (isSameDay(dt, now)) {
+    return { key, label: "วันนี้" };
+  }
+  if (isSameDay(dt, yesterday)) {
+    return { key, label: "เมื่อวาน" };
+  }
+  const label = dt.toLocaleDateString("th-TH", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
+  return { key, label };
+}
+
+function formatThaiTime(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
   const timeStr = dt.toLocaleTimeString("th-TH", {
     hour: "2-digit",
     minute: "2-digit",
     hour12: false,
   });
-
-  if (isSameDay(dt, now)) {
-    return `วันนี้ • ${timeStr} น.`;
-  }
-  if (isSameDay(dt, yesterday)) {
-    return `เมื่อวาน • ${timeStr} น.`;
-  }
-  const dateStr = dt.toLocaleDateString("th-TH", {
-    day: "numeric",
-    month: "short",
-  });
-  return `${dateStr} • ${timeStr} น.`;
+  return `${timeStr} น.`;
 }
 
 export default function AdminHistoryPage() {
@@ -74,6 +88,7 @@ export default function AdminHistoryPage() {
   const [isLoading, setIsLoading] = useState(true);
   const [searchText, setSearchText] = useState("");
   const [selectedDate, setSelectedDate] = useState("");
+  const [scopeFilter, setScopeFilter] = useState<QuickScopeFilter>("all");
   const { showToast } = useAdminToast();
 
   const fetchLogs = useCallback(async () => {
@@ -100,6 +115,33 @@ export default function AdminHistoryPage() {
     return () => clearTimeout(timer);
   }, [fetchLogs]);
 
+  const filteredLogs = useMemo(() => {
+    if (scopeFilter === "all") return logs;
+    if (scopeFilter === "map3d") {
+      return logs.filter((item) => isMap3DAction(item));
+    }
+    return logs.filter((item) => !isMap3DAction(item));
+  }, [logs, scopeFilter]);
+
+  const groupedLogs = useMemo(() => {
+    const groups: { key: string; label: string; items: AuditLog[] }[] = [];
+    const byKey = new Map<
+      string,
+      { key: string; label: string; items: AuditLog[] }
+    >();
+    for (const item of filteredLogs) {
+      const { key, label } = getDateGroupKeyAndLabel(item.created_at);
+      let group = byKey.get(key);
+      if (!group) {
+        group = { key, label, items: [] };
+        byKey.set(key, group);
+        groups.push(group);
+      }
+      group.items.push(item);
+    }
+    return groups;
+  }, [filteredLogs]);
+
   const handleRequestRollback = async (item: AuditLog) => {
     await confirm({
       variant: "danger",
@@ -120,161 +162,252 @@ export default function AdminHistoryPage() {
     });
   };
 
+  const hasActiveFilters = Boolean(
+    searchText.trim() || selectedDate || scopeFilter !== "all"
+  );
+
   return (
-    <div className="h-full min-h-0 overflow-hidden bg-slate-50/70 pb-20 md:pb-8 flex flex-col">
-      <div className="w-full max-w-4xl mx-auto px-4 sm:px-6 py-4 sm:py-6 space-y-4 flex-1 min-h-0 flex flex-col">
-        {/* Header */}
-        <div className="flex items-center justify-between gap-3 shrink-0">
-          <div>
-            <h1 className="font-heading text-xl sm:text-2xl font-bold text-[#0F172A]">
+    <div className="h-full min-h-0 overflow-y-auto bg-[#F8FAFC] pb-20 md:pb-10">
+      <div className="max-w-6xl mx-auto px-4 sm:px-6 py-5">
+        {/* Compact Page Header */}
+        <header className="flex items-start justify-between gap-4">
+          <div className="min-w-0">
+            <h1 className="font-heading text-xl font-semibold text-slate-900 tracking-tight">
               ประวัติการแก้ไข
             </h1>
+            <p className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+              <Info size={13} className="text-slate-400 shrink-0" />
+              <span>ระบบจัดเก็บประวัติย้อนหลัง 7 วัน เพื่อประสิทธิภาพของระบบ</span>
+            </p>
           </div>
+
           <button
             type="button"
             onClick={fetchLogs}
             disabled={isLoading}
             aria-label="รีเฟรชประวัติ"
-            className="min-h-[40px] w-10 rounded-xl bg-white border border-slate-200 hover:bg-slate-50 text-slate-600 flex items-center justify-center cursor-pointer"
+            className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-xs font-medium flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer disabled:opacity-50"
           >
             <RefreshCw
-              className={`w-4 h-4 ${isLoading ? "animate-spin" : ""}`}
+              size={13}
+              className={`text-slate-500 ${isLoading ? "animate-spin" : ""}`}
             />
+            <span>รีเฟรช</span>
           </button>
-        </div>
+        </header>
 
-        {/* Search & Date Filter Bar (matches Image 2 right) */}
-        <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-xs space-y-2.5 shrink-0">
-          <div className="relative">
-            <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+        {/* Single-Row Compact Filter Toolbar */}
+        <div className="flex flex-wrap items-center gap-2.5 mt-4 mb-4">
+          <div className="relative flex-1 min-w-[220px] max-w-sm">
+            <Search
+              size={14}
+              className="text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
+            />
             <input
               type="text"
               value={searchText}
               onChange={(e) => setSearchText(e.target.value)}
               placeholder="ค้นหาชื่อตึก, ผู้แก้ไข หรือรายการ..."
-              className="w-full min-h-[42px] pl-10 pr-9 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-[#0F766E] focus:bg-white"
+              className="w-full h-9 rounded-lg border border-slate-200 bg-white pl-8 pr-7 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400 transition-colors"
             />
             {searchText && (
               <button
                 type="button"
                 onClick={() => setSearchText("")}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 w-7 h-7 rounded-lg hover:bg-slate-200 text-slate-500 flex items-center justify-center cursor-pointer"
+                aria-label="ล้างคำค้นหา"
+                className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
               >
-                <X className="w-3.5 h-3.5" />
+                <X size={13} />
               </button>
             )}
           </div>
 
-          <div className="flex items-center gap-2">
-            <div className="relative flex-1">
-              <Calendar className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
-              <input
-                type="date"
-                value={selectedDate}
-                onChange={(e) => setSelectedDate(e.target.value)}
-                aria-label="เลือกวันที่"
-                className="w-full min-h-[40px] pl-10 pr-3 rounded-xl bg-slate-50 border border-slate-200 text-sm text-slate-700 focus:outline-none focus:border-[#0F766E] focus:bg-white"
-              />
-            </div>
-            {selectedDate && (
-              <button
-                type="button"
-                onClick={() => setSelectedDate("")}
-                className="min-h-[40px] px-3 rounded-xl border border-slate-200 text-xs font-bold text-slate-600 hover:bg-slate-50 cursor-pointer"
-              >
-                ล้างวันที่
-              </button>
-            )}
+          <input
+            type="date"
+            value={selectedDate}
+            onChange={(e) => setSelectedDate(e.target.value)}
+            aria-label="เลือกวันที่"
+            className="w-[155px] h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-700 focus:outline-none focus:border-slate-400 transition-colors"
+          />
+
+          <div
+            role="tablist"
+            aria-label="กรองประเภทประวัติ"
+            className="inline-flex items-center h-9 p-0.5 rounded-lg border border-slate-200 bg-slate-100/70"
+          >
+            {(
+              [
+                { id: "all", label: "ทั้งหมด" },
+                { id: "building", label: "ข้อมูลตึก" },
+                { id: "map3d", label: "แผนที่ 3D" },
+              ] as const
+            ).map((tab) => {
+              const active = scopeFilter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setScopeFilter(tab.id)}
+                  className={`h-8 px-2.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                    active
+                      ? "bg-white text-slate-900 shadow-2xs"
+                      : "text-slate-500 hover:text-slate-800"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
+
+          {hasActiveFilters && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchText("");
+                setSelectedDate("");
+                setScopeFilter("all");
+              }}
+              className="h-9 px-2.5 rounded-lg text-xs font-medium text-slate-500 hover:text-slate-900 hover:bg-slate-200/60 transition-colors cursor-pointer"
+            >
+              ล้างตัวกรอง
+            </button>
+          )}
+
+          <span className="text-xs text-slate-400 tabular-nums ml-auto">
+            {isLoading ? "กำลังโหลด..." : `แสดง ${filteredLogs.length} รายการ`}
+          </span>
         </div>
 
-        {/* Audit Log Timeline Cards */}
-        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain pb-2">
+        {/* High-Density Unified Audit Log Surface */}
+        <div className="bg-white border border-slate-200/80 rounded-xl overflow-hidden">
           {isLoading ? (
-            <div className="rounded-2xl bg-white border border-slate-200 p-12 flex flex-col items-center justify-center gap-2 text-slate-500">
-              <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
-              <span className="text-sm font-medium">
-                กำลังโหลดประวัติการแก้ไข...
-              </span>
+            <div className="divide-y divide-slate-100">
+              {[0, 1, 2, 3, 4, 5, 6].map((idx) => (
+                <div
+                  key={idx}
+                  className="px-4 py-3 flex items-center justify-between gap-4"
+                >
+                  <div className="hidden md:block w-16 h-3 bg-slate-100 rounded animate-pulse shrink-0" />
+                  <div className="flex-1 space-y-1.5 min-w-0">
+                    <div className="h-3.5 w-60 max-w-full bg-slate-100 rounded animate-pulse" />
+                    <div className="h-3 w-80 max-w-full bg-slate-100/70 rounded animate-pulse" />
+                  </div>
+                  <div className="hidden md:block w-20 h-3 bg-slate-100 rounded animate-pulse shrink-0" />
+                  <div className="w-16 h-7 bg-slate-100 rounded-md animate-pulse shrink-0" />
+                </div>
+              ))}
             </div>
-          ) : logs.length === 0 ? (
-            <div className="rounded-2xl bg-white border border-slate-200 p-12 text-center space-y-2">
-              <History className="w-10 h-10 text-slate-300 mx-auto" />
-              <p className="font-heading text-sm font-bold text-slate-700">
-                ยังไม่มีประวัติการแก้ไขที่ตรงกับเงื่อนไข
+          ) : groupedLogs.length === 0 ? (
+            <div className="py-12 px-4 text-center text-xs text-slate-500 space-y-1">
+              <p className="font-medium text-slate-700">
+                ไม่พบประวัติการแก้ไขที่ตรงกับเงื่อนไข
               </p>
-              <p className="text-xs text-slate-500">
-                เมื่อมีการแก้ไขข้อมูลตึก แผนก หมวดหมู่ หรือแผนที่ 3D
-                รายการจะถูกบันทึกไว้ที่นี่โดยอัตโนมัติ
+              <p className="text-slate-400">
+                รายการแก้ไขข้อมูลตึก แผนก หมวดหมู่ และแผนที่ 3D จะแสดงที่นี่โดยอัตโนมัติ
               </p>
             </div>
           ) : (
-            <div className="space-y-3">
-              {logs.map((item) => {
-                const canRollback =
-                  !item.is_rolled_back && item.action_type !== "rollback";
-                return (
-                  <article
-                    key={item.id}
-                    className="rounded-2xl bg-white border border-slate-200 p-4 shadow-xs space-y-2.5"
-                  >
-                    {/* Top Row: Action Label + Timestamp */}
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${getActionBadgeClass(
-                          item.action_type
-                        )}`}
+            groupedLogs.map((group, groupIdx) => (
+              <section key={group.key}>
+                <div
+                  className={`px-4 py-1.5 bg-slate-50/90 border-b border-slate-200/70 ${
+                    groupIdx > 0 ? "border-t" : ""
+                  } text-[11px] font-semibold text-slate-500 uppercase tracking-wide flex items-center justify-between`}
+                >
+                  <span>{group.label}</span>
+                  <span className="font-normal text-slate-400 tabular-nums normal-case">
+                    {group.items.length} รายการ
+                  </span>
+                </div>
+
+                <div>
+                  {group.items.map((item) => {
+                    const canRollback =
+                      !item.is_rolled_back && item.action_type !== "rollback";
+                    return (
+                      <article
+                        key={item.id}
+                        className="px-4 py-2.5 flex items-center justify-between gap-4 hover:bg-slate-50/80 transition-colors border-b border-slate-100 last:border-b-0"
                       >
-                        {item.action_label}
-                      </span>
-                      <span className="text-xs font-medium text-slate-500">
-                        {formatThaiTimestamp(item.created_at)}
-                      </span>
-                    </div>
-
-                    {/* Target Row: Short Badge + Title */}
-                    <div className="flex items-center gap-2 flex-wrap">
-                      {item.badge_text && (
-                        <span className="px-2 py-0.5 rounded-md bg-slate-100 text-[11px] font-bold text-slate-700">
-                          {item.badge_text}
-                        </span>
-                      )}
-                      <h2 className="font-heading text-[15px] font-bold text-[#0F172A]">
-                        {item.target_title}
-                      </h2>
-                    </div>
-
-                    {/* Change Summary */}
-                    <p className="text-xs sm:text-sm text-slate-600 leading-relaxed">
-                      {item.summary}
-                    </p>
-
-                    {/* Footer: Actor + Rollback Button */}
-                    <div className="pt-2 border-t border-slate-100 flex items-center justify-between gap-2">
-                      <div className="flex items-center gap-1.5 text-xs text-slate-500 font-medium">
-                        <User className="w-3.5 h-3.5 text-slate-400" />
-                        <span>{item.actor_name}</span>
-                      </div>
-
-                      {canRollback ? (
-                        <button
-                          type="button"
-                          onClick={() => handleRequestRollback(item)}
-                          className="min-h-[34px] px-3 rounded-xl bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-xs font-bold text-slate-700 hover:text-[#BE123C] inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                        {/* Time Column (Desktop) */}
+                        <time
+                          dateTime={item.created_at}
+                          className="hidden md:block w-16 shrink-0 text-xs font-mono text-slate-400 tabular-nums"
                         >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          <span>ย้อนกลับค่าเดิม</span>
-                        </button>
-                      ) : item.is_rolled_back ? (
-                        <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-[11px] font-semibold text-slate-500">
-                          ย้อนกลับค่าเดิมแล้ว
-                        </span>
-                      ) : null}
-                    </div>
-                  </article>
-                );
-              })}
-            </div>
+                          {formatThaiTime(item.created_at)}
+                        </time>
+
+                        {/* Primary Details (Tight 2-Line Hierarchy) */}
+                        <div className="flex-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              aria-hidden="true"
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${getActionDotClass(
+                                item
+                              )}`}
+                            />
+                            <span className="text-xs font-medium text-slate-600 shrink-0">
+                              {item.action_label}
+                            </span>
+                            <span className="text-[13px] font-semibold text-slate-900 truncate max-w-full">
+                              {item.target_title}
+                            </span>
+                            {item.badge_text && (
+                              <span className="text-[11px] font-mono text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded shrink-0">
+                                {item.badge_text}
+                              </span>
+                            )}
+                          </div>
+
+                          <p className="text-xs text-slate-500 truncate mt-0.5">
+                            {item.summary}
+                          </p>
+
+                          {/* Compact Mobile Metadata Row */}
+                          <div className="flex md:hidden items-center gap-2 mt-1 text-[11px] text-slate-400 tabular-nums">
+                            <span className="font-mono">
+                              {formatThaiTime(item.created_at)}
+                            </span>
+                            <span>·</span>
+                            <span className="inline-flex items-center gap-1 truncate">
+                              <User size={11} className="text-slate-400 shrink-0" />
+                              <span className="truncate">{item.actor_name}</span>
+                            </span>
+                          </div>
+                        </div>
+
+                        {/* Actor Column (Desktop) */}
+                        <div className="hidden md:flex items-center gap-1.5 w-24 shrink-0 text-xs text-slate-500">
+                          <User size={13} className="text-slate-400 shrink-0" />
+                          <span className="truncate">{item.actor_name}</span>
+                        </div>
+
+                        {/* Rollback Action */}
+                        <div className="shrink-0">
+                          {canRollback ? (
+                            <button
+                              type="button"
+                              onClick={() => handleRequestRollback(item)}
+                              className="h-7 px-2.5 rounded-md border border-slate-200 bg-white hover:bg-slate-100 hover:text-slate-900 text-slate-600 text-xs font-medium flex items-center gap-1.5 transition cursor-pointer whitespace-nowrap"
+                            >
+                              <RotateCcw size={12} />
+                              <span>ย้อนกลับ</span>
+                            </button>
+                          ) : item.is_rolled_back ? (
+                            <span className="text-[11px] text-slate-400 whitespace-nowrap">
+                              ย้อนกลับแล้ว
+                            </span>
+                          ) : null}
+                        </div>
+                      </article>
+                    );
+                  })}
+                </div>
+              </section>
+            ))
           )}
         </div>
       </div>

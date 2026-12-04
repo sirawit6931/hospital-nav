@@ -7,20 +7,20 @@ import {
   useEffect,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
   Loader2,
   Trash2,
-  X,
 } from "lucide-react";
 
 export type ConfirmVariant = "danger" | "warning" | "primary";
 
 export interface ConfirmOptions {
   title: string;
-  description: string;
+  description: ReactNode;
   variant?: ConfirmVariant;
   confirmLabel?: string;
   cancelLabel?: string;
@@ -47,23 +47,20 @@ const VARIANT_STYLES: Record<
   }
 > = {
   danger: {
-    iconWrap: "bg-rose-50 text-[#BE123C] border border-rose-200/80",
-    confirmBtn:
-      "bg-[#BE123C] hover:bg-rose-800 text-white shadow-sm",
+    iconWrap: "bg-red-50 border border-red-100 text-red-600",
+    confirmBtn: "bg-red-600 hover:bg-red-700 text-white shadow-sm",
     Icon: Trash2,
     defaultConfirmLabel: "ยืนยันการลบ",
   },
   warning: {
-    iconWrap: "bg-amber-50 text-amber-700 border border-amber-200/80",
-    confirmBtn:
-      "bg-amber-600 hover:bg-amber-700 text-white shadow-sm",
+    iconWrap: "bg-amber-50 border border-amber-100 text-amber-600",
+    confirmBtn: "bg-amber-600 hover:bg-amber-700 text-white shadow-sm",
     Icon: AlertTriangle,
     defaultConfirmLabel: "ยืนยันดำเนินการ",
   },
   primary: {
-    iconWrap: "bg-teal-50 text-[#0F766E] border border-teal-200/80",
-    confirmBtn:
-      "bg-[#0F766E] hover:bg-[#115E59] text-white shadow-sm",
+    iconWrap: "bg-teal-50 border border-teal-100 text-teal-600",
+    confirmBtn: "bg-[#0F766E] hover:bg-[#115E59] text-white shadow-sm",
     Icon: CheckCircle2,
     defaultConfirmLabel: "ยืนยัน",
   },
@@ -77,6 +74,9 @@ export function ConfirmDialogProvider({
   const [options, setOptions] = useState<ConfirmOptions | null>(null);
   const [isLoading, setIsLoading] = useState(false);
   const resolverRef = useRef<((accepted: boolean) => void) | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
 
   const closeWithResult = useCallback((accepted: boolean) => {
     const resolve = resolverRef.current;
@@ -84,6 +84,11 @@ export function ConfirmDialogProvider({
     setOptions(null);
     setIsLoading(false);
     resolve?.(accepted);
+    const prev = previousFocusRef.current;
+    previousFocusRef.current = null;
+    if (prev && typeof prev.focus === "function") {
+      requestAnimationFrame(() => prev.focus());
+    }
   }, []);
 
   const confirm = useCallback((opts: ConfirmOptions): Promise<boolean> => {
@@ -92,6 +97,7 @@ export function ConfirmDialogProvider({
       resolverRef.current(false);
       resolverRef.current = null;
     }
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
     setOptions(opts);
     setIsLoading(false);
     return new Promise<boolean>((resolve) => {
@@ -99,15 +105,50 @@ export function ConfirmDialogProvider({
     });
   }, []);
 
-  // Esc key cancels when not loading
+  // Auto-focus cancel button for safety, handle Escape & Tab focus trapping
   useEffect(() => {
     if (!options) return;
+    requestAnimationFrame(() => {
+      cancelBtnRef.current?.focus();
+    });
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !isLoading) {
         e.preventDefault();
         closeWithResult(false);
+        return;
+      }
+
+      if (e.key === "Tab" && dialogRef.current) {
+        const focusables = Array.from(
+          dialogRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+          ),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+
+        if (e.shiftKey) {
+          if (
+            document.activeElement === first ||
+            !dialogRef.current.contains(document.activeElement)
+          ) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else {
+          if (
+            document.activeElement === last ||
+            !dialogRef.current.contains(document.activeElement)
+          ) {
+            e.preventDefault();
+            first.focus();
+          }
+        }
       }
     };
+
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [options, isLoading, closeWithResult]);
@@ -138,59 +179,47 @@ export function ConfirmDialogProvider({
 
       {options && (
         <div
-          role="dialog"
+          role="alertdialog"
           aria-modal="true"
           aria-labelledby="confirm-dialog-title"
           aria-describedby="confirm-dialog-desc"
-          className="fixed inset-0 z-[1400] bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[1400] bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
           onClick={() => {
             if (!isLoading) closeWithResult(false);
           }}
         >
           <div
-            className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl p-5 space-y-4 animate-in fade-in zoom-in-95 duration-150"
+            ref={dialogRef}
+            className="bg-white border border-slate-200/90 shadow-2xl rounded-2xl p-6 max-w-[420px] w-full animate-in fade-in zoom-in-95 duration-150"
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="flex items-start gap-3.5">
-              <div
-                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${style.iconWrap}`}
-              >
-                <Icon className="w-5 h-5" />
-              </div>
-
-              <div className="min-w-0 flex-1">
-                <div className="flex items-start justify-between gap-2">
-                  <h3
-                    id="confirm-dialog-title"
-                    className="font-heading text-base font-bold text-[#0F172A] leading-snug"
-                  >
-                    {options.title}
-                  </h3>
-                  <button
-                    type="button"
-                    disabled={isLoading}
-                    onClick={() => closeWithResult(false)}
-                    aria-label="ปิดหน้าต่างยืนยัน"
-                    className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-600 disabled:opacity-40 flex items-center justify-center shrink-0 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                </div>
-                <p
-                  id="confirm-dialog-desc"
-                  className="text-sm text-slate-600 mt-1.5 leading-relaxed whitespace-pre-line"
-                >
-                  {options.description}
-                </p>
-              </div>
+            <div
+              className={`w-10 h-10 rounded-xl flex items-center justify-center mb-4 ${style.iconWrap}`}
+            >
+              <Icon size={18} strokeWidth={2} />
             </div>
 
-            <div className="flex items-center justify-end gap-2 pt-1">
+            <h3
+              id="confirm-dialog-title"
+              className="text-base font-semibold text-slate-900 leading-none"
+            >
+              {options.title}
+            </h3>
+
+            <div
+              id="confirm-dialog-desc"
+              className="text-sm text-slate-500 mt-2 leading-relaxed whitespace-pre-line"
+            >
+              {options.description}
+            </div>
+
+            <div className="mt-6 flex items-center justify-end gap-3">
               <button
+                ref={cancelBtnRef}
                 type="button"
                 disabled={isLoading}
                 onClick={() => closeWithResult(false)}
-                className="min-h-[40px] px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-sm font-semibold text-slate-700 transition-colors cursor-pointer"
+                className="h-9 px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-sm font-medium transition shadow-none cursor-pointer"
               >
                 {options.cancelLabel || "ยกเลิก"}
               </button>
@@ -198,7 +227,7 @@ export function ConfirmDialogProvider({
                 type="button"
                 disabled={isLoading}
                 onClick={handleConfirmClick}
-                className={`min-h-[40px] px-4 rounded-xl text-sm font-bold inline-flex items-center justify-center gap-2 disabled:opacity-60 transition-colors cursor-pointer ${style.confirmBtn}`}
+                className={`h-9 px-4 rounded-lg text-sm font-medium shadow-sm transition flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer ${style.confirmBtn}`}
               >
                 {isLoading && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>{options.confirmLabel || style.defaultConfirmLabel}</span>

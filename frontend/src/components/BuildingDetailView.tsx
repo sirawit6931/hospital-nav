@@ -28,6 +28,7 @@ import {
   calculateDistanceMeters,
   classifyBuilding,
   extractDepartmentItems,
+  resolveBuildingStatus,
 } from "@/lib/hospital";
 import { useLanguage } from "@/contexts/LanguageContext";
 import {
@@ -217,22 +218,17 @@ export default function BuildingDetailView({
       : `ชั้น ${building.floor_range}`
     : "";
 
-  const serviceStatus = building.service_status || "open";
-  const statusBadge =
-    serviceStatus === "open_24h"
-      ? {
-          label: t("เปิดบริการ 24 ชั่วโมง", "Open 24 Hours"),
-          cls: "text-[#BE123C] bg-rose-50 border-rose-200",
-        }
-      : serviceStatus === "maintenance"
-      ? {
-          label: t("ปิดปรับปรุง / ย้ายแผนก", "Under Maintenance / Relocated"),
-          cls: "text-amber-800 bg-amber-50 border-amber-200",
-        }
-      : {
-          label: t("เปิดบริการ", "Open"),
-          cls: "text-[#047857] bg-emerald-50 border-emerald-200",
-        };
+  const resolvedStatus = resolveBuildingStatus(
+    building.service_status,
+    building.status_color
+  );
+  const statusBadge = {
+    label: resolvedStatus.isCustom
+      ? resolvedStatus.label
+      : t(resolvedStatus.label, resolvedStatus.labelEn),
+    badgeStyle: resolvedStatus.badgeStyle,
+    dotStyle: resolvedStatus.dotStyle,
+  };
 
   return (
     <>
@@ -466,10 +462,15 @@ export default function BuildingDetailView({
               )}
 
               <span
-                className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border whitespace-nowrap ${statusBadge.cls}`}
+                title={statusBadge.label}
+                style={statusBadge.badgeStyle}
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border max-w-full"
               >
-                <Clock className="w-3 h-3 shrink-0" />
-                <span>{statusBadge.label}</span>
+                <span
+                  style={statusBadge.dotStyle}
+                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                />
+                <span className="truncate">{statusBadge.label}</span>
               </span>
             </div>
 

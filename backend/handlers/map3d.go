@@ -28,7 +28,7 @@ var map3DMu sync.RWMutex
 type Building3DOverride struct {
 	ID           string       `json:"id"`
 	Name         string       `json:"name,omitempty"`
-	ShortName    string       `json:"short_name,omitempty"`
+	ShortName    string       `json:"short_name"`
 	CenterLat    float64      `json:"center_lat"`
 	CenterLng    float64      `json:"center_lng"`
 	WidthM       float64      `json:"width_m"`
@@ -37,7 +37,9 @@ type Building3DOverride struct {
 	Height       float64      `json:"height"`
 	BaseHeight   float64      `json:"base_height"`
 	Color        string       `json:"color"`
+	Opacity      *float64     `json:"opacity,omitempty"`
 	Hidden       bool         `json:"hidden,omitempty"`
+	IsBlank      bool         `json:"is_blank,omitempty"`
 	LinkedNodeID *uint        `json:"linked_node_id,omitempty"`
 	ScaleX       *float64     `json:"scale_x,omitempty"`
 	ScaleY       *float64     `json:"scale_y,omitempty"`
@@ -51,6 +53,7 @@ type Custom3DPart struct {
 	Name         string       `json:"name"`
 	ShortName    string       `json:"short_name"`
 	IsWing       bool         `json:"is_wing"`
+	IsBlank      bool         `json:"is_blank,omitempty"`
 	CenterLat    float64      `json:"center_lat"`
 	CenterLng    float64      `json:"center_lng"`
 	WidthM       float64      `json:"width_m"`
@@ -59,6 +62,7 @@ type Custom3DPart struct {
 	Height       float64      `json:"height"`
 	BaseHeight   float64      `json:"base_height"`
 	Color        string       `json:"color"`
+	Opacity      *float64     `json:"opacity,omitempty"`
 	LinkedNodeID *uint        `json:"linked_node_id,omitempty"`
 	PolygonRing  [][2]float64 `json:"polygon_ring,omitempty"`
 }
@@ -214,7 +218,7 @@ func collectMap3DNodeCreates(payload Map3DOverridesPayload) ([]map3DNodeCreate, 
 	sort.Strings(overrideIDs)
 	for _, id := range overrideIDs {
 		override := payload.Overrides[id]
-		if override.Hidden || hasLinkedNodeID(override.LinkedNodeID) {
+		if override.Hidden || override.IsBlank || hasLinkedNodeID(override.LinkedNodeID) {
 			continue
 		}
 		name := override.Name
@@ -231,7 +235,7 @@ func collectMap3DNodeCreates(payload Map3DOverridesPayload) ([]map3DNodeCreate, 
 		}
 	}
 	for index, part := range payload.CustomParts {
-		if part.IsWing || hasLinkedNodeID(part.LinkedNodeID) {
+		if part.IsWing || part.IsBlank || hasLinkedNodeID(part.LinkedNodeID) {
 			continue
 		}
 		if err := addCreate(map3DNodeCreate{
@@ -251,13 +255,13 @@ func createMapNodeFrom3D(tx *gorm.DB, versionID uint, building map3DNodeCreate) 
 	var created models.MapNode
 	err := tx.Raw(`
 		INSERT INTO map_nodes (
-			version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label, floor_range,
+			version_id, name, is_building, node_type, floor, building_node_id, badge_label, floor_range,
 			service_status, category_id, keywords, indoor_guide, image_url, image_urls,
 			lat, lng, geom
 		)
-		VALUES (?, ?, TRUE, 'building', '', NULL, '', '', '', 'open', NULL, '', '', '', '[]'::jsonb, ?, ?,
+		VALUES (?, ?, TRUE, 'building', '', NULL, '', '', 'open', NULL, '', '', '', '[]'::jsonb, ?, ?,
 			ST_SetSRID(ST_MakePoint(?, ?), 4326))
-		RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, building_code, badge_label,
+		RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, badge_label,
 			floor_range, service_status, category_id, keywords, indoor_guide,
 			image_url, image_urls, lat, lng, created_at
 	`,
@@ -452,6 +456,41 @@ func SaveMap3DOverrides(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	// Normalize optional per-block opacity into safe [0.1, 1.0] range
+	for k, ov := range payload.Overrides {
+		if ov.Opacity != nil {
+			v := *ov.Opacity
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				ov.Opacity = nil
+			} else {
+				if v < 0.1 {
+					v = 0.1
+				} else if v > 1.0 {
+					v = 1.0
+				}
+				v = math.Round(v*100) / 100
+				ov.Opacity = &v
+			}
+			payload.Overrides[k] = ov
+		}
+	}
+	for i := range payload.CustomParts {
+		if payload.CustomParts[i].Opacity != nil {
+			v := *payload.CustomParts[i].Opacity
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				payload.CustomParts[i].Opacity = nil
+			} else {
+				if v < 0.1 {
+					v = 0.1
+				} else if v > 1.0 {
+					v = 1.0
+				}
+				v = math.Round(v*100) / 100
+				payload.CustomParts[i].Opacity = &v
+			}
+		}
+	}
+
 	nodeCreates, err := collectMap3DNodeCreates(payload)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})

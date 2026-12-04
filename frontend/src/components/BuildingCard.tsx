@@ -27,6 +27,7 @@ import {
   calculateDistanceMeters,
   classifyBuilding,
   extractDepartmentItems,
+  resolveBuildingStatus,
 } from "@/lib/hospital";
 import { findMatchingDepartments } from "@/lib/search";
 import { useLanguage } from "@/contexts/LanguageContext";
@@ -159,19 +160,21 @@ export default function BuildingCard({
     ? formatFloorCount(rawBadgeLabel, lang)
     : translateText(rawBadgeLabel, lang);
 
-  const serviceStatus = building.service_status || "open";
+  const resolvedStatus = resolveBuildingStatus(
+    building.service_status,
+    building.status_color
+  );
   const statusBadge =
-    serviceStatus === "open_24h"
-      ? {
-          label: t("เปิดบริการ 24 ชั่วโมง", "Open 24 Hours"),
-          cls: "text-[#BE123C] bg-rose-50 border-rose-200",
-        }
-      : serviceStatus === "maintenance"
-      ? {
-          label: t("ปิดปรับปรุง", "Under Maintenance"),
-          cls: "text-amber-800 bg-amber-50 border-amber-200",
-        }
-      : null;
+    resolvedStatus.presetKey === "open" &&
+    (!resolvedStatus.hasCustomColor || resolvedStatus.colorHex === "#10b981")
+      ? null
+      : {
+          label: resolvedStatus.isCustom
+            ? resolvedStatus.label
+            : t(resolvedStatus.label, resolvedStatus.labelEn),
+          badgeStyle: resolvedStatus.badgeStyle,
+          dotStyle: resolvedStatus.dotStyle,
+        };
 
   const openGalleryAt = (idx = 0) => {
     setGalleryIdx(Math.max(0, Math.min(idx, Math.max(0, images.length - 1))));
@@ -236,10 +239,15 @@ export default function BuildingCard({
               </p>
               {statusBadge && (
                 <span
-                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-bold border whitespace-nowrap ${statusBadge.cls}`}
+                  title={statusBadge.label}
+                  style={statusBadge.badgeStyle}
+                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-bold border max-w-[200px]"
                 >
-                  <Clock className="w-2.5 h-2.5 shrink-0" />
-                  <span>{statusBadge.label}</span>
+                  <span
+                    style={statusBadge.dotStyle}
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                  />
+                  <span className="truncate">{statusBadge.label}</span>
                 </span>
               )}
             </div>
@@ -413,9 +421,14 @@ export default function BuildingCard({
                   </span>
                   {statusBadge && (
                     <span
-                      className={`px-2 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap ${statusBadge.cls}`}
+                      style={statusBadge.badgeStyle}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap"
                     >
-                      {statusBadge.label}
+                      <span
+                        style={statusBadge.dotStyle}
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                      />
+                      <span>{statusBadge.label}</span>
                     </span>
                   )}
                 </div>

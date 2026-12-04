@@ -1,13 +1,18 @@
 package handlers
 
 import (
+	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"hospital-nav-backend/config"
 	"hospital-nav-backend/keywords"
@@ -488,12 +493,197 @@ func DeleteServicePoint(c *gin.Context) {
 
 // ==================== ANNOUNCEMENTS ====================
 
+const maxAnnouncementImages = 5
+
 type announcementRequest struct {
-	Title     string  `json:"title" binding:"required"`
-	Message   string  `json:"message" binding:"required"`
-	Level     string  `json:"level"`
-	IsActive  *bool   `json:"is_active"`
-	ExpiresAt *string `json:"expires_at"`
+	Title            string    `json:"title"`
+	Message          string    `json:"message"`
+	Level            string    `json:"level"`
+	IsActive         *bool     `json:"is_active"`
+	Images           *[]string `json:"images"`
+	TargetBuildingID *string   `json:"target_building_id"`
+	StartsAt         *string   `json:"starts_at"`
+	ExpiresAt        *string   `json:"expires_at"`
+}
+
+func parseAnnouncementImageList(raw models.JSONB) []string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" || trimmed == "[]" {
+		return nil
+	}
+	var urls []string
+	if err := json.Unmarshal(raw, &urls); err != nil {
+		return nil
+	}
+	return urls
+}
+
+// cleanupUnreferencedAnnouncementImages safely deletes uploaded image files from disk
+// only if they reside strictly inside `uploads/` and are not referenced by any remaining announcement.
+func cleanupUnreferencedAnnouncementImages(candidateURLs []string) int {
+	if len(candidateURLs) == 0 || config.DB == nil {
+		return 0
+	}
+
+	absUploadDir, err := filepath.Abs(uploadDir)
+	if err != nil {
+		return 0
+	}
+
+	// Collect all image URLs still referenced by any remaining announcement
+	var remaining []models.Announcement
+	referenced := make(map[string]struct{})
+	if err := config.DB.Select("images").Find(&remaining).Error; err == nil {
+		for _, a := range remaining {
+			for _, u := range parseAnnouncementImageList(a.Images) {
+				referenced[strings.TrimSpace(u)] = struct{}{}
+			}
+		}
+	}
+
+	seen := make(map[string]struct{}, len(candidateURLs))
+	deletedCount := 0
+	for _, rawURL := range candidateURLs {
+		u := strings.TrimSpace(rawURL)
+		if u == "" {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+
+		if _, stillUsed := referenced[u]; stillUsed {
+			continue
+		}
+		if !strings.HasPrefix(u, "/uploads/") {
+			continue
+		}
+		relName := strings.TrimPrefix(u, "/uploads/")
+		if relName == "" || strings.Contains(relName, "/") || strings.Contains(relName, "\\") || strings.Contains(relName, "..") {
+			continue
+		}
+
+		absTarget, err := filepath.Abs(filepath.Join(absUploadDir, relName))
+		if err != nil {
+			continue
+		}
+		relCheck, err := filepath.Rel(absUploadDir, absTarget)
+		if err != nil || relCheck == "." || strings.HasPrefix(relCheck, "..") || filepath.IsAbs(relCheck) {
+			continue
+		}
+
+		if err := os.Remove(absTarget); err == nil {
+			deletedCount++
+		}
+	}
+
+	return deletedCount
+}
+
+// PurgeExpiredAnnouncements permanently hard-deletes expired announcements (DB rows + unreferenced images).
+func PurgeExpiredAnnouncements() (int, int) {
+	if config.DB == nil {
+		return 0, 0
+	}
+
+	var expired []models.Announcement
+	if err := config.DB.
+		Select("id, images").
+		Where("expires_at IS NOT NULL AND expires_at <= NOW()").
+		Find(&expired).Error; err != nil {
+		log.Printf("[Announcements] Failed to query expired announcements: %v", err)
+		return 0, 0
+	}
+	if len(expired) == 0 {
+		return 0, 0
+	}
+
+	ids := make([]uint, 0, len(expired))
+	candidateImages := make([]string, 0)
+	for _, item := range expired {
+		ids = append(ids, item.ID)
+		candidateImages = append(candidateImages, parseAnnouncementImageList(item.Images)...)
+	}
+
+	var deletedRows int64
+	if err := config.DB.Transaction(func(tx *gorm.DB) error {
+		res := tx.Where("id IN ?", ids).Delete(&models.Announcement{})
+		if res.Error != nil {
+			return res.Error
+		}
+		deletedRows = res.RowsAffected
+		return nil
+	}); err != nil {
+		log.Printf("[Announcements] Failed to hard-delete expired announcements: %v", err)
+		return 0, 0
+	}
+
+	deletedFiles := cleanupUnreferencedAnnouncementImages(candidateImages)
+	if deletedRows > 0 || deletedFiles > 0 {
+		log.Printf("[Announcements] Auto-deleted %d expired announcements and cleaned up %d image files", deletedRows, deletedFiles)
+	}
+	return int(deletedRows), deletedFiles
+}
+
+// StartAnnouncementExpiryWorker runs an initial purge on startup and periodically purges expired notices.
+func StartAnnouncementExpiryWorker(interval time.Duration) {
+	if interval <= 0 {
+		interval = 10 * time.Minute
+	}
+	go func() {
+		PurgeExpiredAnnouncements()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for range ticker.C {
+			PurgeExpiredAnnouncements()
+		}
+	}()
+}
+
+func sanitizeAnnouncementImages(raw []string) models.JSONB {
+	seen := make(map[string]struct{}, len(raw))
+	clean := make([]string, 0, maxAnnouncementImages)
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		if _, dup := seen[trimmed]; dup {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		clean = append(clean, trimmed)
+		if len(clean) >= maxAnnouncementImages {
+			break
+		}
+	}
+	if len(clean) == 0 {
+		return models.JSONB("[]")
+	}
+	encoded, err := json.Marshal(clean)
+	if err != nil {
+		return models.JSONB("[]")
+	}
+	return models.JSONB(encoded)
+}
+
+func normalizeAnnouncementRecord(item *models.Announcement) {
+	trimmed := strings.TrimSpace(string(item.Images))
+	if trimmed == "" || trimmed == "null" {
+		item.Images = models.JSONB("[]")
+	}
+}
+
+func normalizeTargetBuildingID(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "0" {
+		return ""
+	}
+	if len(trimmed) > 64 {
+		return trimmed[:64]
+	}
+	return trimmed
 }
 
 func parseOptionalTime(raw *string) (*time.Time, error) {
@@ -517,22 +707,30 @@ func parseOptionalTime(raw *string) (*time.Time, error) {
 
 func GetPublicAnnouncements(c *gin.Context) {
 	items := make([]models.Announcement, 0)
-	now := time.Now()
 	if err := config.DB.
-		Where("is_active = ? AND (expires_at IS NULL OR expires_at > ?)", true, now).
+		Where("is_active = ? AND (starts_at IS NULL OR starts_at <= NOW()) AND (expires_at IS NULL OR expires_at > NOW())", true).
 		Order("id DESC").
 		Find(&items).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงประกาศได้"})
 		return
+	}
+	for i := range items {
+		normalizeAnnouncementRecord(&items[i])
 	}
 	c.JSON(http.StatusOK, items)
 }
 
 func GetAdminAnnouncements(c *gin.Context) {
 	items := make([]models.Announcement, 0)
-	if err := config.DB.Order("id DESC").Find(&items).Error; err != nil {
+	if err := config.DB.
+		Where("expires_at IS NULL OR expires_at > NOW()").
+		Order("id DESC").
+		Find(&items).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงประกาศได้"})
 		return
+	}
+	for i := range items {
+		normalizeAnnouncementRecord(&items[i])
 	}
 	c.JSON(http.StatusOK, items)
 }
@@ -540,12 +738,31 @@ func GetAdminAnnouncements(c *gin.Context) {
 func CreateAnnouncement(c *gin.Context) {
 	var req announcementRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "กรุณากรอกหัวข้อและข้อความประกาศ"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ข้อมูลประกาศไม่ถูกต้อง"})
+		return
+	}
+	trimmedTitle := strings.TrimSpace(req.Title)
+	trimmedMessage := strings.TrimSpace(req.Message)
+	imagesJSON := models.JSONB("[]")
+	if req.Images != nil {
+		imagesJSON = sanitizeAnnouncementImages(*req.Images)
+	}
+	if trimmedTitle == "" && trimmedMessage == "" && len(parseAnnouncementImageList(imagesJSON)) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "กรุณาใส่หัวข้อ ข้อความ หรือแนบรูปภาพอย่างน้อย 1 อย่าง"})
+		return
+	}
+	startsAt, err := parseOptionalTime(req.StartsAt)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "รูปแบบเวลาเริ่มแสดง (starts_at) ไม่ถูกต้อง"})
 		return
 	}
 	exp, err := parseOptionalTime(req.ExpiresAt)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "รูปแบบวันหมดอายุ (expires_at) ไม่ถูกต้อง"})
+		return
+	}
+	if startsAt != nil && exp != nil && !exp.After(*startsAt) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "เวลาหมดอายุต้องอยู่หลังเวลาเริ่มแสดง"})
 		return
 	}
 
@@ -558,17 +775,26 @@ func CreateAnnouncement(c *gin.Context) {
 		level = "info"
 	}
 
+	targetBuildingID := ""
+	if req.TargetBuildingID != nil {
+		targetBuildingID = normalizeTargetBuildingID(*req.TargetBuildingID)
+	}
+
 	item := models.Announcement{
-		Title:     strings.TrimSpace(req.Title),
-		Message:   strings.TrimSpace(req.Message),
-		Level:     level,
-		IsActive:  isActive,
-		ExpiresAt: exp,
+		Title:            trimmedTitle,
+		Message:          trimmedMessage,
+		Level:            level,
+		IsActive:         isActive,
+		Images:           imagesJSON,
+		TargetBuildingID: targetBuildingID,
+		StartsAt:         startsAt,
+		ExpiresAt:        exp,
 	}
 	if err := config.DB.Create(&item).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถสร้างประกาศได้"})
 		return
 	}
+	normalizeAnnouncementRecord(&item)
 	c.JSON(http.StatusCreated, item)
 }
 
@@ -583,9 +809,18 @@ func UpdateAnnouncement(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ข้อมูลประกาศไม่ถูกต้อง"})
 		return
 	}
+	startsAt, err := parseOptionalTime(req.StartsAt)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "รูปแบบเวลาเริ่มแสดง (starts_at) ไม่ถูกต้อง"})
+		return
+	}
 	exp, err := parseOptionalTime(req.ExpiresAt)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "รูปแบบวันหมดอายุ (expires_at) ไม่ถูกต้อง"})
+		return
+	}
+	if startsAt != nil && exp != nil && !exp.After(*startsAt) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "เวลาหมดอายุต้องอยู่หลังเวลาเริ่มแสดง"})
 		return
 	}
 
@@ -595,20 +830,59 @@ func UpdateAnnouncement(c *gin.Context) {
 		return
 	}
 
-	item.Title = strings.TrimSpace(req.Title)
-	item.Message = strings.TrimSpace(req.Message)
+	oldImages := parseAnnouncementImageList(item.Images)
+
+	trimmedTitle := strings.TrimSpace(req.Title)
+	trimmedMessage := strings.TrimSpace(req.Message)
+	nextImagesJSON := item.Images
+	if req.Images != nil {
+		nextImagesJSON = sanitizeAnnouncementImages(*req.Images)
+	}
+	if trimmedTitle == "" && trimmedMessage == "" && len(parseAnnouncementImageList(nextImagesJSON)) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "กรุณาใส่หัวข้อ ข้อความ หรือแนบรูปภาพอย่างน้อย 1 อย่าง"})
+		return
+	}
+
+	item.Title = trimmedTitle
+	item.Message = trimmedMessage
 	if strings.TrimSpace(req.Level) != "" {
 		item.Level = strings.TrimSpace(req.Level)
 	}
 	if req.IsActive != nil {
 		item.IsActive = *req.IsActive
 	}
+	if req.Images != nil {
+		item.Images = nextImagesJSON
+	}
+	if req.TargetBuildingID != nil {
+		item.TargetBuildingID = normalizeTargetBuildingID(*req.TargetBuildingID)
+	}
+	item.StartsAt = startsAt
 	item.ExpiresAt = exp
 
 	if err := config.DB.Save(&item).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถบันทึกประกาศได้"})
 		return
 	}
+
+	// Safely remove any images that were detached during this edit
+	if req.Images != nil && len(oldImages) > 0 {
+		newSet := make(map[string]struct{})
+		for _, u := range parseAnnouncementImageList(item.Images) {
+			newSet[u] = struct{}{}
+		}
+		removed := make([]string, 0)
+		for _, oldU := range oldImages {
+			if _, kept := newSet[oldU]; !kept {
+				removed = append(removed, oldU)
+			}
+		}
+		if len(removed) > 0 {
+			cleanupUnreferencedAnnouncementImages(removed)
+		}
+	}
+
+	normalizeAnnouncementRecord(&item)
 	c.JSON(http.StatusOK, item)
 }
 
@@ -618,6 +892,14 @@ func DeleteAnnouncement(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "รหัสประกาศไม่ถูกต้อง"})
 		return
 	}
+
+	var item models.Announcement
+	if err := config.DB.First(&item, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบประกาศที่ต้องการลบ"})
+		return
+	}
+	candidateImages := parseAnnouncementImageList(item.Images)
+
 	res := config.DB.Delete(&models.Announcement{}, id)
 	if res.Error != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถลบประกาศได้"})
@@ -627,5 +909,7 @@ func DeleteAnnouncement(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบประกาศที่ต้องการลบ"})
 		return
 	}
+
+	cleanupUnreferencedAnnouncementImages(candidateImages)
 	c.JSON(http.StatusOK, gin.H{"message": "ลบประกาศเรียบร้อยแล้ว", "id": id})
 }
