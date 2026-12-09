@@ -8,21 +8,33 @@ import {
   Building2,
   Compass,
   ExternalLink,
+  Eye,
+  EyeOff,
   History,
+  KeyRound,
   Loader2,
   LogOut,
   Megaphone,
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  ShieldAlert,
   X,
 } from "lucide-react";
-import { api, type AdminMeResponse } from "@/lib/api";
+import {
+  ADMIN_SESSION_EXPIRED_EVENT,
+  api,
+  extractApiError,
+  type AdminMeResponse,
+  type LoginResponse,
+} from "@/lib/api";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { AdminToastProvider } from "@/components/providers/AdminToastProvider";
 import { useUnsavedChanges } from "@/components/providers/UnsavedChangesProvider";
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000; // 30 minutes
+const HEARTBEAT_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const HEARTBEAT_ACTIVE_WINDOW_MS = 20 * 60 * 1000; // 20 minutes
 
 interface AdminNavItem {
   href: string;
@@ -85,12 +97,32 @@ export default function AdminLayout({
   const isLoginPage = pathname === "/admin/login";
 
   const [authChecked, setAuthChecked] = useState(isLoginPage);
+  const [adminUsername, setAdminUsername] = useState("admin");
+  const [sessionExpiredOpen, setSessionExpiredOpen] = useState(false);
+  const [reloginUsername, setReloginUsername] = useState("admin");
+  const [reloginPassword, setReloginPassword] = useState("");
+  const [reloginShowPassword, setReloginShowPassword] = useState(false);
+  const [reloginError, setReloginError] = useState<string | null>(null);
+  const [reloginSubmitting, setReloginSubmitting] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const lastActivityRef = useRef<number>(Date.now());
   const isSurveyRecordingRef = useRef<boolean>(false);
+
+  // Scope 90% desktop rem scaling strictly to /admin/* routes (cleaned up when navigating to public /)
+  useEffect(() => {
+    const htmlEl = document.documentElement;
+    htmlEl.classList.add("admin-compact-90");
+    const resizeTimer = window.setTimeout(() => {
+      window.dispatchEvent(new Event("resize"));
+    }, 60);
+    return () => {
+      window.clearTimeout(resizeTimer);
+      htmlEl.classList.remove("admin-compact-90");
+    };
+  }, []);
 
   const performLogout = useCallback(async () => {
     try {
@@ -106,14 +138,14 @@ export default function AdminLayout({
     const description =
       unsavedDetails.length > 0
         ? [
-            "มีรายการที่ยังไม่ได้บันทึก หากออกจากระบบข้อมูลเหล่านี้จะสูญหาย:",
-            ...unsavedDetails.flatMap(({ title, description: detail }) => [
-              `• ${title}`,
-              `  ${detail}`,
-            ]),
-            "",
-            "ต้องการออกจากระบบผู้ดูแลใช่หรือไม่?",
-          ].join("\n")
+          "มีรายการที่ยังไม่ได้บันทึก หากออกจากระบบข้อมูลเหล่านี้จะสูญหาย:",
+          ...unsavedDetails.flatMap(({ title, description: detail }) => [
+            `• ${title}`,
+            `  ${detail}`,
+          ]),
+          "",
+          "ต้องการออกจากระบบผู้ดูแลใช่หรือไม่?",
+        ].join("\n")
         : "ต้องการออกจากระบบผู้ดูแลโรงพยาบาลสกลนครใช่หรือไม่?";
 
     await confirm({
@@ -152,6 +184,9 @@ export default function AdminLayout({
       .then((res) => {
         if (!cancelled) {
           if (res.data?.admin) {
+            const uname = res.data.admin.username || "admin";
+            setAdminUsername(uname);
+            setReloginUsername(uname);
             setAuthChecked(true);
           } else {
             router.replace("/admin/login");
@@ -216,11 +251,89 @@ export default function AdminLayout({
       }
     }, 30000);
 
+    // Activity-aware 15-minute session keep-alive heartbeat (prevents silent 60-min expiry during long 3D Studio edits)
+    const heartbeatInterval = setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return;
+      }
+      const recentlyActive =
+        isSurveyRecordingRef.current ||
+        Date.now() - lastActivityRef.current < HEARTBEAT_ACTIVE_WINDOW_MS;
+      if (!recentlyActive) return;
+      api
+        .get<AdminMeResponse>("/api/admin/me")
+        .then((res) => {
+          if (res.data?.admin?.username) {
+            setAdminUsername(res.data.admin.username);
+          }
+        })
+        .catch((err) => {
+          if (err?.response?.status === 401) {
+            setReloginUsername(adminUsername || "admin");
+            setReloginPassword("");
+            setReloginError(null);
+            setSessionExpiredOpen(true);
+          }
+        });
+    }, HEARTBEAT_INTERVAL_MS);
+
     return () => {
       events.forEach((evt) => window.removeEventListener(evt, markActivity));
       clearInterval(interval);
+      clearInterval(heartbeatInterval);
     };
-  }, [isLoginPage, authChecked, performLogout]);
+  }, [isLoginPage, authChecked, performLogout, adminUsername]);
+
+  // Zero-Loss 401 interception: open in-place Re-Login Modal instead of wiping unsaved React state
+  useEffect(() => {
+    if (isLoginPage || !authChecked) return;
+    const handleSessionExpired = (ev: Event) => {
+      ev.preventDefault();
+      setReloginUsername((prev) => prev || adminUsername || "admin");
+      setReloginPassword("");
+      setReloginError(null);
+      setSessionExpiredOpen(true);
+    };
+    window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, handleSessionExpired);
+    return () => {
+      window.removeEventListener(
+        ADMIN_SESSION_EXPIRED_EVENT,
+        handleSessionExpired
+      );
+    };
+  }, [isLoginPage, authChecked, adminUsername]);
+
+  const handleReloginSubmit = useCallback(
+    async (e: React.FormEvent) => {
+      e.preventDefault();
+      setReloginError(null);
+      if (!reloginUsername.trim() || !reloginPassword) {
+        setReloginError("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน");
+        return;
+      }
+      setReloginSubmitting(true);
+      try {
+        const res = await api.post<LoginResponse>("/api/admin/login", {
+          username: reloginUsername.trim(),
+          password: reloginPassword,
+        });
+        if (res.data?.admin?.username) {
+          setAdminUsername(res.data.admin.username);
+        }
+        lastActivityRef.current = Date.now();
+        setReloginPassword("");
+        setReloginError(null);
+        setSessionExpiredOpen(false);
+      } catch (err) {
+        setReloginError(
+          extractApiError(err, "ชื่อผู้ใช้งานหรือรหัสผ่านไม่ถูกต้อง")
+        );
+      } finally {
+        setReloginSubmitting(false);
+      }
+    },
+    [reloginUsername, reloginPassword]
+  );
 
   useEffect(() => {
     setMobileMenuOpen(false);
@@ -291,14 +404,14 @@ export default function AdminLayout({
             onClick={(e) => handleGuardedNavigate(e, item.href)}
             title={collapsed ? item.label : undefined}
             className={`group min-h-[38px] px-2.5 rounded-lg flex items-center gap-2.5 text-sm transition-colors ${active
-                ? "bg-teal-50/90 text-teal-800 font-semibold"
-                : "text-slate-600 font-medium hover:bg-slate-100/80 hover:text-slate-900"
+              ? "bg-teal-50/90 text-teal-800 font-semibold"
+              : "text-slate-600 font-medium hover:bg-slate-100/80 hover:text-slate-900"
               } ${collapsed ? "justify-center px-0" : ""}`}
           >
             <Icon
               className={`w-4 h-4 shrink-0 ${active
-                  ? "text-teal-700"
-                  : "text-slate-400 group-hover:text-slate-600"
+                ? "text-teal-700"
+                : "text-slate-400 group-hover:text-slate-600"
                 }`}
             />
             {!collapsed && <span className="truncate">{item.label}</span>}
@@ -311,213 +424,313 @@ export default function AdminLayout({
   return (
     <AdminToastProvider>
       <div className="h-dvh w-full flex flex-col md:flex-row overflow-hidden bg-slate-50/70">
-      {/* Desktop Collapsible Sidebar (hidden when full-screen map mode is active) */}
-      {!sidebarHidden && (
-        <aside
-          className={`hidden md:flex shrink-0 h-full flex-col bg-white border-r border-slate-200/80 transition-all duration-200 ${sidebarCollapsed ? "w-[72px]" : "w-60"
-            }`}
-        >
-          <div className="shrink-0 h-14 px-3 border-b border-slate-200/80 flex items-center justify-between gap-2">
-            <Link
-              href="/admin"
-              onClick={(e) => handleGuardedNavigate(e, "/admin")}
-              className={`flex items-center gap-2.5 min-w-0 ${sidebarCollapsed ? "justify-center w-full" : ""
-                }`}
-            >
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/sakon-hospital-logo.png"
-                alt="โลโก้โรงพยาบาลสกลนคร"
-                className="h-9 w-auto object-contain shrink-0"
-              />
-              {!sidebarCollapsed && (
-                <div className="min-w-0">
-                  <p className="font-heading text-sm font-bold text-[#0F172A] truncate leading-tight">
-                    รพ.สกลนคร
-                  </p>
-                  <p className="text-[11px] text-slate-500 truncate">
-                    ผู้ดูแลระบบ
-                  </p>
-                </div>
-              )}
-            </Link>
-
-            {!sidebarCollapsed && (
-              <button
-                type="button"
-                onClick={() => setSidebarCollapsed(true)}
-                title="พับแถบเมนูซ้าย"
-                aria-label="พับแถบเมนูซ้าย"
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer"
-              >
-                <PanelLeftClose className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-
-          {sidebarCollapsed && (
-            <div className="px-2.5 pt-2.5 flex justify-center">
-              <button
-                type="button"
-                onClick={() => setSidebarCollapsed(false)}
-                title="กางแถบเมนูซ้าย"
-                aria-label="กางแถบเมนูซ้าย"
-                className="w-10 h-10 rounded-xl hover:bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
-              >
-                <PanelLeftOpen className="w-4 h-4" />
-              </button>
-            </div>
-          )}
-
-          {renderSidebarLinks(sidebarCollapsed)}
-
-          <div className="shrink-0 p-2.5 border-t border-slate-200/80 space-y-1">
-            <a
-              href="/"
-              target="_blank"
-              rel="noopener noreferrer"
-              title={sidebarCollapsed ? "เปิดหน้าผู้ใช้ทั่วไป (แท็บใหม่)" : undefined}
-              className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors ${sidebarCollapsed ? "justify-center px-0" : ""
-                }`}
-            >
-              <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
-              {!sidebarCollapsed && <span>เปิดหน้าแผนที่ผู้ใช้</span>}
-            </a>
-
-            <button
-              type="button"
-              onClick={handleLogoutClick}
-              title={sidebarCollapsed ? "ออกจากระบบ" : undefined}
-              className={`w-full min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer ${sidebarCollapsed ? "justify-center px-0" : ""
-                }`}
-            >
-              <LogOut className="w-4 h-4 shrink-0" />
-              {!sidebarCollapsed && <span>ออกจากระบบ</span>}
-            </button>
-          </div>
-        </aside>
-      )}
-
-      {/* Mobile Top Bar (hidden when full-screen map mode is active) */}
-      {!sidebarHidden && (
-        <header className="md:hidden shrink-0 h-14 px-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              aria-label="เปิดเมนูผู้ดูแลระบบ"
-              className="w-10 h-10 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <Menu className="w-5 h-5" />
-            </button>
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src="/sakon-hospital-logo.png"
-              alt="โลโก้โรงพยาบาลสกลนคร"
-              className="h-8 w-auto object-contain shrink-0"
-            />
-            <span className="font-heading text-sm font-bold text-[#0F172A] truncate">
-              {activeNav.shortLabel}
-            </span>
-          </div>
-
-          <a
-            href="/"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 shrink-0"
+        {/* Desktop Collapsible Sidebar (hidden when full-screen map mode is active) */}
+        {!sidebarHidden && (
+          <aside
+            className={`hidden md:flex shrink-0 h-full flex-col bg-white border-r border-slate-200/80 transition-all duration-200 ${sidebarCollapsed ? "w-[4.5rem]" : "w-60"
+              }`}
           >
-            <ExternalLink className="w-3.5 h-3.5 text-[#0F766E]" />
-            <span>หน้าผู้ใช้</span>
-          </a>
-        </header>
-      )}
-
-      {/* Mobile Slide-Over Drawer */}
-      {mobileMenuOpen && (
-        <div className="md:hidden fixed inset-0 z-[1200] flex">
-          <div
-            className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs"
-            onClick={() => setMobileMenuOpen(false)}
-          />
-          <aside className="relative z-10 w-72 max-w-[82vw] h-full bg-white shadow-2xl flex flex-col">
-            <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
+            <div className="shrink-0 h-14 px-3 border-b border-slate-200/80 flex items-center justify-between gap-2">
+              <Link
+                href="/admin"
+                onClick={(e) => handleGuardedNavigate(e, "/admin")}
+                className={`flex items-center gap-2.5 min-w-0 ${sidebarCollapsed ? "justify-center w-full" : ""
+                  }`}
+              >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src="/sakon-hospital-logo.png"
                   alt="โลโก้โรงพยาบาลสกลนคร"
-                  className="h-8 w-auto object-contain"
+                  className="h-9 w-auto object-contain shrink-0"
                 />
-                <span className="font-heading text-sm font-bold text-[#0F172A]">
-                  รพ.สกลนคร Admin
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(false)}
-                aria-label="ปิดเมนู"
-                className="w-9 h-9 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
-              >
-                <X className="w-5 h-5" />
-              </button>
+                {!sidebarCollapsed && (
+                  <div className="min-w-0">
+                    <p className="font-heading text-sm font-bold text-[#0F172A] truncate leading-tight">
+                      รพ.สกลนคร
+                    </p>
+                    <p className="text-[11px] text-slate-500 truncate">
+                      ผู้ดูแลระบบ
+                    </p>
+                  </div>
+                )}
+              </Link>
+
+              {!sidebarCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => setSidebarCollapsed(true)}
+                  title="พับแถบเมนูซ้าย"
+                  aria-label="พับแถบเมนูซ้าย"
+                  className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <PanelLeftClose className="w-4 h-4" />
+                </button>
+              )}
             </div>
-            {renderSidebarLinks(false)}
-            <div className="p-2.5 border-t border-slate-200/80 space-y-1">
+
+            {sidebarCollapsed && (
+              <div className="px-2.5 pt-2.5 flex justify-center">
+                <button
+                  type="button"
+                  onClick={() => setSidebarCollapsed(false)}
+                  title="กางแถบเมนูซ้าย"
+                  aria-label="กางแถบเมนูซ้าย"
+                  className="w-10 h-10 rounded-xl hover:bg-slate-100 text-slate-600 flex items-center justify-center cursor-pointer"
+                >
+                  <PanelLeftOpen className="w-4 h-4" />
+                </button>
+              </div>
+            )}
+
+            {renderSidebarLinks(sidebarCollapsed)}
+
+            <div className="shrink-0 p-2.5 border-t border-slate-200/80 space-y-1">
               <a
                 href="/"
                 target="_blank"
                 rel="noopener noreferrer"
-                className="min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors"
+                title={sidebarCollapsed ? "เปิดหน้าผู้ใช้ทั่วไป (แท็บใหม่)" : undefined}
+                className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors ${sidebarCollapsed ? "justify-center px-0" : ""
+                  }`}
               >
-                <ExternalLink className="w-4 h-4 text-slate-400" />
-                <span>เปิดหน้าแผนที่ผู้ใช้</span>
+                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+                {!sidebarCollapsed && <span>เปิดหน้าแผนที่ผู้ใช้</span>}
               </a>
+
               <button
                 type="button"
                 onClick={handleLogoutClick}
-                className="w-full min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer"
+                title={sidebarCollapsed ? "ออกจากระบบ" : undefined}
+                className={`w-full min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer ${sidebarCollapsed ? "justify-center px-0" : ""
+                  }`}
               >
-                <LogOut className="w-4 h-4" />
-                <span>ออกจากระบบ</span>
+                <LogOut className="w-4 h-4 shrink-0" />
+                {!sidebarCollapsed && <span>ออกจากระบบ</span>}
               </button>
             </div>
           </aside>
+        )}
+
+        {/* Mobile Top Bar (hidden when full-screen map mode is active) */}
+        {!sidebarHidden && (
+          <header className="md:hidden shrink-0 h-14 px-3 bg-white border-b border-slate-200 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(true)}
+                aria-label="เปิดเมนูผู้ดูแลระบบ"
+                className="w-10 h-10 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <Menu className="w-5 h-5" />
+              </button>
+              {/* eslint-disable-next-line @next/next/no-img-element */}
+              <img
+                src="/sakon-hospital-logo.png"
+                alt="โลโก้โรงพยาบาลสกลนคร"
+                className="h-8 w-auto object-contain shrink-0"
+              />
+              <span className="font-heading text-sm font-bold text-[#0F172A] truncate">
+                {activeNav.shortLabel}
+              </span>
+            </div>
+
+            <a
+              href="/"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="min-h-[36px] px-2.5 rounded-lg border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 shrink-0"
+            >
+              <ExternalLink className="w-3.5 h-3.5 text-[#0F766E]" />
+              <span>หน้าผู้ใช้</span>
+            </a>
+          </header>
+        )}
+
+        {/* Mobile Slide-Over Drawer */}
+        {mobileMenuOpen && (
+          <div className="md:hidden fixed inset-0 z-[1200] flex">
+            <div
+              className="fixed inset-0 bg-slate-900/50 backdrop-blur-xs"
+              onClick={() => setMobileMenuOpen(false)}
+            />
+            <aside className="relative z-10 w-72 max-w-[82vw] h-full bg-white shadow-2xl flex flex-col">
+              <div className="h-14 px-4 border-b border-slate-200 flex items-center justify-between">
+                <div className="flex items-center gap-2.5">
+                  {/* eslint-disable-next-line @next/next/no-img-element */}
+                  <img
+                    src="/sakon-hospital-logo.png"
+                    alt="โลโก้โรงพยาบาลสกลนคร"
+                    className="h-8 w-auto object-contain"
+                  />
+                  <span className="font-heading text-sm font-bold text-[#0F172A]">
+                    รพ.สกลนคร Admin
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setMobileMenuOpen(false)}
+                  aria-label="ปิดเมนู"
+                  className="w-9 h-9 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-5 h-5" />
+                </button>
+              </div>
+              {renderSidebarLinks(false)}
+              <div className="p-2.5 border-t border-slate-200/80 space-y-1">
+                <a
+                  href="/"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors"
+                >
+                  <ExternalLink className="w-4 h-4 text-slate-400" />
+                  <span>เปิดหน้าแผนที่ผู้ใช้</span>
+                </a>
+                <button
+                  type="button"
+                  onClick={handleLogoutClick}
+                  className="w-full min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>ออกจากระบบ</span>
+                </button>
+              </div>
+            </aside>
+          </div>
+        )}
+
+        {/* Main Content Slot */}
+        <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          {children}
         </div>
-      )}
 
-      {/* Main Content Slot */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-        {children}
-      </div>
-
-      {/* Mobile Bottom Navigation Bar */}
-      {!sidebarHidden && (
-        <nav
-          aria-label="แถบเมนูล่างผู้ดูแลระบบ"
-          className="md:hidden shrink-0 bg-white border-t border-slate-200 px-2 py-1.5 grid grid-cols-4 gap-1 shadow-[0_-2px_10px_rgba(15,23,42,0.06)] z-[600]"
-        >
-          {MOBILE_BOTTOM_TABS.map((item) => {
-            const Icon = item.icon;
-            const active = isActiveRoute(item);
-            return (
-              <Link
-                key={item.href}
-                href={item.href}
-                onClick={(e) => handleGuardedNavigate(e, item.href)}
-                className={`min-h-[48px] rounded-lg flex flex-col items-center justify-center gap-0.5 text-[11px] transition-colors ${active
+        {/* Mobile Bottom Navigation Bar */}
+        {!sidebarHidden && (
+          <nav
+            aria-label="แถบเมนูล่างผู้ดูแลระบบ"
+            className="md:hidden shrink-0 bg-white border-t border-slate-200 px-2 py-1.5 grid grid-cols-4 gap-1 shadow-[0_-2px_10px_rgba(15,23,42,0.06)] z-[600]"
+          >
+            {MOBILE_BOTTOM_TABS.map((item) => {
+              const Icon = item.icon;
+              const active = isActiveRoute(item);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  onClick={(e) => handleGuardedNavigate(e, item.href)}
+                  className={`min-h-[48px] rounded-lg flex flex-col items-center justify-center gap-0.5 text-[11px] transition-colors ${active
                     ? "bg-teal-50/90 text-teal-800 font-semibold"
                     : "text-slate-500 font-medium hover:bg-slate-50"
-                  }`}
-              >
-                <Icon className="w-5 h-5" />
-                <span className="truncate">{item.shortLabel}</span>
-              </Link>
-            );
-          })}
-        </nav>
-      )}
+                    }`}
+                >
+                  <Icon className="w-5 h-5" />
+                  <span className="truncate">{item.shortLabel}</span>
+                </Link>
+              );
+            })}
+          </nav>
+        )}
       </div>
+
+      {/* Zero-Loss Session Expired Re-Login Modal (preserves underlying 3D Studio / form state) */}
+      {sessionExpiredOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="เซสชันหมดอายุ กรุณาเข้าสู่ระบบอีกครั้ง"
+          className="fixed inset-0 z-[1300] bg-slate-900/55 backdrop-blur-[2px] flex items-center justify-center p-4"
+        >
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-sm overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-start gap-3">
+              <div className="w-9 h-9 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center shrink-0">
+                <KeyRound className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm font-semibold text-slate-900">
+                  เซสชันหมดอายุ — ยืนยันตัวตนต่อ
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                  ข้อมูลที่คุณกำลังแก้ไขยังไม่สูญหาย กรุณากรอกรหัสผ่านเพื่อเข้าสู่ระบบต่อแล้วกดบันทึกอีกครั้ง
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleReloginSubmit} className="p-5 space-y-3.5">
+              {reloginError && (
+                <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 flex items-start gap-2 text-xs text-rose-700">
+                  <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{reloginError}</span>
+                </div>
+              )}
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700">
+                  ชื่อผู้ใช้งาน
+                </label>
+                <input
+                  type="text"
+                  value={reloginUsername}
+                  onChange={(e) => setReloginUsername(e.target.value)}
+                  autoComplete="username"
+                  className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-900 focus:bg-white focus:outline-none focus:border-teal-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="block text-xs font-medium text-slate-700">
+                  รหัสผ่าน
+                </label>
+                <div className="relative">
+                  <input
+                    type={reloginShowPassword ? "text" : "password"}
+                    value={reloginPassword}
+                    onChange={(e) => setReloginPassword(e.target.value)}
+                    autoComplete="current-password"
+                    autoFocus
+                    placeholder="กรอกรหัสผ่านผู้ดูแลระบบ"
+                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-teal-600"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setReloginShowPassword((v) => !v)}
+                    aria-label={reloginShowPassword ? "ซ่อนรหัสผ่าน" : "แสดงรหัสผ่าน"}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
+                  >
+                    {reloginShowPassword ? (
+                      <EyeOff className="w-3.5 h-3.5" />
+                    ) : (
+                      <Eye className="w-3.5 h-3.5" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSessionExpiredOpen(false);
+                    router.replace("/admin/login");
+                  }}
+                  className="h-9 px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+                >
+                  ไปหน้าเข้าสู่ระบบ
+                </button>
+                <button
+                  type="submit"
+                  disabled={reloginSubmitting}
+                  className="h-9 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {reloginSubmitting && (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  )}
+                  <span>เข้าสู่ระบบต่อ</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </AdminToastProvider>
   );
 }

@@ -1,7 +1,18 @@
 import type { NextConfig } from "next";
 
+const backendInternalUrl = (
+  process.env.BACKEND_INTERNAL_URL || "http://127.0.0.1:8080"
+).replace(/\/+$/, "");
+
+const allowedDevOrigins = (
+  process.env.ALLOWED_DEV_ORIGINS || "*.trycloudflare.com"
+)
+  .split(",")
+  .map((item) => item.trim())
+  .filter(Boolean);
+
 const nextConfig: NextConfig = {
-  allowedDevOrigins: ["*.trycloudflare.com", "192.168.80.1"],
+  allowedDevOrigins,
   turbopack: {
     rules: {
       "*.css": {
@@ -14,11 +25,11 @@ const nextConfig: NextConfig = {
     return [
       {
         source: "/api/:path*",
-        destination: "http://127.0.0.1:8080/api/:path*",
+        destination: `${backendInternalUrl}/api/:path*`,
       },
       {
         source: "/uploads/:path*",
-        destination: "http://127.0.0.1:8080/uploads/:path*",
+        destination: `${backendInternalUrl}/uploads/:path*`,
       },
     ];
   },

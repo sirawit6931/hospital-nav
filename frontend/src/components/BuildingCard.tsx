@@ -160,21 +160,22 @@ export default function BuildingCard({
     ? formatFloorCount(rawBadgeLabel, lang)
     : translateText(rawBadgeLabel, lang);
 
+  const isBuildingClosed = building.is_active === false;
   const resolvedStatus = resolveBuildingStatus(
     building.service_status,
     building.status_color
   );
   const statusBadge =
     resolvedStatus.presetKey === "open" &&
-    (!resolvedStatus.hasCustomColor || resolvedStatus.colorHex === "#10b981")
+      (!resolvedStatus.hasCustomColor || resolvedStatus.colorHex === "#10b981")
       ? null
       : {
-          label: resolvedStatus.isCustom
-            ? resolvedStatus.label
-            : t(resolvedStatus.label, resolvedStatus.labelEn),
-          badgeStyle: resolvedStatus.badgeStyle,
-          dotStyle: resolvedStatus.dotStyle,
-        };
+        label: resolvedStatus.isCustom
+          ? resolvedStatus.label
+          : t(resolvedStatus.label, resolvedStatus.labelEn),
+        badgeStyle: resolvedStatus.badgeStyle,
+        dotStyle: resolvedStatus.dotStyle,
+      };
 
   const openGalleryAt = (idx = 0) => {
     setGalleryIdx(Math.max(0, Math.min(idx, Math.max(0, images.length - 1))));
@@ -184,11 +185,10 @@ export default function BuildingCard({
   return (
     <>
       <article
-        className={`rounded-2xl bg-white border transition-all p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] ${
-          isSelected
-            ? "border-[#0F766E] ring-2 ring-teal-600/15"
-            : "border-slate-200 hover:border-teal-300"
-        }`}
+        className={`rounded-2xl bg-white border transition-all p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] ${isSelected
+          ? "border-[#0F766E] ring-2 ring-teal-600/15"
+          : "border-slate-200 hover:border-teal-300"
+          }`}
       >
         {/* Highlighted Room/Department Search Match Banner */}
         {matchedDepts.length > 0 && (
@@ -237,18 +237,27 @@ export default function BuildingCard({
               <p className="text-[12.5px] text-slate-500 leading-snug">
                 {subtitleText}
               </p>
-              {statusBadge && (
-                <span
-                  title={statusBadge.label}
-                  style={statusBadge.badgeStyle}
-                  className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-bold border max-w-[200px]"
-                >
-                  <span
-                    style={statusBadge.dotStyle}
-                    className="w-1.5 h-1.5 rounded-full shrink-0"
-                  />
-                  <span className="truncate">{statusBadge.label}</span>
+              {isBuildingClosed ? (
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-bold border bg-amber-50 text-amber-900 border-amber-300 max-w-[200px]">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-600 shrink-0" />
+                  <span className="truncate">
+                    {t("ปิดใช้งานชั่วคราว", "Temporarily Closed")}
+                  </span>
                 </span>
+              ) : (
+                statusBadge && (
+                  <span
+                    title={statusBadge.label}
+                    style={statusBadge.badgeStyle}
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-bold border max-w-[200px]"
+                  >
+                    <span
+                      style={statusBadge.dotStyle}
+                      className="w-1.5 h-1.5 rounded-full shrink-0"
+                    />
+                    <span className="truncate">{statusBadge.label}</span>
+                  </span>
+                )
               )}
             </div>
           </button>
@@ -383,11 +392,22 @@ export default function BuildingCard({
 
             <button
               type="button"
-              onClick={() => onSelectRoute(building)}
-              className="h-9 px-3.5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm transition-colors cursor-pointer whitespace-nowrap"
+              disabled={isBuildingClosed}
+              onClick={() => {
+                if (!isBuildingClosed) onSelectRoute(building);
+              }}
+              className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                isBuildingClosed
+                  ? "bg-slate-200 text-slate-500 cursor-not-allowed"
+                  : "bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white shadow-sm cursor-pointer"
+              }`}
             >
               <Navigation className="w-3.5 h-3.5 shrink-0" />
-              <span>{t("ดูเส้นทาง", "Directions")}</span>
+              <span>
+                {isBuildingClosed
+                  ? t("ปิดใช้งานชั่วคราว", "Closed")
+                  : t("นำทางไปอาคารนี้", "Directions")}
+              </span>
             </button>
           </div>
         </div>
@@ -502,11 +522,10 @@ export default function BuildingCard({
                           key={`modal-img-${idx}`}
                           type="button"
                           onClick={() => setGalleryIdx(idx)}
-                          className={`w-16 h-12 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${
-                            idx === galleryIdx
-                              ? "border-[#0F766E] ring-2 ring-teal-500/20"
-                              : "border-slate-200 opacity-70 hover:opacity-100"
-                          }`}
+                          className={`w-16 h-12 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${idx === galleryIdx
+                            ? "border-[#0F766E] ring-2 ring-teal-500/20"
+                            : "border-slate-200 opacity-70 hover:opacity-100"
+                            }`}
                         >
                           {/* eslint-disable-next-line @next/next/no-img-element */}
                           <img

@@ -46,6 +46,17 @@ export default function HospitalMenuDrawer({
     setMounted(true);
   }, []);
 
+  // Lock background scroll while drawer or quick guide modal is open, restoring cleanly on close/unmount
+  useEffect(() => {
+    if (!open && !guideOpen) return;
+    if (typeof document === "undefined") return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [open, guideOpen]);
+
   // Close drawer or quick guide modal on Escape key
   useEffect(() => {
     if (!open && !guideOpen) return;

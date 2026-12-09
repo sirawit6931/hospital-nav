@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -104,6 +105,182 @@ func makeUndirectedEdgeKey(a, b uint) [2]uint {
 	return [2]uint{b, a}
 }
 
+// filterEffectiveActiveEdges applies smart corridor-safe closure filtering for temporarily
+// disabled buildings (is_active = false) without mutating manually closed map_edges:
+//   - Always excludes edges where edge.IsActive == false.
+//   - Excludes any edge connected directly to a disabled Green building node (legacy direct link).
+//   - Excludes any dead-end arrival spur edge (active degree <= 1) attached to a disabled Orange
+//     building_entrance node.
+//   - PRESERVES pass-through corridor edges (active degree >= 2) through mid-corridor Orange nodes
+//     so patients can still walk past a closed building to reach other active buildings.
+func filterEffectiveActiveEdges(
+	allEdges []models.MapEdge,
+	allNodes []models.MapNode,
+) ([]models.MapEdge, map[uint]bool) {
+	disabledBuildingIDs := make(map[uint]bool)
+	for _, n := range allNodes {
+		if n.IsBuilding && !n.IsActive {
+			disabledBuildingIDs[n.ID] = true
+		}
+	}
+
+	disabledArrivalIDs := make(map[uint]bool)
+	for _, n := range allNodes {
+		if !n.IsBuilding && n.NodeType == "building_entrance" {
+			if !n.IsActive || (n.BuildingNodeID != nil && disabledBuildingIDs[*n.BuildingNodeID]) {
+				disabledArrivalIDs[n.ID] = true
+			}
+		}
+	}
+
+	activeDegree := make(map[uint]int)
+	for _, e := range allEdges {
+		if !e.IsActive {
+			continue
+		}
+		activeDegree[e.FromNode]++
+		activeDegree[e.ToNode]++
+	}
+
+	effective := make([]models.MapEdge, 0, len(allEdges))
+	connectedNodeSet := make(map[uint]bool)
+	for _, e := range allEdges {
+		if !e.IsActive {
+			continue
+		}
+		// Direct legacy edge to a closed Green building center -> auto-disabled
+		if disabledBuildingIDs[e.FromNode] || disabledBuildingIDs[e.ToNode] {
+			continue
+		}
+		// Dead-end arrival spur (degree <= 1) to a disabled Orange arrival point -> auto-disabled
+		if (disabledArrivalIDs[e.FromNode] && activeDegree[e.FromNode] <= 1) ||
+			(disabledArrivalIDs[e.ToNode] && activeDegree[e.ToNode] <= 1) {
+			continue
+		}
+		effective = append(effective, e)
+		connectedNodeSet[e.FromNode] = true
+		connectedNodeSet[e.ToNode] = true
+	}
+	return effective, connectedNodeSet
+}
+
+// resolveBuildingArrivalCandidates returns active, connected Orange arrival points
+// (node_type == "building_entrance" && building_node_id == node.ID) when the
+// given node is an active Green building center. If none exist or none are connected
+// to active edges, it returns an empty slice so callers can fall back cleanly
+// to the Green building node itself.
+func resolveBuildingArrivalCandidates(
+	node models.MapNode,
+	entranceNodes []models.MapNode,
+	connectedNodeSet map[uint]bool,
+) []uint {
+	if !node.IsBuilding || !node.IsActive {
+		return nil
+	}
+	candidates := make([]uint, 0, 2)
+	for _, n := range entranceNodes {
+		if n.IsBuilding || !n.IsActive || n.NodeType != "building_entrance" || n.BuildingNodeID == nil {
+			continue
+		}
+		if *n.BuildingNodeID != node.ID {
+			continue
+		}
+		if connectedNodeSet[n.ID] {
+			candidates = append(candidates, n.ID)
+		}
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i] < candidates[j] })
+	return candidates
+}
+
+// findShortestPathToCandidates evaluates Dijkstra from startID to every target
+// candidate and returns the shortest reachable path.
+func findShortestPathToCandidates(
+	activeEdges []models.MapEdge,
+	startID uint,
+	targetCandidates []uint,
+) ([]uint, float64, bool) {
+	var bestPath []uint
+	bestDist := math.Inf(1)
+	foundAny := false
+
+	for _, targetID := range targetCandidates {
+		path, dist, ok := services.FindShortestPath(activeEdges, startID, targetID)
+		if !ok || len(path) == 0 {
+			continue
+		}
+		if !foundAny || dist < bestDist {
+			bestPath = path
+			bestDist = dist
+			foundAny = true
+		}
+	}
+	return bestPath, bestDist, foundAny
+}
+
+// findShortestPathWithArrivalFallback resolves routes preferring Orange arrival
+// points for building origins/destinations, and falls back smoothly to Green
+// building nodes when no Orange arrival point exists or is reachable.
+func findShortestPathWithArrivalFallback(
+	activeEdges []models.MapEdge,
+	startNode models.MapNode,
+	targetNode models.MapNode,
+	entranceNodes []models.MapNode,
+	connectedNodeSet map[uint]bool,
+) ([]uint, float64, bool) {
+	startArrivals := resolveBuildingArrivalCandidates(startNode, entranceNodes, connectedNodeSet)
+	targetArrivals := resolveBuildingArrivalCandidates(targetNode, entranceNodes, connectedNodeSet)
+
+	startPrimary := startArrivals
+	if len(startPrimary) == 0 {
+		startPrimary = []uint{startNode.ID}
+	}
+	targetPrimary := targetArrivals
+	if len(targetPrimary) == 0 {
+		targetPrimary = []uint{targetNode.ID}
+	}
+
+	var bestPath []uint
+	bestDist := math.Inf(1)
+	foundAny := false
+
+	for _, sID := range startPrimary {
+		path, dist, ok := findShortestPathToCandidates(activeEdges, sID, targetPrimary)
+		if ok && (!foundAny || dist < bestDist) {
+			bestPath = path
+			bestDist = dist
+			foundAny = true
+		}
+	}
+	if foundAny {
+		return bestPath, bestDist, true
+	}
+
+	// Backward-compatible fallback: if Orange arrival points existed on a disconnected
+	// sub-graph, try routing directly to/from the Green building center(s).
+	if len(startArrivals) > 0 || len(targetArrivals) > 0 {
+		return services.FindShortestPath(activeEdges, startNode.ID, targetNode.ID)
+	}
+	return nil, 0, false
+}
+
+// findShortestPathFromGraphNodeToTarget routes from a concrete graph node (e.g. snapped
+// walkway endpoint or nearest PostGIS node) to targetNode, preferring targetNode's
+// connected Orange arrival points and falling back to targetNode.ID if needed.
+func findShortestPathFromGraphNodeToTarget(
+	activeEdges []models.MapEdge,
+	startNodeID uint,
+	targetNode models.MapNode,
+	targetArrivals []uint,
+) ([]uint, float64, bool) {
+	if len(targetArrivals) > 0 {
+		if path, dist, ok := findShortestPathToCandidates(activeEdges, startNodeID, targetArrivals); ok {
+			return path, dist, true
+		}
+	}
+	return services.FindShortestPath(activeEdges, startNodeID, targetNode.ID)
+}
+
 // GetRoute calculates the shortest walking route from the user's current GPS position
 // (or an explicit start_node_id from a QR code) to target_node_id.
 // Query params: target_node_id, and either start_node_id or (lat, lng)
@@ -155,8 +332,17 @@ func GetRoute(c *gin.Context) {
 		return
 	}
 
-	// 2. Load all edges of this version FIRST so GPS start-node resolution only picks
-	// a node connected to active walkways (never an orphan/unlinked node).
+	// Reject routing to a temporarily closed building or inactive node
+	if !targetNode.IsActive {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "อาคารนี้ปิดใช้งานชั่วคราว ไม่สามารถนำทางได้",
+		})
+		return
+	}
+
+	// 2. Load all edges and lightweight node active metadata of this version FIRST so GPS
+	// start-node resolution and Dijkstra automatically skip closed buildings & dead-end spurs
+	// while keeping mid-corridor blue pass-through walkways open.
 	var allEdges []models.MapEdge
 	if err := config.DB.Where("version_id = ?", versionID).Find(&allEdges).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -165,27 +351,40 @@ func GetRoute(c *gin.Context) {
 		return
 	}
 
-	activeEdges := make([]models.MapEdge, 0, len(allEdges))
+	var versionNodes []models.MapNode
+	_ = config.DB.
+		Select("id, version_id, name, is_building, is_active, node_type, floor, building_node_id, lat, lng").
+		Where("version_id = ?", versionID).
+		Find(&versionNodes).Error
+
+	activeEdges, connectedNodeSet := filterEffectiveActiveEdges(allEdges, versionNodes)
 	closedNotices := make([]ClosedEdgeNotice, 0)
-	connectedNodeSet := make(map[uint]bool)
 	for _, edge := range allEdges {
-		if edge.IsActive {
-			activeEdges = append(activeEdges, edge)
-			connectedNodeSet[edge.FromNode] = true
-			connectedNodeSet[edge.ToNode] = true
-		} else if reason := strings.TrimSpace(edge.ClosureReason); reason != "" {
-			closedNotices = append(closedNotices, ClosedEdgeNotice{
-				ID:            edge.ID,
-				FromNode:      edge.FromNode,
-				ToNode:        edge.ToNode,
-				ClosureReason: reason,
-			})
+		if !edge.IsActive {
+			if reason := strings.TrimSpace(edge.ClosureReason); reason != "" {
+				closedNotices = append(closedNotices, ClosedEdgeNotice{
+					ID:            edge.ID,
+					FromNode:      edge.FromNode,
+					ToNode:        edge.ToNode,
+					ClosureReason: reason,
+				})
+			}
 		}
 	}
 	connectedNodeIDs := make([]uint, 0, len(connectedNodeSet))
 	for id := range connectedNodeSet {
 		connectedNodeIDs = append(connectedNodeIDs, id)
 	}
+
+	// Extract active Orange building arrival points (node_type = 'building_entrance') from versionNodes
+	// so routes to/from a Green building center stop cleanly at the building's doorway/entrance.
+	entranceNodes := make([]models.MapNode, 0)
+	for _, n := range versionNodes {
+		if !n.IsBuilding && n.IsActive && n.NodeType == "building_entrance" && n.BuildingNodeID != nil {
+			entranceNodes = append(entranceNodes, n)
+		}
+	}
+	targetArrivals := resolveBuildingArrivalCandidates(targetNode, entranceNodes, connectedNodeSet)
 
 	// 3. Resolve starting point: explicit start_node_id (QR code) OR Point-to-Segment Snap-to-Graph from (lat, lng).
 	var startNode models.MapNode
@@ -218,7 +417,19 @@ func GetRoute(c *gin.Context) {
 			})
 			return
 		}
-		nodeIDs, totalDistance, found = services.FindShortestPath(activeEdges, startNode.ID, targetNode.ID)
+		if !startNode.IsActive {
+			c.JSON(http.StatusBadRequest, gin.H{
+				"error": "อาคารต้นทางปิดใช้งานชั่วคราว ไม่สามารถนำทางได้",
+			})
+			return
+		}
+		nodeIDs, totalDistance, found = findShortestPathWithArrivalFallback(
+			activeEdges,
+			startNode,
+			targetNode,
+			entranceNodes,
+			connectedNodeSet,
+		)
 	} else {
 		lat, err := strconv.ParseFloat(latStr, 64)
 		if err != nil || math.IsNaN(lat) || math.IsInf(lat, 0) {
@@ -277,8 +488,8 @@ func GetRoute(c *gin.Context) {
 				}
 
 				if hasBestEdge {
-					pathA, distA, okA := services.FindShortestPath(activeEdges, bestEdge.FromNode, targetNode.ID)
-					pathB, distB, okB := services.FindShortestPath(activeEdges, bestEdge.ToNode, targetNode.ID)
+					pathA, distA, okA := findShortestPathFromGraphNodeToTarget(activeEdges, bestEdge.FromNode, targetNode, targetArrivals)
+					pathB, distB, okB := findShortestPathFromGraphNodeToTarget(activeEdges, bestEdge.ToNode, targetNode, targetArrivals)
 
 					totalA := bestDistToA + distA
 					totalB := bestDistToB + distB
@@ -356,7 +567,7 @@ func GetRoute(c *gin.Context) {
 				})
 				return
 			}
-			nodeIDs, totalDistance, found = services.FindShortestPath(activeEdges, startNode.ID, targetNode.ID)
+			nodeIDs, totalDistance, found = findShortestPathFromGraphNodeToTarget(activeEdges, startNode.ID, targetNode, targetArrivals)
 		}
 	}
 
@@ -473,12 +684,24 @@ func GetRoute(c *gin.Context) {
 	roundedDistance := math.Round(totalDistance*100) / 100
 	estimatedWalkMin := math.Round((totalDistance/walkingSpeedMetersPerMin)*100) / 100
 
+	// Determine the concrete arrival point (Orange arrival dot if routed via entrance, else targetNode).
+	arrivalNode := targetNode
+	if len(nodeIDs) > 0 {
+		if lastNode, ok := nodeLookup[nodeIDs[len(nodeIDs)-1]]; ok {
+			arrivalNode = lastNode
+		}
+	}
+
 	resp := gin.H{
 		"path":                   pathCoords,
 		"route_nodes":            routeNodes,
 		"total_distance_m":       roundedDistance,
 		"estimated_walk_min":     estimatedWalkMin,
 		"target_building":        targetNode,
+		"target_building_id":     targetNode.ID,
+		"arrival_node_id":        arrivalNode.ID,
+		"arrival_lat":            arrivalNode.Lat,
+		"arrival_lng":            arrivalNode.Lng,
 		"start_node":             startNode,
 		"is_wheelchair_friendly": isWheelchairFriendly,
 		"has_covered_walkway":    hasCoveredWalkway,

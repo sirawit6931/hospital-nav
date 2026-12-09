@@ -21,6 +21,13 @@ body {
   font-family: var(--font-sarabun), "Sarabun", -apple-system, BlinkMacSystemFont, sans-serif;
 }
 
+/* Scoped 90% compact desktop scale for /admin/* without CSS zoom/transform (preserves MapLibre GL pointer math & public / 100% scale) */
+@media (min-width: 1024px) {
+  html.admin-compact-90 {
+    font-size: 90%; /* 14.4px base — scales all Tailwind rem sizing, spacing & typography to 90% */
+  }
+}
+
 h1,
 h2,
 h3,
@@ -79,6 +86,7 @@ h3,
   color: #334155 !important;
   background: transparent !important;
   font-weight: 600;
+  touch-action: manipulation;
 }
 
 .leaflet-control-zoom a:hover {
@@ -256,6 +264,7 @@ h3,
 .maplibregl-ctrl-group button {
   width: 38px !important;
   height: 38px !important;
+  touch-action: manipulation;
 }
 
 @media (max-width: 767px) {

@@ -2,13 +2,98 @@ import { NextResponse } from "next/server";
 
 const THAI_RE = /[\u0E00-\u0E7F]/;
 const LATIN_RE = /[A-Za-z]/;
-const MAX_BATCH = 60;
-const MAX_TEXT_LEN = 1500;
+const MAX_BATCH = 30;
+const MAX_TEXT_LEN = 500;
 const MAX_CACHE_ENTRIES = 2500;
 const CONCURRENCY = 5;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_REQUESTS = 25;
 
 // Process-wide in-memory cache so repeated requests across users cost 0 external calls
 const serverCache = new Map<string, string>();
+
+// Lightweight sliding-window per-IP rate limiter with lazy stale-entry cleanup
+const ipRateWindows = new Map<string, number[]>();
+let lastRateCleanupAt = Date.now();
+
+function getClientIp(request: Request): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  if (forwarded) {
+    const first = forwarded.split(",")[0]?.trim();
+    if (first) return first;
+  }
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+  return "local";
+}
+
+function checkTranslateRateLimit(ip: string): boolean {
+  const now = Date.now();
+  const cutoff = now - RATE_LIMIT_WINDOW_MS;
+
+  if (ipRateWindows.size > 200 || now - lastRateCleanupAt >= RATE_LIMIT_WINDOW_MS) {
+    lastRateCleanupAt = now;
+    for (const [key, timestamps] of ipRateWindows) {
+      const active = timestamps.filter((ts) => ts > cutoff);
+      if (active.length === 0) {
+        ipRateWindows.delete(key);
+      } else {
+        ipRateWindows.set(key, active);
+      }
+    }
+  }
+
+  const prev = ipRateWindows.get(ip) ?? [];
+  const active = prev.filter((ts) => ts > cutoff);
+  if (active.length >= RATE_LIMIT_MAX_REQUESTS) {
+    ipRateWindows.set(ip, active);
+    return false;
+  }
+  active.push(now);
+  ipRateWindows.set(ip, active);
+  return true;
+}
+
+function isSameOriginRequest(request: Request): boolean {
+  const reqHost = (
+    request.headers.get("x-forwarded-host") ||
+    request.headers.get("host") ||
+    ""
+  )
+    .split(",")[0]
+    ?.trim()
+    .toLowerCase();
+
+  const originHeader = request.headers.get("origin")?.trim() || "";
+  const refererHeader = request.headers.get("referer")?.trim() || "";
+  const candidate = originHeader || refererHeader;
+
+  if (candidate) {
+    try {
+      const parsed = new URL(candidate);
+      const candHost = parsed.host.toLowerCase();
+      if (reqHost && candHost === reqHost) {
+        return true;
+      }
+      // Allow localhost / 127.0.0.1 interchangeably in local development
+      const candHostname = parsed.hostname.toLowerCase();
+      const reqHostname = reqHost.split(":")[0];
+      const isLocalPair =
+        (candHostname === "localhost" || candHostname === "127.0.0.1") &&
+        (reqHostname === "localhost" || reqHostname === "127.0.0.1");
+      return isLocalPair;
+    } catch {
+      return false;
+    }
+  }
+
+  // Fallback when Origin/Referer are absent: reject explicit cross-site fetches
+  const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
+  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "same-site" && fetchSite !== "none") {
+    return false;
+  }
+  return Boolean(reqHost);
+}
 
 function setCache(key: string, value: string) {
   if (serverCache.size >= MAX_CACHE_ENTRIES) {
@@ -117,6 +202,21 @@ async function translateSingle(
 }
 
 export async function POST(request: Request) {
+  if (!isSameOriginRequest(request)) {
+    return NextResponse.json(
+      { error: "Cross-origin translation requests are not allowed" },
+      { status: 403 }
+    );
+  }
+
+  const clientIp = getClientIp(request);
+  if (!checkTranslateRateLimit(clientIp)) {
+    return NextResponse.json(
+      { error: "Too many translation requests. Please try again shortly." },
+      { status: 429 }
+    );
+  }
+
   try {
     const body = (await request.json()) as {
       texts?: unknown;

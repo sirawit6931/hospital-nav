@@ -8,6 +8,7 @@ import { useAdminToast } from "@/components/providers/AdminToastProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
   Accessibility,
+  Activity,
   AlertTriangle,
   ArrowDown,
   ArrowDownToLine,
@@ -25,6 +26,7 @@ import {
   ChevronRight,
   Copy,
   CopyPlus,
+  Crosshair,
   ExternalLink,
   Footprints,
   GitBranch,
@@ -46,6 +48,7 @@ import {
   Pencil,
   Pentagon,
   Plus,
+  Power,
   Redo2,
   Repeat,
   RotateCcw,
@@ -83,6 +86,12 @@ import StudioLayersTab, {
   type StudioLayerItem,
 } from "@/components/admin/StudioLayersTab";
 import InlineNumberInput from "@/components/admin/InlineNumberInput";
+import GraphHealthModal, {
+  analyzeRoutingGraphHealth,
+} from "@/components/admin/GraphHealthModal";
+import MapEditorToolbar from "@/components/admin/MapEditorToolbar";
+import SearchableBuildingSelect from "@/components/admin/SearchableBuildingSelect";
+import PlaceBuildingModal from "@/components/admin/PlaceBuildingModal";
 import type {
   AdminEditorMode,
   DraftPathPoint,
@@ -295,16 +304,16 @@ export default function AdminMapPage() {
     "properties" | "layers" | "scene"
   >("properties");
   const [inspectorWidth, setInspectorWidth] = useState<number>(() => {
-    if (typeof window === "undefined") return 340;
+    if (typeof window === "undefined") return 300;
     try {
       const saved = Number(
         window.localStorage.getItem("sakon_admin_3d_inspector_w_v1")
       );
-      return Number.isFinite(saved) && saved >= 280 && saved <= 540
+      return Number.isFinite(saved) && saved >= 260 && saved <= 480
         ? saved
-        : 340;
+        : 300;
     } catch {
-      return 340;
+      return 300;
     }
   });
   const [lockedIds, setLockedIds] = useState<Set<string>>(() => new Set());
@@ -321,10 +330,11 @@ export default function AdminMapPage() {
     ev.preventDefault();
     const startX = ev.clientX;
     const startW = inspectorWidth;
+    let latestW = startW;
     const onMove = (me: PointerEvent) => {
       const delta = startX - me.clientX;
-      const clamped = Math.max(280, Math.min(540, Math.round(startW + delta)));
-      setInspectorWidth(clamped);
+      latestW = Math.max(260, Math.min(480, Math.round(startW + delta)));
+      setInspectorWidth(latestW);
     };
     const onUp = () => {
       window.removeEventListener("pointermove", onMove);
@@ -332,7 +342,7 @@ export default function AdminMapPage() {
       try {
         window.localStorage.setItem(
           "sakon_admin_3d_inspector_w_v1",
-          String(inspectorWidth)
+          String(latestW)
         );
       } catch {
         // ignore
@@ -363,6 +373,22 @@ export default function AdminMapPage() {
   // Edge edit modal state (Mode 3)
   const [edgeModal, setEdgeModal] = useState<EdgeFormState | null>(null);
   const [isSavingEdge, setIsSavingEdge] = useState(false);
+
+  // Orange Building Arrival Point placement state (from 3D Studio -> Properties or draw_path)
+  const [placingArrivalBuilding, setPlacingArrivalBuilding] = useState<{
+    id: number;
+    name: string;
+  } | null>(null);
+  const [draftPathArrivalBuildingId, setDraftPathArrivalBuildingId] =
+    useState<number>(0);
+
+  // Top-bar "+ วางตึก 3D" (DB-linked 3D Building) click-to-place state
+  const [isPlacingDBBuilding, setIsPlacingDBBuilding] = useState(false);
+  const [placeBuildingModalCoord, setPlaceBuildingModalCoord] = useState<{
+    lat: number;
+    lng: number;
+  } | null>(null);
+  const [isTogglingBuildingActive, setIsTogglingBuildingActive] = useState(false);
 
   // Node add/edit modal state
   const [nodeModal, setNodeModal] = useState<NodeFormState | null>(null);
@@ -493,6 +519,22 @@ export default function AdminMapPage() {
     }[]
   >([]);
 
+  // Optimistic locking revision token for 3D map overrides
+  const map3DRevisionRef = useRef<string>("");
+  const [map3DConflictMessage, setMap3DConflictMessage] = useState<string | null>(
+    null
+  );
+  const [graphHealthOpen, setGraphHealthOpen] = useState(false);
+  const [mapFocusTarget, setMapFocusTarget] = useState<{
+    lat: number;
+    lng: number;
+    seq: number;
+  } | null>(null);
+  const graphHealthIssueCount = useMemo(
+    () => analyzeRoutingGraphHealth(nodes, edges).totalIssues,
+    [nodes, edges]
+  );
+
   // Toast feedback (shared enterprise bottom-right stack)
   const { showToast } = useAdminToast();
 
@@ -536,6 +578,8 @@ export default function AdminMapPage() {
         setSelectedSourceNodeId(null);
         setUndoStack([]);
         if (overridesRes.data) {
+          map3DRevisionRef.current = overridesRes.data.revision || "";
+          setMap3DConflictMessage(null);
           const loadedPayload: Map3DOverridesPayload = {
             overrides: overridesRes.data.overrides || {},
             custom_parts: overridesRes.data.custom_parts || [],
@@ -802,25 +846,87 @@ export default function AdminMapPage() {
     });
   }, []);
 
+  const isSingleNewDraftPoint =
+    draftPathPoints.length === 1 &&
+    !(draftPathPoints[0].nodeId && draftPathPoints[0].nodeId > 0);
+  const canSaveDraftPath =
+    draftPathPoints.length >= 2 || isSingleNewDraftPoint;
+
   const handleSaveDraftPath = async () => {
-    if (draftPathPoints.length < 2) {
-      showToast("error", "คลิกอย่างน้อย 2 จุดเพื่อสร้างเส้นทาง");
+    if (!canSaveDraftPath) {
+      if (draftPathPoints.length === 1) {
+        showToast("error", "จุดนี้มีอยู่แล้ว กรุณาคลิกจุดที่ 2 เพื่อเชื่อมเส้นทาง");
+      } else {
+        showToast("error", "คลิกวางอย่างน้อย 1 จุดใหม่ หรือ 2 จุดเพื่อสร้างเส้นทาง");
+      }
       return;
     }
     setIsSavingDraftPath(true);
     try {
+      if (isSingleNewDraftPoint) {
+        const pt = draftPathPoints[0];
+        const isArrivalPoint = draftPathArrivalBuildingId > 0;
+        const arrivalBuilding = isArrivalPoint
+          ? nodes.find((n) => n.id === draftPathArrivalBuildingId)
+          : undefined;
+        const res = await api.post<MapNode>(
+          "/api/admin/nodes",
+          {
+            name: isArrivalPoint
+              ? `จุดถึง: ${arrivalBuilding?.name || `อาคาร #${draftPathArrivalBuildingId}`}`
+              : "",
+            is_building: false,
+            node_type: isArrivalPoint ? "building_entrance" : "junction",
+            floor: "",
+            building_node_id: isArrivalPoint ? draftPathArrivalBuildingId : 0,
+            keywords: "",
+            indoor_guide: "",
+            image_url: "",
+            lat: Number(pt.lat.toFixed(7)),
+            lng: Number(pt.lng.toFixed(7)),
+          },
+          {
+            params: activeVersionId
+              ? { version_id: activeVersionId }
+              : undefined,
+          }
+        );
+
+        pushMapUndo({ kind: "create_node", nodeId: res.data.id });
+
+        setDraftPathPoints([]);
+        setDraftPathArrivalBuildingId(0);
+        setEdgeInstruction("");
+        if (activeVersionId) {
+          await loadVersionData(activeVersionId);
+        }
+        showToast("success", "บันทึกจุดใหม่แล้ว (1 จุด)");
+        return;
+      }
       const resolvedNodeIds: number[] = [];
       const createdNodeIds: number[] = [];
       for (let i = 0; i < draftPathPoints.length; i++) {
         const pt = draftPathPoints[i];
+        const isFinalArrivalPoint =
+          i === draftPathPoints.length - 1 && draftPathArrivalBuildingId > 0;
+        const arrivalBuilding = isFinalArrivalPoint
+          ? nodes.find((n) => n.id === draftPathArrivalBuildingId)
+          : undefined;
         if (pt.nodeId && pt.nodeId > 0) {
           resolvedNodeIds.push(pt.nodeId);
         } else {
           const res = await api.post<MapNode>(
             "/api/admin/nodes",
             {
-              name: "",
+              name: isFinalArrivalPoint
+                ? `จุดถึง: ${arrivalBuilding?.name || `อาคาร #${draftPathArrivalBuildingId}`}`
+                : "",
               is_building: false,
+              node_type: isFinalArrivalPoint ? "building_entrance" : "junction",
+              floor: "",
+              building_node_id: isFinalArrivalPoint
+                ? draftPathArrivalBuildingId
+                : 0,
               keywords: "",
               indoor_guide: "",
               image_url: "",
@@ -863,6 +969,7 @@ export default function AdminMapPage() {
       }
 
       setDraftPathPoints([]);
+      setDraftPathArrivalBuildingId(0);
       setEdgeInstruction("");
       if (activeVersionId) {
         await loadVersionData(activeVersionId);
@@ -1040,6 +1147,9 @@ export default function AdminMapPage() {
     setClickToPlace3D(false);
     setPlacingBuildingNodeId(null);
     setPlacingElementKind(null);
+    setPlacingArrivalBuilding(null);
+    setIsPlacingDBBuilding(false);
+    setPlaceBuildingModalCoord(null);
     setPlacePickerOpen(false);
     setContinuousPlaceMode(false);
   }, []);
@@ -1048,6 +1158,7 @@ export default function AdminMapPage() {
     setIsDrawingWalkway(false);
     setDraftWalkwayPoints([]);
     setDraftPathPoints([]);
+    setDraftPathArrivalBuildingId(0);
     setSelectedSourceNodeId(null);
     setSplitTrackId(null);
   }, []);
@@ -1172,7 +1283,7 @@ export default function AdminMapPage() {
     setSelectedSourceNodeId(null);
     setSplitTrackId(null);
     setEditVertices3D(false);
-    setMode("select");
+    setMode("customize_3d");
     setIsDrawingWalkway(true);
   }, [isReadOnly, isDrawingWalkway, clearAllPlacementTools]);
 
@@ -1470,7 +1581,18 @@ export default function AdminMapPage() {
       }
       setSelected3D((prev) => {
         if (!prev) return prev;
-        const updated: Building3DOverride = { ...prev, ...patch };
+        const normalizedPatch: Partial<Building3DOverride> = { ...patch };
+        if (
+          normalizedPatch.polygon_ring &&
+          normalizedPatch.polygon_ring.length >= 3 &&
+          (normalizedPatch.center_lat === undefined ||
+            normalizedPatch.center_lng === undefined)
+        ) {
+          const c = ringCentroid(normalizedPatch.polygon_ring);
+          normalizedPatch.center_lat = c.lat;
+          normalizedPatch.center_lng = c.lng;
+        }
+        const updated: Building3DOverride = { ...prev, ...normalizedPatch };
         setHasUnsaved3D(true);
         setOverrides3D((curr) => {
           const idx = curr.custom_parts.findIndex((p) => p.id === updated.id);
@@ -1494,6 +1616,7 @@ export default function AdminMapPage() {
               ),
               is_blank: updated.is_blank,
               linked_node_id: updated.linked_node_id ?? null,
+              polygon_ring: updated.polygon_ring,
             };
             return { ...curr, custom_parts: nextParts };
           }
@@ -1513,6 +1636,63 @@ export default function AdminMapPage() {
     },
     [pushUndoSnapshot]
   );
+
+  // Keep every linked Green building-center node locked to its 3D block's geometric centroid
+  // across all commits: drag, resize, rotate, polygon vertex edit, side-panel inputs, link/place, Undo/Redo, Revert.
+  // Never moves Orange arrival dots or Blue path nodes.
+  useEffect(() => {
+    const centroidByNodeId = new Map<number, { lat: number; lng: number }>();
+
+    for (const ov of Object.values(overrides3D.overrides || {})) {
+      if (ov.hidden || !ov.linked_node_id || ov.linked_node_id <= 0) continue;
+      const c =
+        ov.polygon_ring && ov.polygon_ring.length >= 3
+          ? ringCentroid(ov.polygon_ring)
+          : { lat: ov.center_lat, lng: ov.center_lng };
+      if (Number.isFinite(c.lat) && Number.isFinite(c.lng)) {
+        centroidByNodeId.set(ov.linked_node_id, {
+          lat: Number(c.lat.toFixed(6)),
+          lng: Number(c.lng.toFixed(6)),
+        });
+      }
+    }
+
+    for (const part of overrides3D.custom_parts || []) {
+      if (part.is_wing || !part.linked_node_id || part.linked_node_id <= 0) {
+        continue;
+      }
+      const c =
+        part.polygon_ring && part.polygon_ring.length >= 3
+          ? ringCentroid(part.polygon_ring)
+          : { lat: part.center_lat, lng: part.center_lng };
+      if (Number.isFinite(c.lat) && Number.isFinite(c.lng)) {
+        centroidByNodeId.set(part.linked_node_id, {
+          lat: Number(c.lat.toFixed(6)),
+          lng: Number(c.lng.toFixed(6)),
+        });
+      }
+    }
+
+    if (centroidByNodeId.size === 0) return;
+
+    setNodes((prev) => {
+      let changed = false;
+      const next = prev.map((n) => {
+        if (!n.is_building) return n;
+        const target = centroidByNodeId.get(n.id);
+        if (!target) return n;
+        if (
+          Math.abs(n.lat - target.lat) < 1e-6 &&
+          Math.abs(n.lng - target.lng) < 1e-6
+        ) {
+          return n;
+        }
+        changed = true;
+        return { ...n, lat: target.lat, lng: target.lng };
+      });
+      return changed ? next : prev;
+    });
+  }, [overrides3D]);
 
   const nudgeSelected3D = useCallback(
     (dNorthMeters: number, dEastMeters: number) => {
@@ -1602,7 +1782,13 @@ export default function AdminMapPage() {
   );
 
   const handleAddBlock3D = useCallback(
-    (asWing = false, customLat?: number, customLng?: number, keepPlacing = false) => {
+    (
+      asWing = false,
+      customLat?: number,
+      customLng?: number,
+      keepPlacing = false,
+      explicitBuilding?: MapNode | null
+    ) => {
       pushUndoSnapshot();
       const baseLat =
         customLat ??
@@ -1615,7 +1801,11 @@ export default function AdminMapPage() {
           ? selected3D.center_lng + 0.0001
           : mapViewportCenter[1]);
 
-      const chosenBldg = !asWing ? placingBuilding : null;
+      const chosenBldg = !asWing
+        ? explicitBuilding !== undefined
+          ? explicitBuilding
+          : placingBuilding
+        : null;
       const chosenCatColor = chosenBldg?.category_id
         ? categories.find((c) => c.id === chosenBldg.category_id)?.color_hex
         : undefined;
@@ -1840,15 +2030,25 @@ export default function AdminMapPage() {
       const payload = overrides3DRef.current;
       setIsSaving3D(true);
       try {
+        const expectedRevision = map3DRevisionRef.current;
         const res = await api.put<Map3DOverridesPayload>(
           "/api/admin/map-3d-overrides",
-          payload,
+          expectedRevision
+            ? { ...payload, base_revision: expectedRevision }
+            : payload,
           {
             params: activeVersionId
               ? { version_id: activeVersionId }
               : undefined,
+            headers: expectedRevision
+              ? { "If-Match": expectedRevision }
+              : undefined,
           }
         );
+        if (res.data.revision) {
+          map3DRevisionRef.current = res.data.revision;
+        }
+        setMap3DConflictMessage(null);
         if (seq === saveSeqRef.current) {
           const savedPayload: Map3DOverridesPayload = {
             overrides: res.data.overrides || {},
@@ -1916,7 +2116,13 @@ export default function AdminMapPage() {
           }
         }
       } catch (err) {
-        showToast("error", extractApiError(err, "ไม่สามารถบันทึกโมเดล 3D ได้"));
+        const status = (err as { response?: { status?: number } })?.response
+          ?.status;
+        const message = extractApiError(err, "ไม่สามารถบันทึกโมเดล 3D ได้");
+        if (status === 409) {
+          setMap3DConflictMessage(message);
+        }
+        showToast("error", message);
       } finally {
         if (seq === saveSeqRef.current) {
           setIsSaving3D(false);
@@ -2137,6 +2343,143 @@ export default function AdminMapPage() {
     [selected3D, selectedElement, updateSelected3DField, updateSelectedElement]
   );
 
+  // Toggle a DB-linked building Active/Disabled (cascades to linked Orange arrival points cleanly)
+  const handleToggleBuildingActive = useCallback(
+    async (buildingId: number, buildingLabel: string, nextActive: boolean) => {
+      if (isReadOnly || isTogglingBuildingActive) return;
+      setIsTogglingBuildingActive(true);
+      try {
+        const res = await api.patch<{
+          node: MapNode;
+          affected_arrival_ids?: number[];
+        }>(`/api/admin/nodes/${buildingId}/active`, {
+          is_active: nextActive,
+        });
+        const updatedNode = res.data.node;
+        const affectedSet = new Set<number>(res.data.affected_arrival_ids ?? []);
+        setNodes((prev) =>
+          prev.map((n) => {
+            if (n.id === buildingId) {
+              return { ...n, ...updatedNode, is_active: nextActive };
+            }
+            if (
+              affectedSet.has(n.id) ||
+              (!n.is_building &&
+                n.node_type === "building_entrance" &&
+                n.building_node_id === buildingId)
+            ) {
+              return { ...n, is_active: nextActive };
+            }
+            return n;
+          })
+        );
+        showToast(
+          "success",
+          nextActive
+            ? `เปิดใช้งานตึก "${buildingLabel}" แล้ว (จุดหมายสีส้มและทางเข้ากลับมาใช้งานได้ทันที)`
+            : `ปิดใช้งานตึก "${buildingLabel}" ชั่วคราวแล้ว (จุดหมายสีส้มและทางเข้าปิดตามอัตโนมัติ)`
+        );
+      } catch (err) {
+        showToast(
+          "error",
+          extractApiError(err, "ไม่สามารถเปลี่ยนสถานะการเปิด/ปิดตึกได้")
+        );
+      } finally {
+        setIsTogglingBuildingActive(false);
+      }
+    },
+    [isReadOnly, isTogglingBuildingActive, showToast]
+  );
+
+  // Place an Orange Building Arrival Point (building_entrance) linked to a Green building center,
+  // and optionally auto-connect to the closest nearby Blue walkway node (<= 18m) for convenience.
+  const handlePlaceArrivalPoint = useCallback(
+    async (
+      buildingId: number,
+      buildingName: string,
+      lat: number,
+      lng: number
+    ) => {
+      if (isReadOnly) {
+        showToast("error", "เวอร์ชัน LIVE อยู่ในโหมดดูอย่างเดียว กรุณาสลับเป็น Draft ก่อน");
+        setPlacingArrivalBuilding(null);
+        return;
+      }
+      const cleanLat = Number(lat.toFixed(7));
+      const cleanLng = Number(lng.toFixed(7));
+      try {
+        const res = await api.post<MapNode>(
+          "/api/admin/nodes",
+          {
+            name: `จุดถึง: ${buildingName}`,
+            is_building: false,
+            node_type: "building_entrance",
+            floor: "",
+            building_node_id: buildingId,
+            keywords: "",
+            indoor_guide: "",
+            image_url: "",
+            lat: cleanLat,
+            lng: cleanLng,
+          },
+          {
+            params: activeVersionId ? { version_id: activeVersionId } : undefined,
+          }
+        );
+        const createdArrival = res.data;
+        setNodes((prev) => [...prev, createdArrival]);
+        setPlacingArrivalBuilding(null);
+
+        // Find nearest existing Blue path node within 18 meters to auto-connect
+        let nearestPathNode: MapNode | null = null;
+        let nearestDistM = Infinity;
+        for (const n of nodes) {
+          if (n.is_building || n.node_type === "building_entrance") continue;
+          const d = calculateDistanceMeters(cleanLat, cleanLng, n.lat, n.lng);
+          if (d <= 18 && d < nearestDistM) {
+            nearestDistM = d;
+            nearestPathNode = n;
+          }
+        }
+
+        if (nearestPathNode) {
+          try {
+            const edgeRes = await api.post<MapEdge>("/api/admin/edges", {
+              from_node: nearestPathNode.id,
+              to_node: createdArrival.id,
+              instruction: "",
+              is_wheelchair_friendly: true,
+              is_covered: false,
+              is_indoor_passthrough: false,
+            });
+            setEdges((prev) => [...prev, edgeRes.data]);
+            pushMapUndo({
+              kind: "batch_path",
+              edgeIds: [edgeRes.data.id],
+              createdNodeIds: [createdArrival.id],
+            });
+            showToast(
+              "success",
+              `วางจุดถึง (สีส้ม) สำหรับ "${buildingName}" และเชื่อมกับเส้นทางสีฟ้าที่ใกล้ที่สุดแล้ว (${Math.round(nearestDistM)} ม.)`
+            );
+            return;
+          } catch {
+            // If auto-connect fails, keep the created Orange arrival node cleanly
+          }
+        }
+
+        pushMapUndo({ kind: "create_node", nodeId: createdArrival.id });
+        showToast(
+          "success",
+          `วางจุดถึง (สีส้ม) สำหรับ "${buildingName}" แล้ว — ใช้เครื่องมือวาด/เชื่อมเส้นทางเพื่อต่อกับจุดสีฟ้า`
+        );
+      } catch (err) {
+        showToast("error", extractApiError(err, "วางจุดถึงอาคารไม่สำเร็จ"));
+      }
+    },
+    [isReadOnly, activeVersionId, nodes, pushMapUndo, showToast]
+  );
+
   // Mode 1: Click empty map -> Open modal to create a new Node, draw_path -> append waypoint, OR place/move 3D model
   const handleMapClick = (
     lat: number,
@@ -2144,6 +2487,22 @@ export default function AdminMapPage() {
     options?: { shiftKey?: boolean }
   ) => {
     if (isReadOnly) return;
+    if (isPlacingDBBuilding) {
+      setPlaceBuildingModalCoord({
+        lat: Number(lat.toFixed(6)),
+        lng: Number(lng.toFixed(6)),
+      });
+      return;
+    }
+    if (placingArrivalBuilding) {
+      void handlePlaceArrivalPoint(
+        placingArrivalBuilding.id,
+        placingArrivalBuilding.name,
+        lat,
+        lng
+      );
+      return;
+    }
     if (mode === "draw_path") {
       setDraftPathPoints((prev) => [
         ...prev,
@@ -2189,7 +2548,13 @@ export default function AdminMapPage() {
         showToast("success", "ย้ายตำแหน่งโมเดล 3D ไปยังจุดที่คลิกแล้ว");
         return;
       }
-      if (mode === "customize_3d") return;
+      if (mode === "customize_3d") {
+        // Genuine click on empty map background in 3D Model mode -> deselect active 3D block/element/walkway
+        if (!editVertices3D && !isDrawingWalkway) {
+          handleDeselectAll();
+        }
+        return;
+      }
     }
     if (mode !== "add_node") return;
     setNodeModal({
@@ -2210,7 +2575,8 @@ export default function AdminMapPage() {
   // Drag & Drop existing MapNode on 3D map -> live edge distance recalc + PostGIS DB save + Undo support
   const handleDragNodeEnd = useCallback(
     async (node: MapNode, newLat: number, newLng: number) => {
-      if (isReadOnly) return;
+      // Strictly lock Green building center dots to their 3D building centroid
+      if (isReadOnly || node.is_building) return;
       if (
         Math.abs(node.lat - newLat) < 1e-6 &&
         Math.abs(node.lng - newLng) < 1e-6
@@ -2244,6 +2610,10 @@ export default function AdminMapPage() {
         await api.put(`/api/admin/nodes/${node.id}`, {
           name: node.name || "",
           is_building: node.is_building,
+          node_type:
+            node.node_type || (node.is_building ? "building" : "junction"),
+          floor: node.floor || "",
+          building_node_id: node.building_node_id || 0,
           keywords: node.keywords || "",
           indoor_guide: node.indoor_guide || "",
           image_url: node.image_url || "",
@@ -2337,6 +2707,13 @@ export default function AdminMapPage() {
       return;
     }
     if (mode === "draw_path") {
+      if (node.is_building) {
+        showToast(
+          "error",
+          "จุดสีเขียวเป็นจุดกลางตึก กรุณาวางจุดสีฟ้าบนทางเดินแล้วเปลี่ยนเป็นจุดสีส้มเพื่อกำหนดจุดหมาย"
+        );
+        return;
+      }
       setDraftPathPoints((prev) => {
         const last = prev[prev.length - 1];
         if (last && last.nodeId === node.id) return prev;
@@ -2370,6 +2747,13 @@ export default function AdminMapPage() {
     }
 
     if (mode === "connect_edge") {
+      if (node.is_building) {
+        showToast(
+          "error",
+          "จุดสีเขียวเป็นจุดกลางตึก กรุณาวางจุดสีฟ้าบนทางเดินแล้วเปลี่ยนเป็นจุดสีส้มเพื่อกำหนดจุดหมาย"
+        );
+        return;
+      }
       if (selectedSourceNodeId === null) {
         setSelectedSourceNodeId(node.id);
         showToast(
@@ -2405,6 +2789,13 @@ export default function AdminMapPage() {
     }
 
     if (mode === "delete") {
+      if (node.is_building) {
+        showToast(
+          "error",
+          "จุดสีเขียวเป็นจุดกลางตึก กรุณาวางจุดสีฟ้าบนทางเดินแล้วเปลี่ยนเป็นจุดสีส้มเพื่อกำหนดจุดหมาย"
+        );
+        return;
+      }
       requestDeleteTarget({
         type: "node",
         id: node.id,
@@ -2500,6 +2891,97 @@ export default function AdminMapPage() {
       e.target.value = "";
     }
   };
+
+  // Find the nearest Green building center to auto-preselect when converting a Blue path node to Orange destination
+  const findNearestBuildingNode = useCallback(
+    (lat: number, lng: number, excludeId?: number | null): MapNode | null => {
+      let nearest: MapNode | null = null;
+      let bestDist = Infinity;
+      for (const n of nodes) {
+        if (!n.is_building || (excludeId != null && n.id === excludeId)) {
+          continue;
+        }
+        const d = calculateDistanceMeters(lat, lng, n.lat, n.lng);
+        if (d < bestDist) {
+          bestDist = d;
+          nearest = n;
+        }
+      }
+      return nearest;
+    },
+    [nodes]
+  );
+
+  // Instant 1-click toggle between Blue (path) and Orange (building destination) preserving all connected map_edges
+  const handleQuickSwitchPathNodeRole = useCallback(
+    async (role: "blue" | "orange", overrideBuildingId?: number) => {
+      if (!nodeModal || nodeModal.is_building) return;
+
+      const nextNodeType = role === "orange" ? "building_entrance" : "junction";
+      let nextBuildingId = 0;
+      if (role === "orange") {
+        if (overrideBuildingId !== undefined) {
+          nextBuildingId = overrideBuildingId;
+        } else if (nodeModal.building_node_id > 0) {
+          nextBuildingId = nodeModal.building_node_id;
+        } else {
+          const nearest = findNearestBuildingNode(
+            nodeModal.lat,
+            nodeModal.lng,
+            nodeModal.id
+          );
+          nextBuildingId = nearest ? nearest.id : 0;
+        }
+      }
+
+      const updatedForm: NodeFormState = {
+        ...nodeModal,
+        is_building: false,
+        node_type: nextNodeType,
+        building_node_id: nextBuildingId,
+      };
+      setNodeModal(updatedForm);
+
+      // For existing nodes, persist immediately so marker color & orange dashed link update live on the map
+      if (nodeModal.id === null) return;
+
+      const beforeNode = nodes.find((n) => n.id === nodeModal.id);
+      setIsSavingNode(true);
+      try {
+        const res = await api.put<MapNode>(`/api/admin/nodes/${nodeModal.id}`, {
+          name: updatedForm.name.trim(),
+          is_building: false,
+          node_type: nextNodeType,
+          floor: updatedForm.floor.trim(),
+          building_node_id: nextBuildingId,
+          keywords: updatedForm.keywords.trim(),
+          indoor_guide: updatedForm.indoor_guide.trim(),
+          image_url: updatedForm.image_url.trim(),
+          lat: Number(updatedForm.lat),
+          lng: Number(updatedForm.lng),
+        });
+        if (beforeNode) {
+          pushMapUndo({ kind: "update_node", before: beforeNode });
+        }
+        setNodes((prev) =>
+          prev.map((n) => (n.id === res.data.id ? res.data : n))
+        );
+        if (role === "orange") {
+          const bName =
+            nodes.find((n) => n.id === nextBuildingId)?.name ||
+            (nextBuildingId ? `อาคาร #${nextBuildingId}` : "ยังไม่ได้เลือกอาคาร");
+          showToast("success", `เปลี่ยนเป็นจุดหมายสีส้ม (${bName}) แล้ว`);
+        } else {
+          showToast("success", "เปลี่ยนกลับเป็นจุดเส้นทางสีฟ้าแล้ว");
+        }
+      } catch (err) {
+        showToast("error", extractApiError(err, "เปลี่ยนบทบาทจุดไม่สำเร็จ"));
+      } finally {
+        setIsSavingNode(false);
+      }
+    },
+    [nodeModal, nodes, findNearestBuildingNode, pushMapUndo, showToast]
+  );
 
   const handleSaveNode = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -2659,9 +3141,11 @@ export default function AdminMapPage() {
     nodeModal,
     edgeModal,
     isDrawingWalkway,
+    isPlacingDBBuilding,
     clickToPlace3D,
     clickToMove3D,
     placingElementKind,
+    placingArrivalBuilding,
     shortcutsHelpOpen,
     placePickerOpen,
     panel3DCollapsed,
@@ -2674,6 +3158,7 @@ export default function AdminMapPage() {
     handleDeleteSelected3D,
     handleDeleteSelectedElement,
     handleDeleteSelectedWalkway,
+    requestDeleteTarget,
     handleSave3DOverrides,
     handleGlobalUndo,
     handleRedo3D,
@@ -2681,6 +3166,9 @@ export default function AdminMapPage() {
     handleToggleVertexEdit,
     nudgeSelected3D,
     updateSelected3DField,
+    canSaveDraftPath,
+    isSavingDraftPath,
+    handleSaveDraftPath,
   });
   shortcutsStateRef.current = {
     isReadOnly,
@@ -2694,9 +3182,11 @@ export default function AdminMapPage() {
     nodeModal,
     edgeModal,
     isDrawingWalkway,
+    isPlacingDBBuilding,
     clickToPlace3D,
     clickToMove3D,
     placingElementKind,
+    placingArrivalBuilding,
     shortcutsHelpOpen,
     placePickerOpen,
     panel3DCollapsed,
@@ -2709,6 +3199,7 @@ export default function AdminMapPage() {
     handleDeleteSelected3D,
     handleDeleteSelectedElement,
     handleDeleteSelectedWalkway,
+    requestDeleteTarget,
     handleSave3DOverrides,
     handleGlobalUndo,
     handleRedo3D,
@@ -2716,18 +3207,30 @@ export default function AdminMapPage() {
     handleToggleVertexEdit,
     nudgeSelected3D,
     updateSelected3DField,
+    canSaveDraftPath,
+    isSavingDraftPath,
+    handleSaveDraftPath,
   };
 
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      const s = shortcutsStateRef.current;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      const isTyping =
+    const isEditableElement = (el: Element | null): boolean => {
+      if (!el || !(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return (
         tag === "INPUT" ||
         tag === "TEXTAREA" ||
         tag === "SELECT" ||
-        Boolean(target?.isContentEditable);
+        el.isContentEditable
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const s = shortcutsStateRef.current;
+      const target = e.target as Element | null;
+      const activeEl =
+        typeof document !== "undefined" ? document.activeElement : null;
+      const isTyping =
+        isEditableElement(target) || isEditableElement(activeEl);
 
       const hasCtrl = e.ctrlKey || e.metaKey;
 
@@ -2809,17 +3312,22 @@ export default function AdminMapPage() {
         }
         if (
           s.isDrawingWalkway ||
+          s.isPlacingDBBuilding ||
           s.clickToPlace3D ||
           s.clickToMove3D ||
-          s.placingElementKind
+          s.placingElementKind ||
+          s.placingArrivalBuilding
         ) {
           e.preventDefault();
           setIsDrawingWalkway(false);
           setDraftWalkwayPoints([]);
+          setIsPlacingDBBuilding(false);
+          setPlaceBuildingModalCoord(null);
           setClickToPlace3D(false);
           setPlacingBuildingNodeId(null);
           setClickToMove3D(false);
           setPlacingElementKind(null);
+          setPlacingArrivalBuilding(null);
           setContinuousPlaceMode(false);
           s.handleModeChange("select");
           return;
@@ -2863,6 +3371,22 @@ export default function AdminMapPage() {
 
       // Block all remaining editing/creation/delete shortcuts in LIVE Read-Only mode
       if (s.isReadOnly) return;
+
+      // Enter -> Save draft path (1 new point or 2+ points) in draw_path mode
+      if (e.code === "Enter" || e.code === "NumpadEnter") {
+        if (
+          s.mode === "draw_path" &&
+          !s.placingArrivalBuilding &&
+          !s.nodeModal &&
+          !s.edgeModal &&
+          s.canSaveDraftPath &&
+          !s.isSavingDraftPath
+        ) {
+          e.preventDefault();
+          void s.handleSaveDraftPath();
+          return;
+        }
+      }
 
       // Layout-independent Tool & Workspace shortcuts (work identically in Thai & English!)
       if (e.code === "KeyV") {
@@ -2977,7 +3501,32 @@ export default function AdminMapPage() {
       }
 
       if (e.code === "Delete" || e.code === "Backspace") {
-        if (s.nodeModal || s.edgeModal) return;
+        // Already strictly ignored when isTyping (target or document.activeElement is input/textarea/select/contentEditable)
+        if (s.nodeModal && s.nodeModal.id !== null && !s.nodeModal.is_building) {
+          e.preventDefault();
+          const nodeId = s.nodeModal.id;
+          const nodeName = s.nodeModal.name;
+          setNodeModal(null);
+          void s.requestDeleteTarget({
+            type: "node",
+            id: nodeId,
+            label: `จุด #${nodeId} ${nodeName || "(จุดแยกทางเดิน)"}`,
+          });
+          return;
+        }
+        if (s.edgeModal) {
+          e.preventDefault();
+          const modalEdge = s.edgeModal;
+          setEdgeModal(null);
+          void s.requestDeleteTarget({
+            type: "edge",
+            id: modalEdge.id,
+            label: `เส้นเชื่อม #${modalEdge.id} (จุด ${modalEdge.from_node} - ${modalEdge.to_node}, ${Math.round(
+              modalEdge.distance_m
+            )} ม.)`,
+          });
+          return;
+        }
         if (s.selected3D) {
           if (s.lockedIds.has(s.selected3D.id)) return;
           e.preventDefault();
@@ -3266,92 +3815,97 @@ export default function AdminMapPage() {
                   handleToggleVertexEdit();
                 }
               }}
-              isPlacingBlock3D={clickToPlace3D || placingElementKind !== null}
+              isPlacingBlock3D={
+                clickToPlace3D || placingElementKind !== null || isPlacingDBBuilding
+              }
+              linkedBuildingNodeIds={placed3DNodeIds}
+              placingArrivalBuilding={placingArrivalBuilding}
+              onCancelPlacementArrival={() => setPlacingArrivalBuilding(null)}
               ghostBlockTemplate={
                 placingElementKind === "tree"
                   ? {
-                      tool: "tree",
-                      width_m: 7,
-                      depth_m: 7,
-                      radius_m: 3.5,
-                      angle_deg: 0,
-                      height: 6,
-                      base_height: 1.5,
-                      color: "#22c55e",
-                      outline_color: "#15803d",
-                    }
+                    tool: "tree",
+                    width_m: 7,
+                    depth_m: 7,
+                    radius_m: 3.5,
+                    angle_deg: 0,
+                    height: 6,
+                    base_height: 1.5,
+                    color: "#22c55e",
+                    outline_color: "#15803d",
+                  }
                   : placingElementKind === "walkway"
                     ? {
-                        tool: "walkway",
-                        width_m: 20,
-                        depth_m: 4,
-                        angle_deg: -24,
-                        height: 6.5,
-                        base_height: 3.5,
-                        color: "#e0f2fe",
-                        outline_color: "#38bdf8",
-                      }
+                      tool: "walkway",
+                      width_m: 20,
+                      depth_m: 4,
+                      angle_deg: -24,
+                      height: 6.5,
+                      base_height: 3.5,
+                      color: "#e0f2fe",
+                      outline_color: "#38bdf8",
+                    }
                     : placingElementKind === "parking"
                       ? {
-                          tool: "parking",
-                          width_m: 24,
-                          depth_m: 14,
+                        tool: "parking",
+                        width_m: 24,
+                        depth_m: 14,
+                        angle_deg: -24,
+                        height: 0,
+                        base_height: 0,
+                        color: "#64748b",
+                        outline_color: "#334155",
+                        fill_opacity: 0.5,
+                      }
+                      : placingElementKind === "green"
+                        ? {
+                          tool: "green",
+                          width_m: 20,
+                          depth_m: 20,
                           angle_deg: -24,
                           height: 0,
                           base_height: 0,
-                          color: "#64748b",
-                          outline_color: "#334155",
+                          color: "#4ade80",
+                          outline_color: "#16a34a",
                           fill_opacity: 0.5,
                         }
-                      : placingElementKind === "green"
-                        ? {
-                            tool: "green",
-                            width_m: 20,
-                            depth_m: 20,
+                        : placingElementKind === "water"
+                          ? {
+                            tool: "water",
+                            width_m: 22,
+                            depth_m: 16,
                             angle_deg: -24,
                             height: 0,
                             base_height: 0,
-                            color: "#4ade80",
-                            outline_color: "#16a34a",
-                            fill_opacity: 0.5,
+                            color: "#0284c7",
+                            outline_color: "#0369a1",
+                            fill_opacity: 0.45,
                           }
-                        : placingElementKind === "water"
-                          ? {
-                              tool: "water",
-                              width_m: 22,
-                              depth_m: 16,
-                              angle_deg: -24,
-                              height: 0,
-                              base_height: 0,
-                              color: "#0284c7",
-                              outline_color: "#0369a1",
-                              fill_opacity: 0.45,
-                            }
                           : placingElementKind === "label"
                             ? {
-                                tool: "label",
-                                width_m: 6,
-                                depth_m: 6,
-                                radius_m: 3,
-                                angle_deg: 0,
-                                height: 0,
-                                base_height: 0,
-                                color: "#64748b",
-                                outline_color: "#334155",
-                                fill_opacity: 0.35,
-                              }
+                              tool: "label",
+                              width_m: 6,
+                              depth_m: 6,
+                              radius_m: 3,
+                              angle_deg: 0,
+                              height: 0,
+                              base_height: 0,
+                              color: "#64748b",
+                              outline_color: "#334155",
+                              fill_opacity: 0.35,
+                            }
                             : {
-                                tool: "block3d",
-                                width_m: 24,
-                                depth_m: 16,
-                                angle_deg: selected3D?.angle_deg ?? -24,
-                                height: placingBuilding
-                                  ? inferHeightFromBuilding(placingBuilding, 14)
-                                  : 12,
-                                base_height: 0,
-                                color: "#38bdf8",
-                                outline_color: "#0284c7",
-                              }
+                              tool: "block3d",
+                              width_m: 24,
+                              depth_m: 16,
+                              angle_deg: selected3D?.angle_deg ?? -24,
+                              height: placingBuilding
+                                ? inferHeightFromBuilding(placingBuilding, 14)
+                                : 12,
+                              base_height: 0,
+                              color: "#38bdf8",
+                              outline_color: "#0284c7",
+                            }
               }
               onCancelPlacement3D={() => {
                 clearAllPlacementTools();
@@ -3359,6 +3913,7 @@ export default function AdminMapPage() {
               }}
               showSatelliteUnderlay={showSatelliteUnderlay}
               buildingOpacity={buildingOpacity}
+              focusTarget={mapFocusTarget}
               onSelectBuilding3D={(b) => {
                 setSelectedElementId(null);
                 setSelectedWalkway(null);
@@ -3432,462 +3987,117 @@ export default function AdminMapPage() {
           )}
         </div>
 
-        {/* Compact Single-Row Floating Top Bar (with desktop wheel & arrow horizontal scroll) */}
+        {/* Unified 3-Mode Floating Top Bar + Contextual Sub-bar */}
         <div className="absolute top-3 left-3 right-3 z-[450] pointer-events-none flex flex-col gap-1.5">
-          <div className="relative pointer-events-auto bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg rounded-2xl overflow-hidden flex items-center">
-            {canScrollTopLeft && (
-              <button
-                type="button"
-                onClick={() => scrollTopBarBy(-240)}
-                aria-label="เลื่อนแถบเครื่องมือไปทางซ้าย"
-                className="hidden md:flex absolute left-1 z-20 w-7 h-7 rounded-full bg-white/95 hover:bg-slate-100 border border-slate-200 shadow-md text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
-              >
-                <ChevronLeft className="w-4 h-4" />
-              </button>
-            )}
-          </div>
-
-          {/* Compact Single-Row Floating Top Bar (with desktop wheel & arrow horizontal scroll) */}
-          <div className="absolute top-3 left-3 right-3 z-[450] pointer-events-none flex flex-col gap-1.5">
-            <div className="relative pointer-events-auto bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg rounded-2xl overflow-hidden flex items-center">
-              {canScrollTopLeft && (
-                <button
-                  type="button"
-                  onClick={() => scrollTopBarBy(-240)}
-                  aria-label="เลื่อนแถบเครื่องมือไปทางซ้าย"
-                  className="hidden md:flex shrink-0 w-7 self-stretch bg-white hover:bg-slate-100 border-r border-slate-200 text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
-                >
-                  <ChevronLeft className="w-4 h-4" />
-                </button>
-              )}
-
-              <div
-                ref={topBarRef}
-                onScroll={updateTopBarScrollState}
-                onWheel={(e) => {
-                  const el = topBarRef.current;
-                  if (!el || el.scrollWidth <= el.clientWidth) return;
-                  if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                    el.scrollLeft += e.deltaY;
-                  }
-                }}
-                className="flex-1 min-w-0 flex items-center gap-2 px-2 py-1.5 overflow-x-auto no-scrollbar scroll-smooth"
-              >
-                {/* Left: Map Version Selector & Actions */}
-                <div className="flex items-center gap-1.5 shrink-0">
-                  {activeVersion && (
-                    <span
-                      className={`px-2 py-1 rounded-lg text-[11px] font-bold inline-flex items-center gap-1 shrink-0 ${activeVersion.is_live
-                        ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-                        : "bg-amber-50 text-amber-800 border border-amber-200"
-                        }`}
-                    >
-                      <span
-                        className={`w-1.5 h-1.5 rounded-full ${activeVersion.is_live ? "bg-emerald-600" : "bg-amber-500"
-                          }`}
-                      />
-                      <span>{activeVersion.is_live ? "ใช้งานจริง" : "ฉบับร่าง"}</span>
-                    </span>
-                  )}
-
-                  <select
-                    aria-label="เลือกเวอร์ชันแผนที่"
-                    value={activeVersionId ? String(activeVersionId) : ""}
-                    onChange={(e) => handleSwitchVersion(Number(e.target.value))}
-                    disabled={isVersionBusy || versions.length === 0}
-                    className="h-9 max-w-[200px] sm:max-w-[230px] px-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs font-bold text-[#0F172A] focus:outline-none focus:border-[#0F766E] cursor-pointer"
-                  >
-                    {versions.map((v) => (
-                      <option key={`ver-${v.id}`} value={String(v.id)}>
-                        {v.is_live ? "[LIVE] " : "[DRAFT] "}
-                        {v.name} ({v.node_count} จุด)
-                      </option>
-                    ))}
-                  </select>
-
-                  <button
-                    type="button"
-                    onClick={handleOpenCloneModal}
-                    disabled={isVersionBusy || !activeVersion}
-                    title="คัดลอกเวอร์ชันนี้เป็นฉบับร่าง (Copy Draft)"
-                    aria-label="คัดลอกเพื่อแก้"
-                    className="h-9 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-teal-50 hover:border-teal-300 text-slate-700 hover:text-[#0F766E] text-xs font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
-                  >
-                    <Copy className="w-3.5 h-3.5" />
-                    <span className="hidden lg:inline">คัดลอก</span>
-                  </button>
-
-                  {activeVersion && !isReadOnly && (
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setEditVersionModal({
-                          id: activeVersion.id,
-                          name: activeVersion.name,
-                          description: activeVersion.description || "",
-                          is_live: activeVersion.is_live,
-                        })
-                      }
-                      disabled={isVersionBusy}
-                      title="แก้ไขชื่อ / จัดการเวอร์ชันนี้"
-                      aria-label="แก้ไขชื่อเวอร์ชัน"
-                      className="w-9 h-9 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                    </button>
-                  )}
-
-                  {activeVersion && !activeVersion.is_live && (
-                    <button
-                      type="button"
-                      onClick={() => handlePublishVersion(activeVersion)}
-                      disabled={isVersionBusy}
-                      title="เผยแพร่เวอร์ชันฉบับร่างนี้เป็นแผนที่ใช้งานจริง (Publish LIVE)"
-                      className="h-9 px-2.5 rounded-xl bg-[#047857] hover:bg-emerald-800 text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs shrink-0 cursor-pointer transition-colors"
-                    >
-                      <UploadCloud className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">เผยแพร่เป็น LIVE</span>
-                    </button>
-                  )}
-
-                  {/* Manual Save & Revert Controls (Draft only; hidden in LIVE Read-Only mode) */}
-                  {!isReadOnly && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => void handleSave3DOverrides({ silent: false })}
-                        disabled={isSaving3D || !hasUnsaved3D}
-                        title={
-                          hasUnsaved3D
-                            ? "มีการแก้ไขที่ยังไม่บันทึก — คลิกเพื่อบันทึกทันที (Ctrl+S)"
-                            : "บันทึกข้อมูลล่าสุดเรียบร้อยแล้ว"
-                        }
-                        aria-label="บันทึกแผนที่ 3D"
-                        className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all ${isSaving3D
-                          ? "bg-sky-600 border-sky-600 text-white shadow-xs cursor-wait"
-                          : hasUnsaved3D
-                            ? "bg-teal-600 hover:bg-teal-700 border-teal-700 text-white shadow-sm ring-2 ring-teal-500/30 cursor-pointer"
-                            : "bg-slate-50 border-slate-200 text-slate-400 cursor-default"
-                          }`}
-                      >
-                        {isSaving3D ? (
-                          <>
-                            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                            <span>กำลังบันทึก...</span>
-                          </>
-                        ) : hasUnsaved3D ? (
-                          <>
-                            <span className="w-2 h-2 rounded-full bg-amber-300 shrink-0" />
-                            <Save className="w-3.5 h-3.5 shrink-0" />
-                            <span>บันทึก</span>
-                          </>
-                        ) : (
-                          <>
-                            <Check className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
-                            <span className="text-slate-500">บันทึกแล้ว</span>
-                          </>
-                        )}
-                      </button>
-
-                      {hasUnsaved3D && !isSaving3D && (
-                        <button
-                          type="button"
-                          onClick={handleRevert3DToLastSaved}
-                          title="คืนค่าเดิมทั้งหมดกลับไปยังจุดที่บันทึกล่าสุดบนเซิร์ฟเวอร์"
-                          aria-label="คืนค่าเดิม"
-                          className="h-9 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 text-slate-600 hover:text-rose-700 text-xs font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5 shrink-0" />
-                          <span className="hidden lg:inline">คืนค่าเดิม</span>
-                        </button>
-                      )}
-                    </>
-                  )}
-                </div>
-
-                <div className="h-5 w-px bg-slate-200 shrink-0" />
-
-                {/* Center: Unified Select & Inspect Tool + Editing Mode Icon Strip */}
-                <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => handleModeChange("select")}
-                    title="เลือก / แก้ไขวัตถุและอาคาร 3D ทั้งหมด (V)"
-                    aria-label="เลือก / แก้ไขวัตถุและอาคาร 3D ทั้งหมด (V)"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "select" && !isDrawingWalkway && !clickToPlace3D && placingElementKind === null
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <MousePointer2 className="w-4 h-4 shrink-0" />
-                    {mode === "select" && !isDrawingWalkway && !clickToPlace3D && placingElementKind === null && (
-                      <span className="hidden xl:inline">{modeLabel.select}</span>
-                    )}
-                  </button>
-
-                  {!isReadOnly && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => handleModeChange("add_node")}
-                        title="1. เพิ่ม/แก้ไขตึกและจุด"
-                        aria-label="1. เพิ่ม/แก้ไขตึกและจุด"
-                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "add_node"
-                          ? "bg-[#0F766E] text-white shadow-xs"
-                          : "text-slate-600 hover:bg-slate-100"
-                          }`}
-                      >
-                        <Plus className="w-4 h-4 shrink-0" />
-                        {mode === "add_node" && (
-                          <span className="hidden xl:inline">{modeLabel.add_node}</span>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleModeChange("draw_path")}
-                        title="วาดเส้นทางอิสระ (คลิกต่อเนื่องแล้วบันทึก)"
-                        aria-label="วาดเส้นทางอิสระ"
-                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "draw_path"
-                          ? "bg-orange-500 text-white shadow-xs"
-                          : "text-slate-600 hover:bg-slate-100"
-                          }`}
-                      >
-                        <PenTool className="w-4 h-4 shrink-0" />
-                        {mode === "draw_path" && (
-                          <span className="hidden xl:inline">{modeLabel.draw_path}</span>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleModeChange("connect_edge")}
-                        title="2. เชื่อมเส้นทาง"
-                        aria-label="2. เชื่อมเส้นทาง"
-                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "connect_edge"
-                          ? "bg-[#0F766E] text-white shadow-xs"
-                          : "text-slate-600 hover:bg-slate-100"
-                          }`}
-                      >
-                        <GitBranch className="w-4 h-4 shrink-0" />
-                        {mode === "connect_edge" && (
-                          <span className="hidden xl:inline">
-                            {modeLabel.connect_edge}
-                          </span>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleModeChange("toggle_edge")}
-                        title="3. เปิด/ปิด และแก้ไขคุณสมบัติเส้นทาง"
-                        aria-label="3. เปิด/ปิดเส้นทาง"
-                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "toggle_edge"
-                          ? "bg-[#1D4ED8] text-white shadow-xs"
-                          : "text-slate-600 hover:bg-slate-100"
-                          }`}
-                      >
-                        <ToggleLeft className="w-4 h-4 shrink-0" />
-                        {mode === "toggle_edge" && (
-                          <span className="hidden xl:inline">{modeLabel.toggle_edge}</span>
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => handleModeChange("delete")}
-                        title="4. ลบจุด / เส้นเชื่อม"
-                        aria-label="4. ลบจุด / เส้นเชื่อม"
-                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "delete"
-                          ? "bg-[#BE123C] text-white shadow-xs"
-                          : "text-slate-600 hover:bg-slate-100"
-                          }`}
-                      >
-                        <Trash2 className="w-4 h-4 shrink-0" />
-                        {mode === "delete" && (
-                          <span className="hidden xl:inline">{modeLabel.delete}</span>
-                        )}
-                      </button>
-                    </>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => setShowSurveys((prev) => !prev)}
-                    title={`5. แสดง Survey Tracks (${surveys.length})`}
-                    aria-label="5. แสดง Survey Tracks"
-                    className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${showSurveys
-                      ? "bg-orange-500 text-white shadow-xs"
-                      : "text-slate-600 hover:bg-slate-100"
-                      }`}
-                  >
-                    <Route className="w-4 h-4 shrink-0" />
-                    {showSurveys && (
-                      <span className="hidden xl:inline">
-                        Survey ({surveys.length})
-                      </span>
-                    )}
-                  </button>
-
-                  {!isReadOnly && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleToggleDrawCoveredWalkway}
-                        title="วาดเส้นทางเดินมีหลังคา (W)"
-                        aria-label="วาดเส้นทางเดินมีหลังคา"
-                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${isDrawingWalkway
-                          ? "bg-orange-600 text-white shadow-xs"
-                          : "text-orange-700 hover:bg-orange-50"
-                          }`}
-                      >
-                        <span className="relative inline-flex items-center shrink-0">
-                          <Footprints className="w-4 h-4" />
-                          <Umbrella className="w-2.5 h-2.5 -ml-1 -mt-2" />
-                        </span>
-                        <span className="hidden xl:inline">วาดเส้นทางเดินมีหลังคา</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          if (mode === "customize_3d") {
-                            setPanel3DCollapsed((prev) => !prev);
-                          } else {
-                            handleModeChange("customize_3d");
-                          }
-                        }}
-                        title="ปรับแต่งและวางโมเดล 3D"
-                        aria-label="โมเดล 3D"
-                        className={`h-9 px-2.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${mode === "customize_3d"
-                          ? "bg-sky-600 text-white shadow-xs"
-                          : "text-slate-600 hover:bg-slate-100"
-                          }`}
-                      >
-                        <Box className="w-4 h-4 shrink-0" />
-                        {mode === "customize_3d" && (
-                          <span className="hidden xl:inline">
-                            {modeLabel.customize_3d}
-                            {hasUnsaved3D ? " *" : ""}
-                          </span>
-                        )}
-                      </button>
-                    </>
-                  )}
-
-                  <div className="h-5 w-px bg-slate-200 shrink-0" />
-
-                  {/* Right: Preview Link + Undo / Redo / Shortcuts / Info */}
-                  {activeVersion && (
-                    <a
-                      href={`/?preview_version_id=${activeVersion.id}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title="ดูตัวอย่างหน้าผู้ใช้สำหรับเวอร์ชันนี้ (Preview)"
-                      aria-label="ดูตัวอย่างหน้าผู้ใช้"
-                      className="w-9 h-9 rounded-xl border border-slate-200 bg-white hover:bg-sky-50 hover:border-sky-300 text-slate-600 hover:text-sky-700 flex items-center justify-center shrink-0 transition-colors"
-                    >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
-                  )}
-                  {!isReadOnly && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={handleGlobalUndo}
-                        disabled={
-                          isUndoingMap ||
-                          (draftPathPoints.length === 0 &&
-                            undoStack.length === 0 &&
-                            mapUndoStack.length === 0)
-                        }
-                        title="ย้อนกลับ (Ctrl+Z)"
-                        aria-label="ย้อนกลับ"
-                        className="w-9 h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-35 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
-                      >
-                        {isUndoingMap ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <Undo2 className="w-4 h-4" />
-                        )}
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={handleRedo3D}
-                        disabled={redoStack.length === 0}
-                        title="ทำซ้ำ (Ctrl+Y / Ctrl+Shift+Z)"
-                        aria-label="ทำซ้ำ"
-                        className="w-9 h-9 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-35 text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
-                      >
-                        <Redo2 className="w-4 h-4" />
-                      </button>
-                    </>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() => setShortcutsHelpOpen((prev) => !prev)}
-                    title="คีย์ลัดทั้งหมด (?)"
-                    aria-label="คีย์ลัดทั้งหมด"
-                    className={`w-9 h-9 rounded-xl border text-xs font-bold flex items-center justify-center transition-colors cursor-pointer ${shortcutsHelpOpen
-                      ? "bg-[#0F766E] border-[#0F766E] text-white"
-                      : "border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
-                      }`}
-                  >
-                    <Keyboard className="w-4 h-4" />
-                  </button>
-
-                  <button
-                    type="button"
-                    onClick={() => setModeInfoOpen((prev) => !prev)}
-                    title="วิธีใช้งาน"
-                    aria-label="วิธีใช้งาน"
-                    aria-expanded={modeInfoOpen}
-                    className={`w-9 h-9 rounded-xl border text-xs font-bold flex items-center justify-center transition-colors cursor-pointer ${modeInfoOpen
-                      ? "bg-[#0F766E] border-[#0F766E] text-white"
-                      : "border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
-                      }`}
-                  >
-                    <Info className="w-4 h-4" />
-                  </button>
-                </div>
-
-                <div className="h-5 w-px bg-slate-200 shrink-0" />
-
-                {/* Right: Fullscreen / Hide Left Admin Sidebar */}
-                <button
-                  type="button"
-                  onClick={handleToggleFullscreen}
-                  title={sidebarHidden ? "แสดงเมนู" : "เต็มจอ"}
-                  aria-label={sidebarHidden ? "แสดงเมนู" : "เต็มจอ"}
-                  className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer ${sidebarHidden
-                    ? "bg-[#0F766E] border-[#0F766E] text-white"
-                    : "border-slate-200 bg-white hover:bg-slate-100 text-slate-700"
-                    }`}
-                >
-                  {sidebarHidden ? (
-                    <Minimize2 className="w-4 h-4" />
-                  ) : (
-                    <Maximize2 className="w-4 h-4" />
-                  )}
-                  <span className="hidden 2xl:inline">
-                    {sidebarHidden ? "แสดงเมนู" : "เต็มจอ"}
-                  </span>
-                </button>
-              </div>
-
-              {canScrollTopRight && (
-                <button
-                  type="button"
-                  onClick={() => scrollTopBarBy(240)}
-                  aria-label="เลื่อนแถบเครื่องมือไปทางขวา"
-                  className="hidden md:flex shrink-0 w-7 self-stretch bg-white hover:bg-slate-100 border-l border-slate-200 text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
-                >
-                  <ChevronRight className="w-4 h-4" />
-                </button>
-              )}
-            </div>
+          <MapEditorToolbar
+            versions={versions}
+            activeVersion={activeVersion}
+            activeVersionId={activeVersionId}
+            isReadOnly={isReadOnly}
+            isVersionBusy={isVersionBusy}
+            graphHealthIssueCount={graphHealthIssueCount}
+            hasUnsaved3D={hasUnsaved3D}
+            isSaving3D={isSaving3D}
+            onSwitchVersion={(id) => void handleSwitchVersion(id)}
+            onOpenCloneModal={handleOpenCloneModal}
+            onOpenEditVersionModal={() => {
+              if (!activeVersion) return;
+              setEditVersionModal({
+                id: activeVersion.id,
+                name: activeVersion.name,
+                description: activeVersion.description || "",
+                is_live: activeVersion.is_live,
+              });
+            }}
+            onOpenGraphHealth={() => setGraphHealthOpen(true)}
+            onPublishVersion={(v) => void handlePublishVersion(v)}
+            onSave3D={() => void handleSave3DOverrides({ silent: false })}
+            onRevert3D={handleRevert3DToLastSaved}
+            mode={mode}
+            isDrawingWalkway={isDrawingWalkway}
+            isPlacingDBBuilding={isPlacingDBBuilding}
+            clickToPlace3D={clickToPlace3D}
+            placingElementKind={placingElementKind}
+            placingArrivalBuilding={placingArrivalBuilding}
+            panel3DCollapsed={panel3DCollapsed}
+            onModeChange={handleModeChange}
+            onTogglePlaceDBBuilding={() => {
+              if (isPlacingDBBuilding) {
+                setIsPlacingDBBuilding(false);
+                setPlaceBuildingModalCoord(null);
+                setMode("select");
+                return;
+              }
+              clearAllGraphTools();
+              clearAllPlacementTools();
+              setMapViewMode("3d");
+              setShowSurveys(false);
+              setMode("customize_3d");
+              setIsPlacingDBBuilding(true);
+            }}
+            onToggleDrawCoveredWalkway={handleToggleDrawCoveredWalkway}
+            onActivateFreeformBlock3D={() =>
+              activate3DPlacementTool({
+                type: "block3d",
+                buildingNodeId: null,
+                openPicker: false,
+              })
+            }
+            onToggle3DPanel={() => {
+              setPanel3DCollapsed((prev) => {
+                const next = !prev;
+                if (!next) setPanel3DForcedOpen(true);
+                return next;
+              });
+            }}
+            onCancelPlacingArrival={() => setPlacingArrivalBuilding(null)}
+            nodes={nodes}
+            draftPathPointsCount={draftPathPoints.length}
+            canSaveDraftPath={canSaveDraftPath}
+            isSingleNewDraftPoint={isSingleNewDraftPoint}
+            isSavingDraftPath={isSavingDraftPath}
+            selectedSourceNodeId={selectedSourceNodeId}
+            edgeInstruction={edgeInstruction}
+            edgeWheelchair={edgeWheelchair}
+            edgeCovered={edgeCovered}
+            edgeIndoor={edgeIndoor}
+            draftPathArrivalBuildingId={draftPathArrivalBuildingId}
+            onEdgeInstructionChange={setEdgeInstruction}
+            onEdgeWheelchairChange={setEdgeWheelchair}
+            onEdgeCoveredChange={setEdgeCovered}
+            onEdgeIndoorChange={setEdgeIndoor}
+            onDraftPathArrivalBuildingIdChange={setDraftPathArrivalBuildingId}
+            onUndoDraftPoint={() =>
+              setDraftPathPoints((prev) => prev.slice(0, -1))
+            }
+            onClearDraftPoints={() => setDraftPathPoints([])}
+            onSaveDraftPath={() => void handleSaveDraftPath()}
+            showSurveys={showSurveys}
+            surveyCount={surveys.length}
+            onToggleSurveys={() => setShowSurveys((prev) => !prev)}
+            canUndo={
+              draftPathPoints.length > 0 ||
+              undoStack.length > 0 ||
+              mapUndoStack.length > 0
+            }
+            isUndoingMap={isUndoingMap}
+            canRedo={redoStack.length > 0}
+            onUndo={handleGlobalUndo}
+            onRedo={handleRedo3D}
+            shortcutsHelpOpen={shortcutsHelpOpen}
+            onToggleShortcutsHelp={() =>
+              setShortcutsHelpOpen((prev) => !prev)
+            }
+            modeInfoOpen={modeInfoOpen}
+            onToggleModeInfo={() => setModeInfoOpen((prev) => !prev)}
+            sidebarHidden={sidebarHidden}
+            onToggleFullscreen={handleToggleFullscreen}
+            topBarRef={topBarRef}
+            canScrollTopLeft={canScrollTopLeft}
+            canScrollTopRight={canScrollTopRight}
+            onTopBarScroll={updateTopBarScrollState}
+            onScrollTopBarBy={scrollTopBarBy}
+          />
 
             {/* LIVE Version Status Bar — Read-Only Lock or Active Live-Editing Warning */}
             {isReadOnly && activeVersion && !liveWarningDismissed && (
@@ -3943,6 +4153,38 @@ export default function AdminMapPage() {
                   className="text-xs font-medium text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
                 >
                   ล็อกกลับ
+                </button>
+              </div>
+            )}
+
+            {/* Optimistic Lock Conflict Banner (409 Conflict when another admin saved newer 3D changes) */}
+            {map3DConflictMessage && (
+              <div
+                role="alert"
+                className="pointer-events-auto self-start max-w-xl bg-white/98 border border-rose-300 shadow-md rounded-xl py-2 px-3 inline-flex flex-wrap items-center gap-2.5 text-xs text-slate-800"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+                <span className="font-medium leading-snug">
+                  {map3DConflictMessage}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (activeVersionId) {
+                      void loadVersionData(activeVersionId);
+                    }
+                  }}
+                  className="h-7 px-2.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+                >
+                  <span>โหลดข้อมูลล่าสุด</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMap3DConflictMessage(null)}
+                  aria-label="ปิดการแจ้งเตือน"
+                  className="w-6 h-6 rounded-md hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
                 </button>
               </div>
             )}
@@ -4033,435 +4275,169 @@ export default function AdminMapPage() {
               </div>
             )}
 
-            {/* Floating Freeform Draw Path Bar */}
-            {mode === "draw_path" && (
-              <div className="pointer-events-auto self-start bg-white/95 backdrop-blur border border-orange-200 shadow-md rounded-xl px-3 py-2 flex flex-wrap items-center gap-2.5">
-                <span className="text-xs font-bold text-orange-600 inline-flex items-center gap-1.5">
-                  <PenTool className="w-3.5 h-3.5" />
-                  <span>
-                    วาดเส้นอิสระ ({draftPathPoints.length} จุด)
-                  </span>
-                </span>
-                <input
-                  type="text"
-                  value={edgeInstruction}
-                  onChange={(e) => setEdgeInstruction(e.target.value)}
-                  placeholder="คำอธิบายทางเดิน (ไม่บังคับ)"
-                  className="h-8 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-[#0F172A] w-40 focus:outline-none focus:border-orange-500"
-                />
-                <label className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={edgeWheelchair}
-                    onChange={(e) => setEdgeWheelchair(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-[#0F766E]"
-                  />
-                  <Accessibility className="w-3.5 h-3.5 text-[#0F766E]" />
-                  <span>รถเข็น</span>
-                </label>
-                <label className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={edgeCovered}
-                    onChange={(e) => setEdgeCovered(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-sky-600"
-                  />
-                  <Umbrella className="w-3.5 h-3.5 text-sky-600" />
-                  <span>มีหลังคา</span>
-                </label>
-                <label className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={edgeIndoor}
-                    onChange={(e) => setEdgeIndoor(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-violet-600"
-                  />
-                  <Building2 className="w-3.5 h-3.5 text-violet-600" />
-                  <span>ทะลุอาคาร</span>
-                </label>
-
-                <div className="flex items-center gap-1.5 ml-auto">
-                  <button
-                    type="button"
-                    disabled={draftPathPoints.length === 0 || isSavingDraftPath}
-                    onClick={() =>
-                      setDraftPathPoints((prev) => prev.slice(0, -1))
-                    }
-                    className="h-8 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 text-xs font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
-                  >
-                    <Undo2 className="w-3.5 h-3.5" />
-                    <span>ย้อน 1 จุด</span>
-                  </button>
-                  <button
-                    type="button"
-                    disabled={draftPathPoints.length === 0 || isSavingDraftPath}
-                    onClick={() => setDraftPathPoints([])}
-                    className="h-8 px-2.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-xs font-bold text-[#BE123C] cursor-pointer"
-                  >
-                    ล้าง
-                  </button>
-                  <button
-                    type="button"
-                    disabled={draftPathPoints.length < 2 || isSavingDraftPath}
-                    onClick={handleSaveDraftPath}
-                    className="h-8 px-3 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                  >
-                    {isSavingDraftPath ? (
-                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    ) : (
-                      <Save className="w-3.5 h-3.5" />
-                    )}
-                    <span>บันทึกเส้นทาง</span>
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Compact Floating Options Bar for Mode 2 (Connect Edge) */}
-            {mode === "connect_edge" && (
-              <div className="pointer-events-auto self-start bg-white/95 backdrop-blur border border-slate-200 shadow-md rounded-xl px-3 py-2 flex flex-wrap items-center gap-3">
-                <span className="text-xs font-bold text-[#0F766E]">
-                  {selectedSourceNodeId
-                    ? `ต้นทาง #${selectedSourceNodeId} → คลิกจุดปลายทาง`
-                    : "คลิกจุดที่ 1 → จุดที่ 2"}
-                </span>
-                <input
-                  type="text"
-                  value={edgeInstruction}
-                  onChange={(e) => setEdgeInstruction(e.target.value)}
-                  placeholder="คำอธิบายทางเดิน (ไม่บังคับ)"
-                  className="h-8 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-[#0F172A] w-44 focus:outline-none focus:border-[#0F766E]"
-                />
-                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={edgeWheelchair}
-                    onChange={(e) => setEdgeWheelchair(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-[#0F766E]"
-                  />
-                  <Accessibility className="w-3.5 h-3.5 text-[#0F766E]" />
-                  <span>รถเข็น</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={edgeCovered}
-                    onChange={(e) => setEdgeCovered(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-sky-600"
-                  />
-                  <Umbrella className="w-3.5 h-3.5 text-sky-600" />
-                  <span>มีหลังคา</span>
-                </label>
-                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={edgeIndoor}
-                    onChange={(e) => setEdgeIndoor(e.target.checked)}
-                    className="w-3.5 h-3.5 accent-violet-600"
-                  />
-                  <Building2 className="w-3.5 h-3.5 text-violet-600" />
-                  <span>ทะลุอาคาร</span>
-                </label>
-              </div>
-            )}
-          </div>
-
-          {/* Re-open button when 3D Studio panel is closed (available in both Select and 3D Studio modes) */}
-          {
-            mapViewMode === "3d" &&
-            (mode === "select" || mode === "customize_3d") &&
-            !(
-              (mode === "customize_3d" ||
-                panel3DForcedOpen ||
-                selected3D !== null ||
-                selectedElement !== null) &&
-              !panel3DCollapsed
-            ) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPanel3DCollapsed(false);
-                  setPanel3DForcedOpen(true);
-                }}
-                className="absolute bottom-4 right-3 z-[430] h-10 px-3.5 rounded-xl bg-sky-600 hover:bg-sky-700 text-white text-xs font-bold shadow-lg inline-flex items-center gap-2 cursor-pointer"
-              >
-                <SlidersHorizontal className="w-4 h-4" />
-                <span>เปิดแผง 3D Studio{hasUnsaved3D ? " *" : ""}</span>
-              </button>
-            )
-          }
-
-          {/* Floating Freeform Draw Path Bar */}
-          {mode === "draw_path" && (
-            <div className="pointer-events-auto self-start bg-white/95 backdrop-blur border border-orange-200 shadow-md rounded-xl px-3 py-2 flex flex-wrap items-center gap-2.5">
-              <span className="text-xs font-bold text-orange-600 inline-flex items-center gap-1.5">
-                <PenTool className="w-3.5 h-3.5" />
-                <span>
-                  วาดเส้นอิสระ ({draftPathPoints.length} จุด)
-                </span>
-              </span>
-              <input
-                type="text"
-                value={edgeInstruction}
-                onChange={(e) => setEdgeInstruction(e.target.value)}
-                placeholder="คำอธิบายทางเดิน (ไม่บังคับ)"
-                className="h-8 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-[#0F172A] w-40 focus:outline-none focus:border-orange-500"
-              />
-              <label className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={edgeWheelchair}
-                  onChange={(e) => setEdgeWheelchair(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-[#0F766E]"
-                />
-                <Accessibility className="w-3.5 h-3.5 text-[#0F766E]" />
-                <span>รถเข็น</span>
-              </label>
-              <label className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={edgeCovered}
-                  onChange={(e) => setEdgeCovered(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-sky-600"
-                />
-                <Umbrella className="w-3.5 h-3.5 text-sky-600" />
-                <span>มีหลังคา</span>
-              </label>
-              <label className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={edgeIndoor}
-                  onChange={(e) => setEdgeIndoor(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-violet-600"
-                />
-                <Building2 className="w-3.5 h-3.5 text-violet-600" />
-                <span>ทะลุอาคาร</span>
-              </label>
-
-              <div className="flex items-center gap-1.5 ml-auto">
-                <button
-                  type="button"
-                  disabled={draftPathPoints.length === 0 || isSavingDraftPath}
-                  onClick={() =>
-                    setDraftPathPoints((prev) => prev.slice(0, -1))
-                  }
-                  className="h-8 px-2.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 disabled:opacity-40 text-xs font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
-                >
-                  <Undo2 className="w-3.5 h-3.5" />
-                  <span>ย้อน 1 จุด</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={draftPathPoints.length === 0 || isSavingDraftPath}
-                  onClick={() => setDraftPathPoints([])}
-                  className="h-8 px-2.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-xs font-bold text-[#BE123C] cursor-pointer"
-                >
-                  ล้าง
-                </button>
-                <button
-                  type="button"
-                  disabled={draftPathPoints.length < 2 || isSavingDraftPath}
-                  onClick={handleSaveDraftPath}
-                  className="h-8 px-3 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-50 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
-                >
-                  {isSavingDraftPath ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Save className="w-3.5 h-3.5" />
-                  )}
-                  <span>บันทึกเส้นทาง</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Compact Floating Options Bar for Mode 2 (Connect Edge) */}
-          {mode === "connect_edge" && (
-            <div className="pointer-events-auto self-start bg-white/95 backdrop-blur border border-slate-200 shadow-md rounded-xl px-3 py-2 flex flex-wrap items-center gap-3">
-              <span className="text-xs font-bold text-[#0F766E]">
-                {selectedSourceNodeId
-                  ? `ต้นทาง #${selectedSourceNodeId} → คลิกจุดปลายทาง`
-                  : "คลิกจุดที่ 1 → จุดที่ 2"}
-              </span>
-              <input
-                type="text"
-                value={edgeInstruction}
-                onChange={(e) => setEdgeInstruction(e.target.value)}
-                placeholder="คำอธิบายทางเดิน (ไม่บังคับ)"
-                className="h-8 px-2.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-[#0F172A] w-44 focus:outline-none focus:border-[#0F766E]"
-              />
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={edgeWheelchair}
-                  onChange={(e) => setEdgeWheelchair(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-[#0F766E]"
-                />
-                <Accessibility className="w-3.5 h-3.5 text-[#0F766E]" />
-                <span>รถเข็น</span>
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={edgeCovered}
-                  onChange={(e) => setEdgeCovered(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-sky-600"
-                />
-                <Umbrella className="w-3.5 h-3.5 text-sky-600" />
-                <span>มีหลังคา</span>
-              </label>
-              <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-700 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={edgeIndoor}
-                  onChange={(e) => setEdgeIndoor(e.target.checked)}
-                  className="w-3.5 h-3.5 accent-violet-600"
-                />
-                <Building2 className="w-3.5 h-3.5 text-violet-600" />
-                <span>ทะลุอาคาร</span>
-              </label>
-            </div>
-          )}
         </div>
+
+        {/* Re-open button when 3D Studio panel is closed (available in both Select and 3D Studio modes) */}
+        {mapViewMode === "3d" &&
+          (mode === "select" || mode === "customize_3d") &&
+          !(
+            (mode === "customize_3d" ||
+              panel3DForcedOpen ||
+              selected3D !== null ||
+              selectedElement !== null) &&
+            !panel3DCollapsed
+          ) && (
+            <button
+              type="button"
+              onClick={() => {
+                setPanel3DCollapsed(false);
+                setPanel3DForcedOpen(true);
+              }}
+              className="absolute bottom-4 right-3 z-[430] h-10 px-3.5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold shadow-lg inline-flex items-center gap-2 cursor-pointer"
+            >
+              <SlidersHorizontal className="w-4 h-4" />
+              <span>เปิดแผง 3D Studio{hasUnsaved3D ? " *" : ""}</span>
+            </button>
+          )}
 
       </div>{/* End Left/Main Map Canvas Flex Child */}
 
       {/* ==================== ADOBE-STYLE VERTICAL TOOL RAIL (Creation Tools + Shortcuts) ==================== */}
       <div className="w-12 shrink-0 h-full bg-white border-l border-slate-200 flex flex-col items-center py-2.5 gap-1.5 z-[430] shadow-xs overflow-y-auto no-scrollbar">
-          <button
-            type="button"
-            onClick={() => {
-              if (mapViewMode !== "3d") {
-                setMapViewMode("3d");
-                setPanel3DCollapsed(false);
-                setPanel3DForcedOpen(true);
-                return;
+        <button
+          type="button"
+          onClick={() => {
+            if (mapViewMode !== "3d") {
+              setMapViewMode("3d");
+              setPanel3DCollapsed(false);
+              setPanel3DForcedOpen(true);
+              return;
+            }
+            if (isDockedInspectorOpen) {
+              setPanel3DCollapsed(true);
+              setPanel3DForcedOpen(false);
+            } else {
+              setPanel3DCollapsed(false);
+              setPanel3DForcedOpen(true);
+            }
+          }}
+          title={
+            isDockedInspectorOpen
+              ? "พับแผง Inspector (Tab)"
+              : "เปิดแผง 3D Studio Inspector (Tab)"
+          }
+          aria-label="ซ่อนหรือแสดงแผง 3D Studio"
+          className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${isDockedInspectorOpen
+            ? "bg-[#0F766E] border-[#0F766E] text-white shadow-xs"
+            : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-teal-50 hover:text-[#0F766E]"
+            }`}
+        >
+          {isDockedInspectorOpen ? (
+            <PanelRightClose className="w-4 h-4" />
+          ) : (
+            <PanelRightOpen className="w-4 h-4" />
+          )}
+        </button>
+
+        <div className="w-6 h-px bg-slate-200 my-0.5 shrink-0" />
+
+        {/* Add 3D Block (B) */}
+        <button
+          type="button"
+          disabled={isReadOnly}
+          onClick={handleActivateBlock3DPicker}
+          title={
+            isReadOnly
+              ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
+              : "เพิ่มบล็อกอาคาร 3D (B)"
+          }
+          aria-label="เพิ่มบล็อกอาคาร 3D"
+          className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${clickToPlace3D || placePickerOpen
+            ? "bg-sky-600 border-sky-700 text-white shadow-xs"
+            : "bg-teal-50 border-teal-200 text-[#0F766E] hover:bg-teal-100"
+            }`}
+        >
+          <Box className="w-4 h-4" />
+        </button>
+
+        {/* Campus Element Creation Tools */}
+        {ELEMENT_PALETTE.map((item) => {
+          const Icon = item.icon;
+          const active = placingElementKind === item.kind;
+          return (
+            <button
+              key={`rail-${item.kind}`}
+              type="button"
+              disabled={isReadOnly}
+              onClick={() => handleActivatePlacementElement(item.kind)}
+              title={
+                isReadOnly
+                  ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
+                  : `เพิ่ม${item.label}`
               }
-              if (isDockedInspectorOpen) {
-                setPanel3DCollapsed(true);
-                setPanel3DForcedOpen(false);
-              } else {
-                setPanel3DCollapsed(false);
-                setPanel3DForcedOpen(true);
-              }
-            }}
-            title={
-              isDockedInspectorOpen
-                ? "พับแผง Inspector (Tab)"
-                : "เปิดแผง 3D Studio Inspector (Tab)"
-            }
-            aria-label="ซ่อนหรือแสดงแผง 3D Studio"
-            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${isDockedInspectorOpen
-              ? "bg-[#0F766E] border-[#0F766E] text-white shadow-xs"
-              : "bg-slate-50 border-slate-200 text-slate-600 hover:bg-teal-50 hover:text-[#0F766E]"
-              }`}
-          >
-            {isDockedInspectorOpen ? (
-              <PanelRightClose className="w-4 h-4" />
-            ) : (
-              <PanelRightOpen className="w-4 h-4" />
-            )}
-          </button>
+              aria-label={`เพิ่ม${item.label}`}
+              className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${active
+                ? "bg-sky-600 border-sky-700 text-white shadow-xs"
+                : "bg-white border-slate-200 hover:bg-slate-50"
+                }`}
+            >
+              <Icon
+                className={`w-4 h-4 ${active ? "text-white" : item.accent}`}
+              />
+            </button>
+          );
+        })}
 
-          <div className="w-6 h-px bg-slate-200 my-0.5 shrink-0" />
+        <div className="w-6 h-px bg-slate-200 my-0.5 shrink-0" />
 
-          {/* Add 3D Block (B) */}
-          <button
-            type="button"
-            disabled={isReadOnly}
-            onClick={handleActivateBlock3DPicker}
-            title={
-              isReadOnly
-                ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
-                : "เพิ่มบล็อกอาคาร 3D (B)"
-            }
-            aria-label="เพิ่มบล็อกอาคาร 3D"
-            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${clickToPlace3D || placePickerOpen
-              ? "bg-sky-600 border-sky-700 text-white shadow-xs"
-              : "bg-teal-50 border-teal-200 text-[#0F766E] hover:bg-teal-100"
-              }`}
-          >
-            <Box className="w-4 h-4" />
-          </button>
+        {/* Polygon Vertex Editor (P) */}
+        <button
+          type="button"
+          onClick={handleToggleVertexEdit}
+          disabled={
+            isReadOnly ||
+            (!selected3D &&
+              !(
+                selectedElement &&
+                ["parking", "green", "water", "walkway", "tree"].includes(
+                  selectedElement.kind
+                )
+              ))
+          }
+          title={
+            isReadOnly
+              ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
+              : "ดัดจุดมุมรูปทรง Polygon (P)"
+          }
+          aria-label="ดัดจุดมุม Polygon"
+          className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${editVertices3D
+            ? "bg-sky-600 border-sky-700 text-white shadow-xs"
+            : "bg-white border-slate-200 text-slate-700 hover:bg-sky-50 hover:text-sky-700"
+            }`}
+        >
+          <Pentagon className="w-4 h-4" />
+        </button>
 
-          {/* Campus Element Creation Tools */}
-          {ELEMENT_PALETTE.map((item) => {
-            const Icon = item.icon;
-            const active = placingElementKind === item.kind;
-            return (
-              <button
-                key={`rail-${item.kind}`}
-                type="button"
-                disabled={isReadOnly}
-                onClick={() => handleActivatePlacementElement(item.kind)}
-                title={
-                  isReadOnly
-                    ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
-                    : `เพิ่ม${item.label}`
-                }
-                aria-label={`เพิ่ม${item.label}`}
-                className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${active
-                  ? "bg-sky-600 border-sky-700 text-white shadow-xs"
-                  : "bg-white border-slate-200 hover:bg-slate-50"
-                  }`}
-              >
-                <Icon
-                  className={`w-4 h-4 ${active ? "text-white" : item.accent}`}
-                />
-              </button>
-            );
-          })}
-
-          <div className="w-6 h-px bg-slate-200 my-0.5 shrink-0" />
-
-          {/* Polygon Vertex Editor (P) */}
-          <button
-            type="button"
-            onClick={handleToggleVertexEdit}
-            disabled={
-              isReadOnly ||
-              (!selected3D &&
-                !(
-                  selectedElement &&
-                  ["parking", "green", "water", "walkway", "tree"].includes(
-                    selectedElement.kind
-                  )
-                ))
-            }
-            title={
-              isReadOnly
-                ? "โหมดดูอย่างเดียว (LIVE) — กรุณาสร้างฉบับร่างเพื่อแก้ไข"
-                : "ดัดจุดมุมรูปทรง Polygon (P)"
-            }
-            aria-label="ดัดจุดมุม Polygon"
-            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 disabled:opacity-35 disabled:cursor-not-allowed ${editVertices3D
-              ? "bg-sky-600 border-sky-700 text-white shadow-xs"
-              : "bg-white border-slate-200 text-slate-700 hover:bg-sky-50 hover:text-sky-700"
-              }`}
-          >
-            <Pentagon className="w-4 h-4" />
-          </button>
-
-          {/* Quick Satellite Toggle (S) */}
-          <button
-            type="button"
-            onClick={() =>
-              setShowSatelliteUnderlay((prev) => {
-                const next = !prev;
-                if (next && buildingOpacity > 0.75) setBuildingOpacity(0.55);
-                else if (!next && buildingOpacity < 0.75) setBuildingOpacity(0.92);
-                return next;
-              })
-            }
-            title="เปิด/ปิด ภาพถ่ายดาวเทียม (S)"
-            aria-label="เปิดหรือปิดภาพถ่ายดาวเทียม"
-            className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${showSatelliteUnderlay
-              ? "bg-[#0F766E] border-[#0F766E] text-white shadow-xs"
-              : "bg-white border-slate-200 text-slate-600 hover:bg-teal-50 hover:text-[#0F766E]"
-              }`}
-          >
-            <Globe className="w-4 h-4" />
-          </button>
+        {/* Quick Satellite Toggle (S) */}
+        <button
+          type="button"
+          onClick={() =>
+            setShowSatelliteUnderlay((prev) => {
+              const next = !prev;
+              if (next && buildingOpacity > 0.75) setBuildingOpacity(0.55);
+              else if (!next && buildingOpacity < 0.75) setBuildingOpacity(0.92);
+              return next;
+            })
+          }
+          title="เปิด/ปิด ภาพถ่ายดาวเทียม (S)"
+          aria-label="เปิดหรือปิดภาพถ่ายดาวเทียม"
+          className={`w-9 h-9 rounded-xl border flex items-center justify-center transition-colors cursor-pointer shrink-0 ${showSatelliteUnderlay
+            ? "bg-[#0F766E] border-[#0F766E] text-white shadow-xs"
+            : "bg-white border-slate-200 text-slate-600 hover:bg-teal-50 hover:text-[#0F766E]"
+            }`}
+        >
+          <Globe className="w-4 h-4" />
+        </button>
       </div>
 
       {/* ==================== ADOBE-STYLE DOCKED RIGHT INSPECTOR PANEL (Resizable + Collapsible via Tab) ==================== */}
@@ -5176,7 +5152,7 @@ export default function AdminMapPage() {
                             updateSelected3DField(patch, undefined, true);
                             showToast(
                               "success",
-                              "ตั้งเป็นไม่มีข้อมูลแล้ว (พิมพ์ชื่อป้ายเองได้อิสระ)"
+                              `ผูกข้อมูลตึก "${building.name}" แล้ว (แสดงจุดกึ่งกลางสีเขียว)`
                             );
                           }}
                           onBuildingCreated={(created, categoryColor) => {
@@ -5198,47 +5174,270 @@ export default function AdminMapPage() {
                           }}
                         />
 
-                        <input
-                          type="text"
-                          value={selected3D.short_name ?? ""}
-                          onChange={(e) =>
-                            updateSelected3DField({
-                              short_name: e.target.value,
-                              name:
-                                e.target.value ||
-                                (selected3D.is_blank
-                                  ? "บล็อกเปล่า"
-                                  : selected3D.name),
-                            })
-                          }
-                          placeholder={
-                            selected3D.is_blank
-                              ? "ชื่อป้ายบนแผนที่ (เว้นว่างได้ถ้าไม่ต้องการแสดงชื่อ)"
-                              : "ชื่อป้ายแสดงบนแผนที่ (ซิงค์อัตโนมัติเมื่อผูกตึก)"
-                          }
-                          className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-sky-500"
-                        />
+                        {!selected3D.linked_node_id && (
+                          <input
+                            type="text"
+                            value={selected3D.short_name ?? ""}
+                            onChange={(e) =>
+                              updateSelected3DField({
+                                short_name: e.target.value,
+                                name:
+                                  e.target.value ||
+                                  (selected3D.is_blank
+                                    ? "บล็อกเปล่า"
+                                    : selected3D.name),
+                              })
+                            }
+                            placeholder="ชื่อป้ายแสดงบนแผนที่ (เว้นว่างได้)"
+                            className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-sky-500"
+                          />
+                        )}
 
-                        <input
-                          type="text"
-                          value={selected3D.short_name ?? ""}
-                          onChange={(e) =>
-                            updateSelected3DField({
-                              short_name: e.target.value,
-                              name:
-                                e.target.value ||
-                                (selected3D.is_blank
-                                  ? "บล็อกเปล่า"
-                                  : selected3D.name),
-                            })
-                          }
-                          placeholder={
-                            selected3D.is_blank
-                              ? "พิมพ์ชื่อป้ายอิสระ (เช่น ป้อมยาม, โรงจอดรถ) หรือเว้นว่าง"
-                              : "ชื่อป้ายแสดงบนแผนที่ (ซิงค์อัตโนมัติเมื่อผูกตึก)"
-                          }
-                          className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-sky-500"
-                        />
+                        {/* Building Active / Temporarily Closed Toggle + Orange Arrival Points Section */}
+                        {selected3D.linked_node_id ? (() => {
+                          const linkedBuilding = dbBuildings.find(
+                            (b) => b.id === selected3D.linked_node_id
+                          );
+                          const isBuildingActive = linkedBuilding?.is_active !== false;
+                          const buildingLabel =
+                            linkedBuilding?.name ||
+                            selected3D.name ||
+                            `อาคาร #${selected3D.linked_node_id}`;
+                          const linkedArrivals = nodes.filter(
+                            (n) =>
+                              !n.is_building &&
+                              n.node_type === "building_entrance" &&
+                              n.building_node_id === selected3D.linked_node_id
+                          );
+                          const isPlacingForThis =
+                            placingArrivalBuilding?.id === selected3D.linked_node_id;
+
+                          return (
+                            <div className="space-y-2.5">
+                              {/* Building Active / Disabled Toggle Card */}
+                              <div
+                                className={`rounded-xl border p-2.5 space-y-1.5 transition-colors ${
+                                  isBuildingActive
+                                    ? "border-teal-200 bg-teal-50/60"
+                                    : "border-amber-300 bg-amber-50/75"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-1.5 min-w-0">
+                                    <Power
+                                      className={`w-3.5 h-3.5 shrink-0 ${
+                                        isBuildingActive
+                                          ? "text-[#0F766E]"
+                                          : "text-amber-700"
+                                      }`}
+                                    />
+                                    <span className="text-[11px] font-bold text-[#0F172A] truncate">
+                                      เปิดใช้งานตึกนี้
+                                    </span>
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none shrink-0 ${
+                                        isBuildingActive
+                                          ? "bg-teal-100 text-[#0F766E]"
+                                          : "bg-slate-200 text-slate-700"
+                                      }`}
+                                    >
+                                      {isBuildingActive ? "เปิดใช้งาน" : "ปิดใช้งานชั่วคราว"}
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={isBuildingActive}
+                                    aria-label={`เปิดหรือปิดใช้งานตึก ${buildingLabel}`}
+                                    disabled={isReadOnly || isTogglingBuildingActive}
+                                    onClick={() =>
+                                      void handleToggleBuildingActive(
+                                        selected3D.linked_node_id!,
+                                        buildingLabel,
+                                        !isBuildingActive
+                                      )
+                                    }
+                                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border-2 border-transparent transition-colors cursor-pointer disabled:opacity-50 ${
+                                      isBuildingActive
+                                        ? "bg-[#0F766E]"
+                                        : "bg-slate-400"
+                                    }`}
+                                  >
+                                    <span
+                                      className={`pointer-events-none inline-block h-4.5 w-4.5 rounded-full bg-white shadow-sm transform transition-transform ${
+                                        isBuildingActive
+                                          ? "translate-x-5"
+                                          : "translate-x-0.5"
+                                      }`}
+                                    />
+                                  </button>
+                                </div>
+                                <p className="text-[10.5px] leading-snug text-slate-600">
+                                  หากปิดใช้งาน จุดหมายสีส้มและเส้นทางเข้าอาคารนี้จะถูกปิดชั่วคราว และจะกลับมาทันทีเมื่อเปิดใหม่
+                                </p>
+                              </div>
+
+                              {/* Orange Building Arrival / Destination Points Card */}
+                              <div
+                                className={`rounded-xl border p-2.5 space-y-2 ${
+                                  isBuildingActive
+                                    ? "border-orange-200 bg-orange-50/70"
+                                    : "border-slate-200 bg-slate-100/80"
+                                }`}
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <span
+                                    className={`text-[11px] font-bold inline-flex items-center gap-1.5 ${
+                                      isBuildingActive
+                                        ? "text-orange-900"
+                                        : "text-slate-600"
+                                    }`}
+                                  >
+                                    <span
+                                      className={`w-2.5 h-2.5 rounded-full border border-white inline-block shrink-0 ${
+                                        isBuildingActive
+                                          ? "bg-[#F97316] ring-1 ring-orange-400"
+                                          : "bg-slate-400"
+                                      }`}
+                                    />
+                                    จุดถึงอาคาร (สีส้ม)
+                                  </span>
+                                  <span
+                                    className={`text-[10px] font-semibold bg-white px-1.5 py-0.5 rounded-full border tabular-nums ${
+                                      isBuildingActive
+                                        ? "text-orange-700 border-orange-200"
+                                        : "text-slate-500 border-slate-200"
+                                    }`}
+                                  >
+                                    {linkedArrivals.length} จุด
+                                  </span>
+                                </div>
+
+                                {linkedArrivals.length > 0 ? (
+                                  <div className="space-y-1">
+                                    {linkedArrivals.map((arrNode) => {
+                                      const hasActiveEdge = edges.some(
+                                        (e) =>
+                                          e.is_active &&
+                                          (e.from_node === arrNode.id ||
+                                            e.to_node === arrNode.id)
+                                      );
+                                      const arrivalDisabled =
+                                        !isBuildingActive || arrNode.is_active === false;
+                                      return (
+                                        <div
+                                          key={arrNode.id}
+                                          className="flex items-center justify-between gap-1.5 rounded-lg bg-white border border-orange-200/80 px-2 py-1.5"
+                                        >
+                                          <div className="min-w-0">
+                                            <p className="text-[11px] font-semibold text-slate-800 truncate">
+                                              {arrNode.name || `จุดถึง #${arrNode.id}`}
+                                            </p>
+                                            <p
+                                              className={`text-[10px] font-medium ${
+                                                arrivalDisabled
+                                                  ? "text-slate-500"
+                                                  : hasActiveEdge
+                                                    ? "text-emerald-700"
+                                                    : "text-amber-700"
+                                              }`}
+                                            >
+                                              #{arrNode.id} ·{" "}
+                                              {arrivalDisabled
+                                                ? "ปิดใช้งานชั่วคราว (ตึกปิด)"
+                                                : hasActiveEdge
+                                                  ? "เชื่อมเส้นทางสีฟ้าแล้ว"
+                                                  : "ยังไม่เชื่อมเส้นทางสีฟ้า"}
+                                            </p>
+                                          </div>
+                                          <div className="flex items-center gap-1 shrink-0">
+                                          <button
+                                            type="button"
+                                            title="เลื่อนกล้องไปยังจุดถึงสีส้มนี้"
+                                            onClick={() =>
+                                              setMapFocusTarget({
+                                                lat: arrNode.lat,
+                                                lng: arrNode.lng,
+                                                seq: Date.now(),
+                                              })
+                                            }
+                                            className="w-6 h-6 rounded-md bg-orange-50 hover:bg-orange-100 text-orange-700 flex items-center justify-center cursor-pointer"
+                                          >
+                                            <Crosshair className="w-3 h-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            title="แก้ไขจุดถึงสีส้มนี้"
+                                            onClick={() =>
+                                              setNodeModal({
+                                                id: arrNode.id,
+                                                name: arrNode.name || "",
+                                                is_building: arrNode.is_building,
+                                                node_type:
+                                                  arrNode.node_type ||
+                                                  "building_entrance",
+                                                floor: arrNode.floor || "",
+                                                building_node_id:
+                                                  arrNode.building_node_id || 0,
+                                                keywords: arrNode.keywords || "",
+                                                indoor_guide:
+                                                  arrNode.indoor_guide || "",
+                                                image_url:
+                                                  arrNode.image_url || "",
+                                                lat: arrNode.lat,
+                                                lng: arrNode.lng,
+                                              })
+                                            }
+                                            className="w-6 h-6 rounded-md bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+                                          >
+                                            <Pencil className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              ) : (
+                                <p className="text-[11px] text-orange-800/80 leading-snug">
+                                  ยังไม่มีจุดถึงสีส้ม (ระบบจะนำทางไปยังจุดกลางตึกสีเขียวแทน)
+                                </p>
+                              )}
+
+                              <button
+                                type="button"
+                                disabled={isReadOnly}
+                                onClick={() => {
+                                  if (isPlacingForThis) {
+                                    setPlacingArrivalBuilding(null);
+                                  } else {
+                                    clearAllPlacementTools();
+                                    setPlacingArrivalBuilding({
+                                      id: selected3D.linked_node_id!,
+                                      name: buildingLabel,
+                                    });
+                                    showToast(
+                                      "success",
+                                      `คลิกบนแผนที่ตรงทางเข้าของ "${buildingLabel}" เพื่อวางจุดถึง (สีส้ม)`
+                                    );
+                                  }
+                                }}
+                                className={`w-full min-h-[34px] px-2.5 rounded-lg text-[11px] font-bold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                                  isPlacingForThis
+                                    ? "bg-orange-600 hover:bg-orange-700 text-white shadow-xs"
+                                    : "bg-white hover:bg-orange-100 border border-orange-300 text-orange-800"
+                                }`}
+                              >
+                                <MapPin className="w-3.5 h-3.5 shrink-0" />
+                                <span>
+                                  {isPlacingForThis
+                                    ? "กำลังวางจุดถึง (คลิกบนแผนที่ / กดเพื่อยกเลิก)"
+                                    : "วางจุดถึงอาคาร (สีส้ม)"}
+                                </span>
+                              </button>
+                              </div>
+                            </div>
+                          );
+                        })() : null}
 
                         {/* Quick Duplicate / Add Wing / Skybridge */}
                         <div className="grid grid-cols-3 gap-1.5 pt-1">
@@ -5500,11 +5699,10 @@ export default function AdminMapPage() {
                                         true
                                       )
                                     }
-                                    className={`h-6 rounded-md border text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
-                                      active
-                                        ? "bg-slate-900 border-slate-900 text-white"
-                                        : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
-                                    }`}
+                                    className={`h-6 rounded-md border text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${active
+                                      ? "bg-slate-900 border-slate-900 text-white"
+                                      : "bg-white border-slate-200 text-slate-600 hover:bg-slate-50"
+                                      }`}
                                   >
                                     {pct}%
                                   </button>
@@ -5527,11 +5725,10 @@ export default function AdminMapPage() {
                                 key={`nudge-${step}`}
                                 type="button"
                                 onClick={() => setNudgeStepM(step)}
-                                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${
-                                  nudgeStepM === step
-                                    ? "bg-white text-slate-900 shadow-2xs"
-                                    : "text-slate-600 hover:text-slate-900"
-                                }`}
+                                className={`px-2 py-0.5 rounded-md text-[11px] font-medium tabular-nums transition-colors cursor-pointer ${nudgeStepM === step
+                                  ? "bg-white text-slate-900 shadow-2xs"
+                                  : "text-slate-600 hover:text-slate-900"
+                                  }`}
                               >
                                 {step} ม.
                               </button>
@@ -5623,11 +5820,10 @@ export default function AdminMapPage() {
                             setClickToPlace3D(false);
                             setClickToMove3D((prev) => !prev);
                           }}
-                          className={`w-full h-8 px-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${
-                            clickToMove3D
-                              ? "bg-amber-500 border-amber-600 text-white"
-                              : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
-                          }`}
+                          className={`w-full h-8 px-2.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer ${clickToMove3D
+                            ? "bg-amber-500 border-amber-600 text-white"
+                            : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                            }`}
                         >
                           {clickToMove3D
                             ? "คลิกบนแผนที่เพื่อย้ายมาวางจุดนั้น..."
@@ -5715,14 +5911,14 @@ export default function AdminMapPage() {
       )
       }
 
-      {/* Floating Draw New Orange Walkway Bar */}
+      {/* Floating Draw New Covered Walkway 3D Bar (Teal Accent — distinct from Orange arrival points) */}
       {
         isDrawingWalkway && (
-          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-[460] rounded-2xl bg-white/98 backdrop-blur-md border border-orange-300 shadow-2xl px-4 py-2.5 flex items-center gap-2.5 flex-wrap max-w-[94vw]">
-            <div className="flex items-center gap-2 text-xs font-bold text-orange-800">
-              <Umbrella className="w-4 h-4 text-orange-600 shrink-0" />
+          <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-[460] rounded-2xl bg-white/98 backdrop-blur-md border border-teal-300 shadow-2xl px-4 py-2.5 flex items-center gap-2.5 flex-wrap max-w-[94vw]">
+            <div className="flex items-center gap-2 text-xs font-bold text-teal-800">
+              <Umbrella className="w-4 h-4 text-[#0F766E] shrink-0" />
               <span>
-                กำลังวาดเส้นส้ม ({draftWalkwayPoints.length} จุด) — คลิกบนแผนที่เพื่อวางแนว
+                กำลังวาดหลังคาทางเดิน 3D ({draftWalkwayPoints.length} จุด) — คลิกบนแผนที่เพื่อวางแนว
               </span>
             </div>
             <div className="flex items-center gap-1.5">
@@ -5738,10 +5934,10 @@ export default function AdminMapPage() {
                 type="button"
                 onClick={handleSaveDraftWalkway}
                 disabled={draftWalkwayPoints.length < 2}
-                className="h-8 px-3 rounded-xl bg-orange-600 hover:bg-orange-700 disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
+                className="h-8 px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-40 text-white text-xs font-bold inline-flex items-center gap-1 cursor-pointer"
               >
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>สร้างเส้นส้ม</span>
+                <span>สร้างหลังคา 3D</span>
               </button>
               <button
                 type="button"
@@ -6311,259 +6507,367 @@ export default function AdminMapPage() {
         )
       }
 
+      {/* Top-Bar "+ วางตึก 3D" Modal (Select DB Building or Quick-Create by Name) */}
+      {placeBuildingModalCoord && (
+        <PlaceBuildingModal
+          lat={placeBuildingModalCoord.lat}
+          lng={placeBuildingModalCoord.lng}
+          versionId={activeVersionId}
+          buildings={dbBuildings}
+          categories={categories}
+          placed3DNodeIds={placed3DNodeIds}
+          showToast={showToast}
+          onClose={() => {
+            setPlaceBuildingModalCoord(null);
+            setIsPlacingDBBuilding(false);
+            setMode("select");
+          }}
+          onPlaceExisting={(building) => {
+            handleAddBlock3D(
+              false,
+              placeBuildingModalCoord.lat,
+              placeBuildingModalCoord.lng,
+              false,
+              building
+            );
+            setPlaceBuildingModalCoord(null);
+            setIsPlacingDBBuilding(false);
+            setMode("select");
+          }}
+          onCreateAndPlace={(created) => {
+            setNodes((prev) => [...prev, created]);
+            handleAddBlock3D(
+              false,
+              placeBuildingModalCoord.lat,
+              placeBuildingModalCoord.lng,
+              false,
+              created
+            );
+            setPlaceBuildingModalCoord(null);
+            setIsPlacingDBBuilding(false);
+            setMode("select");
+          }}
+        />
+      )}
+
       {/* Add / Edit Node Modal */}
       {
         nodeModal && (
           <div className="fixed inset-0 z-[1100] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
-            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full max-h-[90dvh] overflow-y-auto">
-              <div className="px-5 py-4 border-b border-slate-200 flex items-center justify-between">
-                <h2 className="font-heading text-base font-bold text-[#0F172A]">
-                  {nodeModal.id
-                    ? `แก้ไขข้อมูลจุด #${nodeModal.id}`
-                    : "เพิ่มตึกหรือจุดแยกทางเดินใหม่"}
-                </h2>
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-lg w-full max-h-[90dvh] flex flex-col overflow-hidden">
+              {/* Sticky Header */}
+              <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between shrink-0 bg-white">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <span
+                    className={`w-3.5 h-3.5 rounded-full border-2 border-white shadow-xs shrink-0 ${
+                      nodeModal.is_building
+                        ? "bg-[#0F766E]"
+                        : nodeModal.node_type === "building_entrance"
+                          ? "bg-[#F97316] ring-1 ring-orange-400"
+                          : "bg-[#2563EB]"
+                    }`}
+                  />
+                  <div className="min-w-0">
+                    <h2 className="font-heading text-base font-bold text-[#0F172A] truncate">
+                      {nodeModal.id
+                        ? nodeModal.is_building
+                          ? `ข้อมูลอาคาร #${nodeModal.id}`
+                          : nodeModal.node_type === "building_entrance"
+                            ? `แก้ไขจุดหมาย #${nodeModal.id}`
+                            : `แก้ไขจุดเส้นทาง #${nodeModal.id}`
+                        : "เพิ่มจุดเส้นทางใหม่"}
+                    </h2>
+                  </div>
+                </div>
                 <button
                   type="button"
                   onClick={() => setNodeModal(null)}
-                  className="w-9 h-9 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
+                  aria-label="ปิดหน้าต่าง"
+                  className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
                 >
-                  <X className="w-5 h-5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <form onSubmit={handleSaveNode} className="p-5 space-y-4">
-                {/* Lat / Lng */}
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      Latitude
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      required
-                      value={nodeModal.lat}
-                      onChange={(e) =>
-                        setNodeModal((prev) =>
-                          prev ? { ...prev, lat: Number(e.target.value) } : null
-                        )
-                      }
-                      className="w-full min-h-[44px] px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-600 mb-1">
-                      Longitude
-                    </label>
-                    <input
-                      type="number"
-                      step="any"
-                      required
-                      value={nodeModal.lng}
-                      onChange={(e) =>
-                        setNodeModal((prev) =>
-                          prev ? { ...prev, lng: Number(e.target.value) } : null
-                        )
-                      }
-                      className="w-full min-h-[44px] px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:outline-none focus:border-[#0F766E]"
-                    />
-                  </div>
-                </div>
+              <form
+                onSubmit={handleSaveNode}
+                className="flex flex-col flex-1 min-h-0"
+              >
+                <div className="p-5 space-y-4 overflow-y-auto flex-1">
+                  {/* Green Building Center: Strictly Locked Indicator (No Blue/Orange Role Switcher) */}
+                  {nodeModal.is_building ? (
+                    <div className="flex items-center gap-2.5 px-3.5 py-2.5 rounded-xl bg-teal-50/80 border border-teal-200 text-xs font-semibold text-teal-900">
+                      <Lock className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
+                      <span>จุดกึ่งกลางอาคาร (ล็อกตำแหน่งตามบล็อก 3D)</span>
+                    </div>
+                  ) : (
+                    /* Blue / Orange Path Node: Prominent 1-Click 2-Color Role Switcher */
+                    <div className="space-y-3">
+                      <div>
+                        <div className="text-xs font-bold text-slate-600 mb-2">
+                          บทบาทของจุดบนเส้นทาง (คลิกสลับได้ทันที)
+                        </div>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          <button
+                            type="button"
+                            disabled={isSavingNode}
+                            onClick={() => void handleQuickSwitchPathNodeRole("blue")}
+                            className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                              nodeModal.node_type !== "building_entrance"
+                                ? "border-[#2563EB] bg-blue-50/80 shadow-xs"
+                                : "border-slate-200 bg-white hover:bg-slate-50"
+                            }`}
+                          >
+                            <span className="w-3.5 h-3.5 mt-0.5 rounded-full bg-[#2563EB] border-2 border-white shadow-xs shrink-0" />
+                            <div className="min-w-0">
+                              <span className="block text-xs font-bold text-[#0F172A]">
+                                สีฟ้า — จุดเส้นทางเดิน
+                              </span>
+                              <span className="block text-[11px] text-slate-500 mt-0.5 leading-snug">
+                                ทางเดินหรือทางแยกปกติ
+                              </span>
+                            </div>
+                          </button>
 
-                {/* Is Building checkbox */}
-                <label className="flex items-center gap-3 p-3.5 rounded-xl bg-teal-50/70 border border-teal-200 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={nodeModal.is_building}
-                    onChange={(e) =>
-                      setNodeModal((prev) =>
-                        prev
-                          ? {
-                            ...prev,
-                            is_building: e.target.checked,
-                            node_type: e.target.checked ? "building" : "junction",
-                          }
-                          : null
-                      )
-                    }
-                    className="w-5 h-5 accent-[#0F766E]"
-                  />
-                  <div>
-                    <span className="block text-sm font-bold text-[#0F172A]">
-                      เป็นอาคาร / จุดหมายปลายทาง (is_building)
-                    </span>
-                    <span className="block text-xs text-slate-600">
-                      ติ๊กเลือกเพื่อให้แสดงในช่องค้นหาอาคารสำหรับผู้ป่วยทั่วไป
-                    </span>
-                  </div>
-                </label>
+                          <button
+                            type="button"
+                            disabled={isSavingNode}
+                            onClick={() => void handleQuickSwitchPathNodeRole("orange")}
+                            className={`p-3 rounded-xl border-2 text-left transition-all cursor-pointer flex items-start gap-2.5 ${
+                              nodeModal.node_type === "building_entrance"
+                                ? "border-[#F97316] bg-orange-50/85 shadow-xs"
+                                : "border-slate-200 bg-white hover:bg-orange-50/40"
+                            }`}
+                          >
+                            <span className="w-3.5 h-3.5 mt-0.5 rounded-full bg-[#F97316] border-2 border-white ring-1 ring-orange-400 shrink-0" />
+                            <div className="min-w-0">
+                              <span className="block text-xs font-bold text-[#0F172A]">
+                                สีส้ม — จุดหมาย (จุดถึงอาคาร)
+                              </span>
+                              <span className="block text-[11px] text-slate-500 mt-0.5 leading-snug">
+                                จุดสิ้นสุดเส้นทางหน้าประตูตึก
+                              </span>
+                            </div>
+                          </button>
+                        </div>
+                      </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 rounded-xl border border-violet-200 bg-violet-50/60 p-3">
-                  <label className="block text-xs font-semibold text-slate-700">
-                    ประเภทจุด
-                    <select
-                      value={nodeModal.node_type}
-                      onChange={(e) =>
-                        setNodeModal((prev) =>
-                          prev ? { ...prev, node_type: e.target.value } : null
-                        )
-                      }
-                      className="mt-1 w-full min-h-[40px] px-2.5 rounded-lg bg-white border border-slate-200 text-sm"
-                    >
-                      <option value="building">อาคาร / จุดหมาย</option>
-                      <option value="junction">ทางแยก</option>
-                      <option value="building_entrance">ทางเข้า-ออกอาคาร</option>
-                      <option value="indoor_walkway">ทางเดินในอาคาร</option>
-                      <option value="elevator">ลิฟต์</option>
-                      <option value="stairs">บันได</option>
-                    </select>
-                  </label>
-                  <label className="block text-xs font-semibold text-slate-700">
-                    ชั้น
+                      {nodeModal.node_type === "building_entrance" && (
+                        <div className="rounded-xl border border-orange-200 bg-orange-50/70 p-3.5 space-y-2">
+                          <div className="flex items-center justify-between">
+                            <span className="text-xs font-bold text-orange-950">
+                              เลือกอาคารปลายทาง
+                            </span>
+                            <span className="text-[11px] font-medium text-orange-800/80">
+                              พิมพ์ชื่อเพื่อค้นหาได้ทันที
+                            </span>
+                          </div>
+                          <SearchableBuildingSelect
+                            buildings={nodes.filter(
+                              (node) =>
+                                node.is_building && node.id !== nodeModal.id
+                            )}
+                            value={nodeModal.building_node_id}
+                            disabled={isSavingNode}
+                            referenceLat={nodeModal.lat}
+                            referenceLng={nodeModal.lng}
+                            placeholder="พิมพ์ชื่ออาคาร เช่น ตึก 8 ชั้น, ฉุกเฉิน, รังสี..."
+                            onChange={(nextId) => {
+                              void handleQuickSwitchPathNodeRole("orange", nextId);
+                            }}
+                          />
+                          <p className="text-[11px] text-orange-900/80 leading-relaxed">
+                            ระบบจะเชื่อมเส้นประสีส้มไปยังจุดกึ่งกลางอาคารที่เลือกโดยอัตโนมัติ และรักษาเส้นทางเดินสีฟ้าเดิมทั้งหมดไว้
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Name */}
+                  <div>
+                    <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                      {nodeModal.is_building
+                        ? "ชื่ออาคาร"
+                        : "ชื่อจุด (ไม่บังคับ)"}
+                    </label>
                     <input
                       type="text"
-                      value={nodeModal.floor}
+                      value={nodeModal.name}
                       onChange={(e) =>
                         setNodeModal((prev) =>
-                          prev ? { ...prev, floor: e.target.value } : null
+                          prev ? { ...prev, name: e.target.value } : null
                         )
                       }
-                      placeholder="เช่น 1, 2, G, B1"
-                      className="mt-1 w-full min-h-[40px] px-2.5 rounded-lg bg-white border border-slate-200 text-sm"
+                      placeholder={
+                        nodeModal.is_building
+                          ? "เช่น ตึก 8 ชั้น (อาคารหลักกลาง)"
+                          : nodeModal.node_type === "building_entrance"
+                            ? "เช่น ประตูหน้าอาคาร, ทางเข้าฝั่งตะวันออก (เว้นว่างได้)"
+                            : "เช่น ทางแยกหน้าป้อม รปภ. (เว้นว่างได้)"
+                      }
+                      className="w-full h-10 px-3 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E]"
                     />
-                  </label>
-                  <label className="block text-xs font-semibold text-slate-700">
-                    สังกัดอาคาร
-                    <select
-                      value={nodeModal.building_node_id}
-                      onChange={(e) =>
-                        setNodeModal((prev) =>
-                          prev
-                            ? { ...prev, building_node_id: Number(e.target.value) }
-                            : null
-                        )
-                      }
-                      className="mt-1 w-full min-h-[40px] px-2.5 rounded-lg bg-white border border-slate-200 text-sm"
-                    >
-                      <option value={0}>ไม่ระบุ / ภายนอกอาคาร</option>
-                      {nodes
-                        .filter(
-                          (node) => node.is_building && node.id !== nodeModal.id
-                        )
-                        .map((node) => (
-                          <option key={node.id} value={node.id}>
-                            {node.name || `อาคาร #${node.id}`}
-                          </option>
-                        ))}
-                    </select>
-                  </label>
-                  <p className="sm:col-span-3 text-[11px] leading-relaxed text-violet-900/80">
-                    เลือกอาคารและชั้นให้กับจุดภายใน เพื่อให้ผู้ใช้เปิดดูเส้นทางย่อยและสลับชั้นได้
-                  </p>
-                </div>
-
-                {/* Name */}
-                <div>
-                  <label className="block text-sm font-semibold text-slate-700 mb-1">
-                    ชื่ออาคารหรือชื่อจุด
-                  </label>
-                  <input
-                    type="text"
-                    value={nodeModal.name}
-                    onChange={(e) =>
-                      setNodeModal((prev) =>
-                        prev ? { ...prev, name: e.target.value } : null
-                      )
-                    }
-                    placeholder="เช่น ตึก 8 ชั้น (อาคารหลักกลาง) หรือ ทางแยกหน้าป้อม รปภ."
-                    className="w-full min-h-[44px] px-3.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E]"
-                  />
-                </div>
-
-                {/* Indoor Guide */}
-                <div>
-                  <label className="block text-sm font-semibold text-slate-700 mb-1">
-                    คำแนะนำการเดินภายในอาคาร (Indoor Guide)
-                  </label>
-                  <textarea
-                    rows={3}
-                    value={nodeModal.indoor_guide}
-                    onChange={(e) =>
-                      setNodeModal((prev) =>
-                        prev ? { ...prev, indoor_guide: e.target.value } : null
-                      )
-                    }
-                    placeholder="เช่น เข้าประตูหลักแล้วขึ้นลิฟต์ด้านขวา ชั้น 1 ห้องยา, ชั้น 2 MICU"
-                    className="w-full px-3.5 py-2.5 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E]"
-                  />
-                </div>
-
-                {/* Building Photo Upload */}
-                <div className="space-y-2">
-                  <label className="block text-sm font-semibold text-slate-700">
-                    รูปภาพหน้าอาคาร
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <label className="min-h-[44px] px-4 rounded-xl bg-slate-100 hover:bg-teal-50 border border-slate-200 hover:border-teal-300 text-sm font-semibold text-slate-800 inline-flex items-center gap-2 cursor-pointer transition-colors">
-                      {isUploadingImage ? (
-                        <Loader2 className="w-4 h-4 animate-spin text-[#0F766E]" />
-                      ) : (
-                        <Upload className="w-4 h-4 text-[#0F766E]" />
-                      )}
-                      <span>
-                        {isUploadingImage ? "กำลังอัปโหลด..." : "อัปโหลดรูปภาพ"}
-                      </span>
-                      <input
-                        type="file"
-                        accept="image/jpeg,image/png,image/webp,image/gif"
-                        onChange={handleUploadImage}
-                        disabled={isUploadingImage}
-                        className="hidden"
-                      />
-                    </label>
-                    {nodeModal.image_url && (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setNodeModal((prev) =>
-                            prev ? { ...prev, image_url: "" } : null
-                          )
-                        }
-                        className="min-h-[44px] px-3 rounded-xl text-xs font-semibold text-rose-600 hover:bg-rose-50 cursor-pointer"
-                      >
-                        ลบรูปภาพ
-                      </button>
-                    )}
                   </div>
 
-                  {nodeModal.image_url && (
-                    <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
-                      {/* eslint-disable-next-line @next/next/no-img-element */}
-                      <img
-                        src={nodeModal.image_url}
-                        alt="ตัวอย่างภาพหน้าอาคาร"
-                        className="w-full h-36 object-cover"
+                  {/* Lat / Lng (Compact row; locked for Green Building Centers) */}
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                        Latitude
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        required
+                        disabled={nodeModal.is_building}
+                        value={nodeModal.lat}
+                        onChange={(e) =>
+                          setNodeModal((prev) =>
+                            prev ? { ...prev, lat: Number(e.target.value) } : null
+                          )
+                        }
+                        className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono text-slate-700 disabled:opacity-65 disabled:cursor-not-allowed focus:bg-white focus:outline-none focus:border-[#0F766E]"
                       />
                     </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-500 mb-1">
+                        Longitude
+                      </label>
+                      <input
+                        type="number"
+                        step="any"
+                        required
+                        disabled={nodeModal.is_building}
+                        value={nodeModal.lng}
+                        onChange={(e) =>
+                          setNodeModal((prev) =>
+                            prev ? { ...prev, lng: Number(e.target.value) } : null
+                          )
+                        }
+                        className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 text-xs font-mono text-slate-700 disabled:opacity-65 disabled:cursor-not-allowed focus:bg-white focus:outline-none focus:border-[#0F766E]"
+                      />
+                    </div>
+                  </div>
+
+                  {/* Building-only fields (Indoor Guide & Building Photo) — hidden for simple Blue/Orange path nodes */}
+                  {nodeModal.is_building && (
+                    <>
+                      <div>
+                        <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                          คำแนะนำการเดินภายในอาคาร (Indoor Guide)
+                        </label>
+                        <textarea
+                          rows={3}
+                          value={nodeModal.indoor_guide}
+                          onChange={(e) =>
+                            setNodeModal((prev) =>
+                              prev
+                                ? { ...prev, indoor_guide: e.target.value }
+                                : null
+                            )
+                          }
+                          placeholder="เช่น เข้าประตูหลักแล้วขึ้นลิฟต์ด้านขวา ชั้น 1 ห้องยา, ชั้น 2 MICU"
+                          className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-sm text-[#0F172A] focus:bg-white focus:outline-none focus:border-[#0F766E]"
+                        />
+                      </div>
+
+                      <div className="space-y-2">
+                        <label className="block text-xs font-bold text-slate-700">
+                          รูปภาพหน้าอาคาร
+                        </label>
+                        <div className="flex items-center gap-2">
+                          <label className="h-10 px-3.5 rounded-xl bg-slate-100 hover:bg-teal-50 border border-slate-200 hover:border-teal-300 text-xs font-semibold text-slate-800 inline-flex items-center gap-2 cursor-pointer transition-colors">
+                            {isUploadingImage ? (
+                              <Loader2 className="w-4 h-4 animate-spin text-[#0F766E]" />
+                            ) : (
+                              <Upload className="w-4 h-4 text-[#0F766E]" />
+                            )}
+                            <span>
+                              {isUploadingImage ? "กำลังอัปโหลด..." : "อัปโหลดรูปภาพ"}
+                            </span>
+                            <input
+                              type="file"
+                              accept="image/jpeg,image/png,image/webp,image/gif"
+                              onChange={handleUploadImage}
+                              disabled={isUploadingImage}
+                              className="hidden"
+                            />
+                          </label>
+                          {nodeModal.image_url && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setNodeModal((prev) =>
+                                  prev ? { ...prev, image_url: "" } : null
+                                )
+                              }
+                              className="h-10 px-3 rounded-xl text-xs font-semibold text-rose-600 hover:bg-rose-50 cursor-pointer"
+                            >
+                              ลบรูปภาพ
+                            </button>
+                          )}
+                        </div>
+
+                        {nodeModal.image_url && (
+                          <div className="rounded-xl overflow-hidden border border-slate-200 bg-slate-100">
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img
+                              src={nodeModal.image_url}
+                              alt="ตัวอย่างภาพหน้าอาคาร"
+                              className="w-full h-36 object-cover"
+                            />
+                          </div>
+                        )}
+                      </div>
+                    </>
                   )}
                 </div>
 
-                <div className="pt-2 flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setNodeModal(null)}
-                    className="min-h-[44px] px-4 rounded-xl border border-slate-200 text-sm font-semibold text-slate-600 hover:bg-slate-50 cursor-pointer"
-                  >
-                    ยกเลิก
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={isSavingNode}
-                    className="min-h-[44px] px-5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
-                  >
-                    {isSavingNode && <Loader2 className="w-4 h-4 animate-spin" />}
-                    <span>บันทึกข้อมูล</span>
-                  </button>
+                {/* Sticky Footer */}
+                <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2 shrink-0">
+                  <div>
+                    {nodeModal.id !== null && !nodeModal.is_building && (
+                      <button
+                        type="button"
+                        disabled={isSavingNode}
+                        onClick={() => {
+                          const nodeId = nodeModal.id;
+                          const nodeName = nodeModal.name;
+                          if (nodeId === null) return;
+                          setNodeModal(null);
+                          void requestDeleteTarget({
+                            type: "node",
+                            id: nodeId,
+                            label: `จุด #${nodeId} ${nodeName || "(จุดเส้นทาง)"}`,
+                          });
+                        }}
+                        className="h-10 px-3 rounded-xl border border-rose-200 bg-white hover:bg-rose-50 text-xs font-bold text-rose-700 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>ลบจุดนี้</span>
+                      </button>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setNodeModal(null)}
+                      className="h-10 px-4 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-600 hover:bg-slate-100 cursor-pointer"
+                    >
+                      ปิด
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={isSavingNode}
+                      className="h-10 px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                    >
+                      {isSavingNode && (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      )}
+                      <span>บันทึกข้อมูล</span>
+                    </button>
+                  </div>
                 </div>
               </form>
             </div>
@@ -6681,7 +6985,7 @@ export default function AdminMapPage() {
                       className="w-4 h-4 accent-sky-600"
                     />
                     <Umbrella className="w-4 h-4 text-sky-600" />
-                    <span>ทางเชื่อมมีหลังคา กันแดด/กันฝน (is_covered)</span>
+                    <span>ทางเชื่อมมีหลังคา(is_covered)</span>
                   </label>
 
                   <label className="flex items-center gap-2.5 text-sm font-semibold text-slate-700 cursor-pointer">
@@ -6846,6 +7150,16 @@ export default function AdminMapPage() {
           </div>
         )
       }
+      <GraphHealthModal
+        open={graphHealthOpen}
+        onClose={() => setGraphHealthOpen(false)}
+        nodes={nodes}
+        edges={edges}
+        versionName={activeVersion?.name}
+        onFocusLocation={({ lat, lng }) => {
+          setMapFocusTarget({ lat, lng, seq: Date.now() });
+        }}
+      />
     </div >
   );
 }

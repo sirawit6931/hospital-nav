@@ -21,6 +21,7 @@ type nodeRequest struct {
 	Name           string    `json:"name"`
 	NameEn         *string   `json:"name_en"`
 	IsBuilding     bool      `json:"is_building"`
+	IsActive       *bool     `json:"is_active"`
 	NodeType       string    `json:"node_type"`
 	Floor          string    `json:"floor"`
 	BuildingNodeID uint      `json:"building_node_id"`
@@ -325,16 +326,22 @@ func CreateNode(c *gin.Context) {
 	cleanImages, coverImage := sanitizeImageURLs(reqImageList, req.ImageURL)
 	imagesJSON := encodeImageURLsJSON(cleanImages)
 
+	isActive := true
+	if req.IsActive != nil {
+		isActive = *req.IsActive
+	}
+
 	var created models.MapNode
 	err = config.DB.Raw(`
-		INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-		VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
-		RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+		INSERT INTO map_nodes (version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+		VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, 0), ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+		RETURNING id, version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 	`,
 		versionID,
 		strings.TrimSpace(req.Name),
 		nameEn,
 		req.IsBuilding,
+		isActive,
 		nodeType,
 		strings.TrimSpace(req.Floor),
 		req.BuildingNodeID,
@@ -511,6 +518,11 @@ func UpdateNode(c *gin.Context) {
 	}
 	nextImagesJSON := encodeImageURLsJSON(nextImages)
 
+	nextIsActive := before.IsActive
+	if req.IsActive != nil {
+		nextIsActive = *req.IsActive
+	}
+
 	var updated models.MapNode
 	err = config.DB.Transaction(func(tx *gorm.DB) error {
 		result := tx.Raw(`
@@ -518,6 +530,7 @@ func UpdateNode(c *gin.Context) {
 			SET name = ?,
 			    name_en = ?,
 			    is_building = ?,
+			    is_active = ?,
 			    node_type = ?,
 			    floor = ?,
 			    building_node_id = NULLIF(?, 0),
@@ -534,11 +547,12 @@ func UpdateNode(c *gin.Context) {
 			    lng = ?,
 			    geom = ST_SetSRID(ST_MakePoint(?, ?), 4326)
 			WHERE id = ?
-			RETURNING id, version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+			RETURNING id, version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
 		`,
 			strings.TrimSpace(req.Name),
 			nextNameEn,
 			req.IsBuilding,
+			nextIsActive,
 			nodeType,
 			strings.TrimSpace(req.Floor),
 			req.BuildingNodeID,
@@ -577,6 +591,16 @@ func UpdateNode(c *gin.Context) {
 			return err
 		}
 
+		// Cascade building is_active changes to linked Orange building_entrance arrival points
+		// without deleting nodes, clearing building_node_id, or overwriting manually closed edges.
+		if updated.IsBuilding && before.IsActive != updated.IsActive {
+			if err := tx.Model(&models.MapNode{}).
+				Where("version_id = ? AND is_building = ? AND node_type = ? AND building_node_id = ?", updated.VersionID, false, "building_entrance", updated.ID).
+				Update("is_active", updated.IsActive).Error; err != nil {
+				return err
+			}
+		}
+
 		// Recalculate automatic keywords for this node (and any child nodes if building).
 		if autoKw, syncErr := keywords.SyncNodeKeywords(tx, updated.ID); syncErr == nil {
 			updated.Keywords = autoKw
@@ -595,6 +619,29 @@ func UpdateNode(c *gin.Context) {
 			"error": "Failed to update map node",
 		})
 		return
+	}
+
+	// Clean up any replaced/removed building images no longer referenced anywhere in DB
+	var removedImageCandidates []string
+	nextImageSet := make(map[string]struct{}, len(nextImages)+1)
+	for _, u := range nextImages {
+		if trimmed := strings.TrimSpace(u); trimmed != "" {
+			nextImageSet[trimmed] = struct{}{}
+		}
+	}
+	if trimmed := strings.TrimSpace(nextCover); trimmed != "" {
+		nextImageSet[trimmed] = struct{}{}
+	}
+	for _, oldURL := range append(parseNodeImageURLs(before.ImageURLs), before.ImageURL) {
+		trimmed := strings.TrimSpace(oldURL)
+		if trimmed != "" {
+			if _, kept := nextImageSet[trimmed]; !kept {
+				removedImageCandidates = append(removedImageCandidates, trimmed)
+			}
+		}
+	}
+	if len(removedImageCandidates) > 0 {
+		cleanupUnreferencedUploadImages(removedImageCandidates)
 	}
 
 	// Build concise Thai diff summary for Audit Log
@@ -657,6 +704,104 @@ func UpdateNode(c *gin.Context) {
 	c.JSON(http.StatusOK, updated)
 }
 
+type toggleNodeActiveRequest struct {
+	IsActive *bool `json:"is_active" binding:"required"`
+}
+
+// ToggleNodeActive toggles a building (or node) between active and temporarily closed.
+// When toggling a building, it atomically cascades is_active to all linked Orange arrival
+// points (node_type = 'building_entrance' AND building_node_id = building.ID) while
+// preserving all node links and never overwriting manually closed map_edges.
+func ToggleNodeActive(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid node ID"})
+		return
+	}
+
+	var req toggleNodeActiveRequest
+	if err := c.ShouldBindJSON(&req); err != nil || req.IsActive == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Field is_active (boolean) is required"})
+		return
+	}
+	nextActive := *req.IsActive
+
+	var before models.MapNode
+	if err := config.DB.First(&before, id).Error; err != nil {
+		if err == gorm.ErrRecordNotFound {
+			c.JSON(http.StatusNotFound, gin.H{"error": "Node not found"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to load node"})
+		return
+	}
+
+	var updated models.MapNode
+	affectedArrivalIDs := make([]uint, 0)
+
+	err = config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.MapNode{}).
+			Where("id = ?", id).
+			Update("is_active", nextActive).Error; err != nil {
+			return err
+		}
+		if err := tx.First(&updated, id).Error; err != nil {
+			return err
+		}
+
+		if updated.IsBuilding {
+			var linkedArrivals []models.MapNode
+			if err := tx.Select("id").
+				Where("version_id = ? AND is_building = ? AND node_type = ? AND building_node_id = ?", updated.VersionID, false, "building_entrance", updated.ID).
+				Find(&linkedArrivals).Error; err != nil {
+				return err
+			}
+			for _, a := range linkedArrivals {
+				affectedArrivalIDs = append(affectedArrivalIDs, a.ID)
+			}
+			if len(affectedArrivalIDs) > 0 {
+				if err := tx.Model(&models.MapNode{}).
+					Where("id IN ?", affectedArrivalIDs).
+					Update("is_active", nextActive).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update building active state"})
+		return
+	}
+
+	nodeLabel := strings.TrimSpace(updated.Name)
+	if nodeLabel == "" {
+		nodeLabel = fmt.Sprintf("จุด #%d", updated.ID)
+	}
+	actionLabel := "เปิดใช้งานอาคาร"
+	summary := fmt.Sprintf("เปิดใช้งานอาคาร \"%s\"", nodeLabel)
+	if !nextActive {
+		actionLabel = "ปิดใช้งานอาคารชั่วคราว"
+		summary = fmt.Sprintf("ปิดใช้งานอาคาร \"%s\" ชั่วคราว", nodeLabel)
+	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "status_change",
+		ActionLabel: actionLabel,
+		EntityType:  "node",
+		EntityID:    updated.ID,
+		BadgeText:   updated.BadgeLabel,
+		TargetTitle: nodeLabel,
+		Summary:     summary,
+		Before:      before,
+		After:       updated,
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"node":                 updated,
+		"affected_arrival_ids": affectedArrivalIDs,
+	})
+}
+
 // DeleteNode safely deletes a node, its connected edges, linked departments, and detaches service points inside a transaction.
 func DeleteNode(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
@@ -693,9 +838,54 @@ func DeleteNode(c *gin.Context) {
 		if err := tx.Where("node_id = ?", id).Delete(&models.Department{}).Error; err != nil {
 			return err
 		}
+		// 2.5 Unlink any child/arrival nodes (e.g. Orange building_entrance dots) referencing this building
+		if err := tx.Model(&models.MapNode{}).Where("building_node_id = ?", id).Update("building_node_id", nil).Error; err != nil {
+			return err
+		}
 		// 3. Detach service_points safely (node_id is nullable)
 		if err := tx.Model(&models.ServicePoint{}).Where("node_id = ?", id).Update("node_id", nil).Error; err != nil {
 			return err
+		}
+		// 4. Clear stale announcement target_building_id links pointing to this deleted building
+		if tx.Migrator().HasColumn(&models.Announcement{}, "target_building_id") {
+			if err := tx.Model(&models.Announcement{}).
+				Where("target_building_id = ?", strconv.FormatUint(id, 10)).
+				Update("target_building_id", "").Error; err != nil {
+				return err
+			}
+		}
+		// 5. Remove deleted node ID from quick_menu_buttons.building_ids JSONB arrays (if table exists)
+		if tx.Migrator().HasTable(&models.QuickMenuButton{}) {
+			var menus []models.QuickMenuButton
+			if err := tx.Select("id, building_ids").Find(&menus).Error; err == nil {
+				targetID := uint(id)
+				for _, m := range menus {
+					trimmed := strings.TrimSpace(string(m.BuildingIDs))
+					if trimmed == "" || trimmed == "null" || trimmed == "[]" {
+						continue
+					}
+					var ids []uint
+					if unmarshalErr := json.Unmarshal(m.BuildingIDs, &ids); unmarshalErr != nil || len(ids) == 0 {
+						continue
+					}
+					filtered := make([]uint, 0, len(ids))
+					changed := false
+					for _, bid := range ids {
+						if bid == targetID {
+							changed = true
+							continue
+						}
+						filtered = append(filtered, bid)
+					}
+					if changed {
+						if updErr := tx.Model(&models.QuickMenuButton{}).
+							Where("id = ?", m.ID).
+							Update("building_ids", normalizeBuildingIDsJSON(filtered)).Error; updErr != nil {
+							return updErr
+						}
+					}
+				}
+			}
 		}
 
 		result := tx.Delete(&models.MapNode{}, id)
@@ -719,6 +909,13 @@ func DeleteNode(c *gin.Context) {
 		})
 		return
 	}
+
+	// Safely remove any uploaded building photos no longer referenced by other nodes or announcements
+	deletedImageCandidates := append(parseNodeImageURLs(before.ImageURLs), before.ImageURL)
+	cleanupUnreferencedUploadImages(deletedImageCandidates)
+
+	// Unlink any dangling linked_node_id in the version's 3D override JSON file (non-fatal)
+	unlinkNodeFromMap3DVersion(before.VersionID, before.ID)
 
 	title := before.Name
 	if title == "" {

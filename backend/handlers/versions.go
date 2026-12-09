@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	"gorm.io/gorm"
 
 	"hospital-nav-backend/config"
+	"hospital-nav-backend/middleware"
 	"hospital-nav-backend/models"
 )
 
@@ -68,6 +70,9 @@ func rejectIfVersionLive(c *gin.Context, versionID uint) bool {
 
 // ResolveLiveVersionID returns the ID of the currently live map version.
 func ResolveLiveVersionID() (uint, error) {
+	if config.DB == nil {
+		return 0, errors.New("ไม่พบการเชื่อมต่อฐานข้อมูล")
+	}
 	var live models.MapVersion
 	if err := config.DB.Where("is_live = ?", true).Order("id ASC").First(&live).Error; err == nil && live.ID > 0 {
 		return live.ID, nil
@@ -79,12 +84,18 @@ func ResolveLiveVersionID() (uint, error) {
 }
 
 // ResolveRequestedVersionID parses the given query param (e.g. version_id or preview_version_id)
-// and verifies it exists; if omitted, falls back to the current Live version ID.
+// ONLY when the request carries a valid authenticated admin_session cookie; otherwise it ignores
+// the override parameter and serves the currently active Live version.
 func ResolveRequestedVersionID(c *gin.Context, queryKeys ...string) (uint, error) {
+	isAdmin := middleware.HasValidAdminSession(c)
 	for _, key := range queryKeys {
 		raw := strings.TrimSpace(c.Query(key))
 		if raw == "" {
 			continue
+		}
+		if !isAdmin {
+			// Unauthenticated callers may only read the active published Live version.
+			return ResolveLiveVersionID()
 		}
 		parsed, err := strconv.ParseUint(raw, 10, 64)
 		if err != nil || parsed == 0 {
@@ -95,7 +106,8 @@ func ResolveRequestedVersionID(c *gin.Context, queryKeys ...string) (uint, error
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return 0, fmt.Errorf("ไม่พบเวอร์ชันแผนที่ #%d", parsed)
 			}
-			return 0, err
+			log.Printf("[Versions] Failed to query map version #%d: %v", parsed, err)
+			return 0, errors.New("ไม่สามารถตรวจสอบเวอร์ชันแผนที่ได้")
 		}
 		return v.ID, nil
 	}
@@ -121,7 +133,8 @@ func buildVersionSummary(v models.MapVersion) MapVersionSummary {
 	}
 }
 
-// GetMapVersions returns all map versions with live status and node/edge counts.
+// GetMapVersions returns all map versions with live status and aggregated node/building/edge counts
+// using 2 GROUP BY queries (avoiding N+1 COUNT queries).
 func GetMapVersions(c *gin.Context) {
 	versions := make([]models.MapVersion, 0)
 	if err := config.DB.Order("is_live DESC, id ASC").Find(&versions).Error; err != nil {
@@ -129,9 +142,52 @@ func GetMapVersions(c *gin.Context) {
 		return
 	}
 
+	type nodeAgg struct {
+		VersionID     uint  `gorm:"column:version_id"`
+		NodeCount     int64 `gorm:"column:node_count"`
+		BuildingCount int64 `gorm:"column:building_count"`
+	}
+	type edgeAgg struct {
+		VersionID uint  `gorm:"column:version_id"`
+		EdgeCount int64 `gorm:"column:edge_count"`
+	}
+
+	nodeCounts := make(map[uint]nodeAgg, len(versions))
+	var nodeRows []nodeAgg
+	if err := config.DB.Table("map_nodes").
+		Select("version_id, COUNT(*) AS node_count, COALESCE(SUM(CASE WHEN is_building THEN 1 ELSE 0 END), 0) AS building_count").
+		Group("version_id").
+		Scan(&nodeRows).Error; err == nil {
+		for _, r := range nodeRows {
+			nodeCounts[r.VersionID] = r
+		}
+	}
+
+	edgeCounts := make(map[uint]int64, len(versions))
+	var edgeRows []edgeAgg
+	if err := config.DB.Table("map_edges").
+		Select("version_id, COUNT(*) AS edge_count").
+		Group("version_id").
+		Scan(&edgeRows).Error; err == nil {
+		for _, r := range edgeRows {
+			edgeCounts[r.VersionID] = r.EdgeCount
+		}
+	}
+
 	summaries := make([]MapVersionSummary, 0, len(versions))
 	for _, v := range versions {
-		summaries = append(summaries, buildVersionSummary(v))
+		nc := nodeCounts[v.ID]
+		summaries = append(summaries, MapVersionSummary{
+			ID:            v.ID,
+			Name:          v.Name,
+			Description:   v.Description,
+			IsLive:        v.IsLive,
+			NodeCount:     nc.NodeCount,
+			BuildingCount: nc.BuildingCount,
+			EdgeCount:     edgeCounts[v.ID],
+			CreatedAt:     v.CreatedAt,
+			UpdatedAt:     v.UpdatedAt,
+		})
 	}
 
 	c.JSON(http.StatusOK, summaries)
@@ -202,14 +258,15 @@ func CloneMapVersion(c *gin.Context) {
 			}
 			var newNodeID uint
 			if err := tx.Raw(`
-				INSERT INTO map_nodes (version_id, name, name_en, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-				VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				INSERT INTO map_nodes (version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 				RETURNING id
 			`,
 				createdVersion.ID,
 				n.Name,
 				n.NameEn,
 				n.IsBuilding,
+				n.IsActive,
 				n.NodeType,
 				n.Floor,
 				n.BadgeLabel,
@@ -330,15 +387,49 @@ func CloneMapVersion(c *gin.Context) {
 		return nil
 	})
 	if txErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถคัดลอกเวอร์ชันแผนที่ได้: " + txErr.Error()})
+		log.Printf("[Versions] Failed to clone map version #%d: %v", srcVersionID, txErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถคัดลอกเวอร์ชันแผนที่ได้"})
 		return
 	}
 
-	// 4. Deep-copy 3D model overrides JSON and remap linked_node_id
+	// 4. Deep-copy 3D model overrides JSON and remap linked_node_id; rollback half-created DB version on failure
 	if err := cloneMap3DOverridesFile(srcVersionID, createdVersion.ID, oldToNewNodeID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "คัดลอกข้อมูลจุดและเส้นแล้ว แต่ไม่สามารถคัดลอกโมเดล 3D ได้"})
+		log.Printf("[Versions] Failed to clone 3D overrides for version #%d (cleaning up DB draft): %v", createdVersion.ID, err)
+		if cleanupErr := config.DB.Transaction(func(tx *gorm.DB) error {
+			var nodeIDs []uint
+			if err := tx.Model(&models.MapNode{}).Where("version_id = ?", createdVersion.ID).Pluck("id", &nodeIDs).Error; err != nil {
+				return err
+			}
+			if err := tx.Where("version_id = ?", createdVersion.ID).Delete(&models.MapEdge{}).Error; err != nil {
+				return err
+			}
+			if len(nodeIDs) > 0 {
+				if err := tx.Where("node_id IN ?", nodeIDs).Delete(&models.Department{}).Error; err != nil {
+					return err
+				}
+			}
+			if err := tx.Where("version_id = ?", createdVersion.ID).Delete(&models.MapNode{}).Error; err != nil {
+				return err
+			}
+			return tx.Delete(&models.MapVersion{}, createdVersion.ID).Error
+		}); cleanupErr != nil {
+			log.Printf("[Versions] Warning: failed to clean up half-created draft #%d: %v", createdVersion.ID, cleanupErr)
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถคัดลอกโมเดล 3D ได้ จึงยกเลิกการสร้างฉบับร่างเพื่อป้องกันข้อมูลไม่สมบูรณ์"})
 		return
 	}
+
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "version_clone",
+		ActionLabel: "สร้างเวอร์ชันฉบับร่าง",
+		EntityType:  "map_version",
+		EntityID:    createdVersion.ID,
+		BadgeText:   "VERSION",
+		TargetTitle: createdVersion.Name,
+		Summary:     fmt.Sprintf("คัดลอกจากเวอร์ชัน #%d เป็นฉบับร่าง #%d", srcVersionID, createdVersion.ID),
+		Before:      nil,
+		After:       gin.H{"id": createdVersion.ID, "name": createdVersion.Name, "source_version_id": srcVersionID},
+	})
 
 	c.JSON(http.StatusCreated, buildVersionSummary(createdVersion))
 }
@@ -418,8 +509,20 @@ func PublishMapVersion(c *gin.Context) {
 		return
 	}
 
-	// Keep legacy uploads/custom_3d_overrides.json in sync with the newly Live version
+	// Keep private data/map3d/custom_3d_overrides.json in sync with the newly Live version
 	syncLiveMap3DLegacyFile(target.ID)
+
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "version_publish",
+		ActionLabel: "เผยแพร่แผนที่ใช้งานจริง",
+		EntityType:  "map_version",
+		EntityID:    target.ID,
+		BadgeText:   "LIVE",
+		TargetTitle: target.Name,
+		Summary:     fmt.Sprintf("เผยแพร่เวอร์ชัน #%d (%s) เป็นแผนที่ใช้งานจริง", target.ID, target.Name),
+		Before:      nil,
+		After:       gin.H{"id": target.ID, "name": target.Name, "is_live": true},
+	})
 
 	c.JSON(http.StatusOK, buildVersionSummary(target))
 }
@@ -473,6 +576,18 @@ func DeleteMapVersion(c *gin.Context) {
 	// Clean up versioned 3D overrides file if it exists
 	_ = os.Remove(map3DVersionFilePath(target.ID))
 
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "version_delete",
+		ActionLabel: "ลบเวอร์ชันฉบับร่าง",
+		EntityType:  "map_version",
+		EntityID:    target.ID,
+		BadgeText:   "VERSION",
+		TargetTitle: target.Name,
+		Summary:     fmt.Sprintf("ลบเวอร์ชันฉบับร่าง #%d (%s)", target.ID, target.Name),
+		Before:      gin.H{"id": target.ID, "name": target.Name},
+		After:       nil,
+	})
+
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ลบเวอร์ชันแผนที่เรียบร้อยแล้ว",
 		"id":      target.ID,
@@ -513,6 +628,18 @@ func ClearVersionPaths(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถล้างเส้นทางเดิมได้"})
 		return
 	}
+
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "version_clear_paths",
+		ActionLabel: "ล้างเส้นทางแผนที่",
+		EntityType:  "map_version",
+		EntityID:    target.ID,
+		BadgeText:   "VERSION",
+		TargetTitle: target.Name,
+		Summary:     fmt.Sprintf("ล้างเส้นทางและจุดทางแยกทั้งหมดในเวอร์ชัน #%d (คงข้อมูลตึกไว้)", target.ID),
+		Before:      nil,
+		After:       gin.H{"id": target.ID, "name": target.Name},
+	})
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ล้างเส้นทางและจุดทางแยกเดิมเรียบร้อยแล้ว (ข้อมูลตึกสีเขียวอยู่ครบทั้งหมด)",

@@ -42,13 +42,25 @@ func marshalAuditJSON(v any) models.JSONB {
 	return models.JSONB(raw)
 }
 
+var bangkokLocation = time.FixedZone("Asia/Bangkok", 7*3600)
+
+func parseBangkokDateRange(dateStr string) (time.Time, time.Time, bool) {
+	parsed, err := time.ParseInLocation("2006-01-02", strings.TrimSpace(dateStr), bangkokLocation)
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	return parsed, parsed.Add(24 * time.Hour), true
+}
+
 func resolveActorName(c *gin.Context) string {
 	if c == nil {
 		return "ระบบ"
 	}
-	if username, ok := c.Get("admin_username"); ok {
-		if s, okStr := username.(string); okStr && strings.TrimSpace(s) != "" {
-			return strings.TrimSpace(s)
+	for _, key := range []string{"username", "admin_username"} {
+		if username, ok := c.Get(key); ok {
+			if s, okStr := username.(string); okStr && strings.TrimSpace(s) != "" {
+				return strings.TrimSpace(s)
+			}
 		}
 	}
 	return "Admin"
@@ -92,11 +104,39 @@ func RecordAuditLog(c *gin.Context, entry AuditEntry) {
 	}
 }
 
-// GetAuditLogs returns admin change history with optional search (?q=), date (?date=YYYY-MM-DD), and ?action_type=.
+func parseAuditPaginationParams(limitStr, offsetStr string) (limit int, offset int) {
+	limit = 50
+	if raw := strings.TrimSpace(limitStr); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			if parsed < 1 {
+				limit = 1
+			} else if parsed > 200 {
+				limit = 200
+			} else {
+				limit = parsed
+			}
+		}
+	}
+
+	offset = 0
+	if raw := strings.TrimSpace(offsetStr); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil && parsed > 0 {
+			offset = parsed
+		}
+	}
+	return limit, offset
+}
+
+// GetAuditLogs returns admin change history with optional search (?q=), date (?date=YYYY-MM-DD),
+// ?action_type=, and optional pagination (?limit=, ?offset=, or ?paginate=1).
+// Legacy callers omitting pagination params still receive the bare JSON array for backward compatibility.
 func GetAuditLogs(c *gin.Context) {
 	q := strings.TrimSpace(c.Query("q"))
 	dateStr := strings.TrimSpace(c.Query("date"))
 	actionType := strings.TrimSpace(c.Query("action_type"))
+	limitStr := strings.TrimSpace(c.Query("limit"))
+	offsetStr := strings.TrimSpace(c.Query("offset"))
+	usePagination := c.Query("paginate") == "1" || limitStr != "" || offsetStr != ""
 
 	query := config.DB.Model(&models.AuditLog{})
 	if q != "" {
@@ -110,18 +150,43 @@ func GetAuditLogs(c *gin.Context) {
 		query = query.Where("action_type = ?", actionType)
 	}
 	if dateStr != "" {
-		if parsed, err := time.Parse("2006-01-02", dateStr); err == nil {
-			nextDay := parsed.Add(24 * time.Hour)
-			query = query.Where("created_at >= ? AND created_at < ?", parsed, nextDay)
+		if dayStart, dayEnd, ok := parseBangkokDateRange(dateStr); ok {
+			query = query.Where("created_at >= ? AND created_at < ?", dayStart, dayEnd)
 		}
 	}
 
+	if !usePagination {
+		logs := make([]models.AuditLog, 0)
+		if err := query.Order("created_at DESC, id DESC").Limit(200).Find(&logs).Error; err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงประวัติการแก้ไขได้"})
+			return
+		}
+		c.JSON(http.StatusOK, logs)
+		return
+	}
+
+	limit, offset := parseAuditPaginationParams(limitStr, offsetStr)
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถนับจำนวนประวัติการแก้ไขได้"})
+		return
+	}
+
 	logs := make([]models.AuditLog, 0)
-	if err := query.Order("created_at DESC, id DESC").Limit(200).Find(&logs).Error; err != nil {
+	if err := query.Order("created_at DESC, id DESC").Limit(limit).Offset(offset).Find(&logs).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงประวัติการแก้ไขได้"})
 		return
 	}
-	c.JSON(http.StatusOK, logs)
+
+	hasMore := int64(offset+len(logs)) < total
+	c.JSON(http.StatusOK, gin.H{
+		"items":    logs,
+		"total":    total,
+		"limit":    limit,
+		"offset":   offset,
+		"has_more": hasMore,
+	})
 }
 
 func isNullJSONB(b models.JSONB) bool {
@@ -190,11 +255,12 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 				if isDelete {
 					if err := tx.Exec(`
-						INSERT INTO map_nodes (id, version_id, name, is_building, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+						INSERT INTO map_nodes (id, version_id, name, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 						ON CONFLICT (id) DO UPDATE SET
 							name = EXCLUDED.name,
 							is_building = EXCLUDED.is_building,
+							is_active = EXCLUDED.is_active,
 							node_type = EXCLUDED.node_type,
 							floor = EXCLUDED.floor,
 							building_node_id = EXCLUDED.building_node_id,
@@ -211,7 +277,7 @@ func RollbackAuditLog(c *gin.Context) {
 							lng = EXCLUDED.lng,
 							geom = EXCLUDED.geom
 					`,
-						before.ID, before.VersionID, before.Name, before.IsBuilding,
+						before.ID, before.VersionID, before.Name, before.IsBuilding, before.IsActive,
 						before.NodeType, before.Floor, before.BuildingNodeID,
 						before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.StatusColor, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
@@ -223,6 +289,7 @@ func RollbackAuditLog(c *gin.Context) {
 						UPDATE map_nodes
 						SET name = ?,
 						    is_building = ?,
+						    is_active = ?,
 						    node_type = ?,
 						    floor = ?,
 						    building_node_id = ?,
@@ -240,7 +307,7 @@ func RollbackAuditLog(c *gin.Context) {
 						    geom = ST_SetSRID(ST_MakePoint(?, ?), 4326)
 						WHERE id = ?
 					`,
-						before.Name, before.IsBuilding, before.NodeType, before.Floor, before.BuildingNodeID,
+						before.Name, before.IsBuilding, before.IsActive, before.NodeType, before.Floor, before.BuildingNodeID,
 						before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.StatusColor, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
 						logRow.EntityID,
@@ -250,6 +317,13 @@ func RollbackAuditLog(c *gin.Context) {
 					}
 					if res.RowsAffected == 0 {
 						return errors.New("ไม่พบอาคาร/จุดพิกัดเดิมในฐานข้อมูลแล้ว")
+					}
+					if before.IsBuilding {
+						if err := tx.Model(&models.MapNode{}).
+							Where("version_id = ? AND is_building = ? AND node_type = ? AND building_node_id = ?", before.VersionID, false, "building_entrance", logRow.EntityID).
+							Update("is_active", before.IsActive).Error; err != nil {
+							return err
+						}
 					}
 				}
 

@@ -41,8 +41,10 @@ import type { MapViewMode } from "@/lib/hospital3d";
 import {
   buildActiveNavigationSteps,
   computeRouteProgress,
+  samplePointAtDistance,
   speakNavigation,
   stopThaiNavigationSpeech,
+  unlockSpeechSynthesis,
 } from "@/lib/navigation";
 import { rankBuildingsByQuery } from "@/lib/search";
 import {
@@ -80,8 +82,6 @@ import {
   QR_ANCHOR_RELEASE_MOVE_M,
   REROUTE_COOLDOWN_MS,
   REROUTE_DISTANCE_M,
-  ROUTE_LOCK_GOOD_M,
-  ROUTE_LOCK_MEDIUM_M,
   STALE_GPS_TIMEOUT_MS,
   START_GUARD_ACCURACY_M,
   WEAK_SIGNAL_PERSIST_MS,
@@ -90,6 +90,7 @@ import {
   type GpsFilterStatusReason,
   type GpsSignalTier,
   type HospitalGpsFilter,
+  type RouteLockState,
 } from "@/utils/gpsFilter";
 
 function MapLoadingFallback() {
@@ -189,6 +190,9 @@ function HomePageContent() {
     filteredCoords: [number, number] | null;
     tier: GpsSignalTier;
     snapped: boolean;
+    lockState: RouteLockState;
+    progressS: number | null;
+    offPathM: number;
     reason:
       | GpsFilterStatusReason
       | "fallback_hospital_center"
@@ -204,8 +208,15 @@ function HomePageContent() {
     filteredCoords: null,
     tier: "weak",
     snapped: false,
+    lockState: "OFF_PATH",
+    progressS: null,
+    offPathM: 0,
     reason: "fallback_hospital_center",
   });
+  const [routeLockState, setRouteLockState] = useState<RouteLockState>("OFF_PATH");
+  const routeLockStateRef = useRef<RouteLockState>("OFF_PATH");
+  const [liveLockedDisplayS, setLiveLockedDisplayS] = useState<number | null>(null);
+  const [liveOffPathDistanceM, setLiveOffPathDistanceM] = useState<number>(0);
   const [userGpsCoords, setUserGpsCoords] =
     useState<[number, number]>(HOSPITAL_CENTER);
   const [gpsAccuracyMeters, setGpsAccuracyMeters] = useState<number | null>(null);
@@ -331,7 +342,39 @@ function HomePageContent() {
   useEffect(() => {
     activeRoutePathRef.current = routeData?.path ?? null;
     gpsFilterRef.current?.notifyRouteChanged();
+    mapControllerRef.current?.resetLiveGlide();
+
+    if (
+      isNavigatingRef.current &&
+      !mockGpsEnabledRef.current &&
+      !isGuidedTourModeRef.current &&
+      !isSimulatingWalkRef.current &&
+      routeData?.path &&
+      routeData.path.length >= 2 &&
+      hasInitialGpsFixRef.current &&
+      gpsFilterRef.current
+    ) {
+      const seeded = gpsFilterRef.current.seedNavigationStart(
+        liveCoordsRef.current,
+        lastGpsAccuracyRef.current ?? 15,
+        routeData.path
+      );
+      routeLockStateRef.current = seeded.routeLockState;
+      setRouteLockState(seeded.routeLockState);
+      setLiveLockedDisplayS(seeded.lockedProgressS);
+      setLiveOffPathDistanceM(seeded.distanceFromRouteMeters);
+      return;
+    }
+
+    routeLockStateRef.current = "OFF_PATH";
+    setRouteLockState("OFF_PATH");
+    setLiveLockedDisplayS(null);
+    setLiveOffPathDistanceM(0);
   }, [routeData]);
+
+  const handleLiveDisplaySChange = useCallback((displayS: number) => {
+    setLiveLockedDisplayS(displayS);
+  }, []);
 
   // Arrival Detection Modal state
   const [showArrivalModal, setShowArrivalModal] = useState(false);
@@ -394,7 +437,21 @@ function HomePageContent() {
     return userGpsCoords;
   }, [originMode, originBuilding, userGpsCoords]);
 
-  // 1. Snap to Path calculation (adaptive 15m/20m corridor during active navigation; exposes closestPointOnPath for Off-Path Dashed Connector)
+  // 1. Snap to Path calculation:
+  // - Mock GPS: NEVER snap displayOriginCoords (preserve exact clicked coordinate for off-path testing),
+  //   while still computing closestPointOnPath & distanceFromPathMeters for the dashed connector & mock reroute.
+  // - Live GPS Active Navigation: authoritative Hysteresis Route-Lock state machine controls snapping & 1D progress s.
+  // - Non-navigating browsing: gentle 10m preview snap when a route is loaded.
+  const isLiveLockedNav =
+    isNavigating &&
+    !mockGpsEnabled &&
+    !isGuidedTourMode &&
+    !isSimulatingWalk &&
+    originMode === "gps" &&
+    routeLockState === "ON_PATH_LOCKED" &&
+    liveLockedDisplayS !== null &&
+    Boolean(routeData?.path && routeData.path.length >= 2);
+
   const snapResult = useMemo(() => {
     if (!routeData || !routeData.path || routeData.path.length === 0) {
       return {
@@ -405,14 +462,46 @@ function HomePageContent() {
         isOffRoute: false,
       };
     }
-    const adaptiveSnapM =
-      isNavigating && !mockGpsEnabled
-        ? gpsSignalTier === "good"
-          ? ROUTE_LOCK_GOOD_M
-          : ROUTE_LOCK_MEDIUM_M
-        : SNAP_THRESHOLD_METERS;
-    return snapToPolyline(rawOriginCoords, routeData.path, adaptiveSnapM);
-  }, [rawOriginCoords, routeData, isNavigating, mockGpsEnabled, gpsSignalTier]);
+    if (mockGpsEnabled) {
+      const proj = snapToPolyline(rawOriginCoords, routeData.path, 0);
+      return {
+        ...proj,
+        snappedCoords: rawOriginCoords,
+        isSnapped: false,
+      };
+    }
+    if (isNavigating && !isGuidedTourMode && !isSimulatingWalk && originMode === "gps") {
+      if (isLiveLockedNav && liveLockedDisplayS !== null) {
+        const lockedPt = samplePointAtDistance(routeData.path, liveLockedDisplayS);
+        return {
+          snappedCoords: lockedPt,
+          closestPointOnPath: lockedPt,
+          distanceFromPathMeters: liveOffPathDistanceM,
+          isSnapped: true,
+          isOffRoute: false,
+        };
+      }
+      // Genuine OFF_PATH during live navigation: keep raw coordinate un-snapped so dashed connector guides user onto path
+      const proj = snapToPolyline(rawOriginCoords, routeData.path, 0);
+      return {
+        ...proj,
+        snappedCoords: rawOriginCoords,
+        isSnapped: false,
+      };
+    }
+    return snapToPolyline(rawOriginCoords, routeData.path, SNAP_THRESHOLD_METERS);
+  }, [
+    rawOriginCoords,
+    routeData,
+    mockGpsEnabled,
+    isNavigating,
+    isGuidedTourMode,
+    isSimulatingWalk,
+    originMode,
+    isLiveLockedNav,
+    liveLockedDisplayS,
+    liveOffPathDistanceM,
+  ]);
 
   const displayOriginCoords = snapResult.snappedCoords;
 
@@ -439,13 +528,33 @@ function HomePageContent() {
     if (!routeData?.path || routeData.path.length === 0 || navSteps.length === 0) {
       return null;
     }
+    if (isLiveLockedNav && liveLockedDisplayS !== null) {
+      return computeRouteProgress(
+        displayOriginCoords,
+        routeData.path,
+        navSteps,
+        ARRIVAL_THRESHOLD_METERS,
+        {
+          lockedProgressS: liveLockedDisplayS,
+          rawDistanceFromPathM: liveOffPathDistanceM,
+        }
+      );
+    }
     return computeRouteProgress(
       rawOriginCoords,
       routeData.path,
       navSteps,
       ARRIVAL_THRESHOLD_METERS
     );
-  }, [rawOriginCoords, routeData, navSteps]);
+  }, [
+    rawOriginCoords,
+    displayOriginCoords,
+    routeData,
+    navSteps,
+    isLiveLockedNav,
+    liveLockedDisplayS,
+    liveOffPathDistanceM,
+  ]);
 
   const effectiveNearbyHeading =
     navProgress?.currentSegmentBearingDeg ?? userHeadingDeg;
@@ -467,16 +576,37 @@ function HomePageContent() {
     lang,
   ]);
 
-  // 2. Real-time distance to destination building
+  // 2. Real-time distance to destination arrival point (Orange arrival doorway if present, fallback to Green building center)
   const distanceToTargetMeters = useMemo(() => {
     if (!targetBuilding) return null;
+    let destLat = targetBuilding.lat;
+    let destLng = targetBuilding.lng;
+    const isRouteForTarget =
+      routeData &&
+      (routeData.target_building_id ?? routeData.target_building?.id) ===
+        targetBuilding.id;
+    if (isRouteForTarget) {
+      if (
+        typeof routeData.arrival_lat === "number" &&
+        typeof routeData.arrival_lng === "number" &&
+        Number.isFinite(routeData.arrival_lat) &&
+        Number.isFinite(routeData.arrival_lng)
+      ) {
+        destLat = routeData.arrival_lat;
+        destLng = routeData.arrival_lng;
+      } else if (routeData.path && routeData.path.length > 0) {
+        const lastPt = routeData.path[routeData.path.length - 1];
+        destLat = lastPt[0];
+        destLng = lastPt[1];
+      }
+    }
     return calculateDistanceMeters(
       displayOriginCoords[0],
       displayOriginCoords[1],
-      targetBuilding.lat,
-      targetBuilding.lng
+      destLat,
+      destLng
     );
-  }, [displayOriginCoords, targetBuilding]);
+  }, [displayOriginCoords, targetBuilding, routeData]);
 
   const effectiveOriginLabel = useMemo(() => {
     if (mockGpsEnabled) {
@@ -650,6 +780,9 @@ function HomePageContent() {
             filteredCoords: null,
             tier: accuracy <= GOOD_ACCURACY_M ? "good" : accuracy <= 40 ? "medium" : "weak",
             snapped: false,
+            lockState: "OFF_PATH",
+            progressS: null,
+            offPathM: 0,
             reason: "out_of_bounds",
           });
         }
@@ -697,6 +830,9 @@ function HomePageContent() {
               filteredCoords: activeQrAnchor,
               tier: anchorTier,
               snapped: false,
+              lockState: routeLockStateRef.current,
+              progressS: null,
+              offPathM: 0,
               reason: "qr_anchor_locked",
             });
           }
@@ -721,6 +857,7 @@ function HomePageContent() {
         {
           activeRoutePath: activeRoutePathRef.current,
           isNavigating: isNavigatingRef.current,
+          isMockGps: mockGpsEnabledRef.current,
         }
       );
 
@@ -748,6 +885,9 @@ function HomePageContent() {
           filteredCoords: result.accepted ? result.displayCoords : null,
           tier: result.tier,
           snapped: result.isSnappedToRoute,
+          lockState: result.routeLockState,
+          progressS: result.lockedProgressS,
+          offPathM: result.distanceFromRouteMeters,
           reason: result.reason,
         });
       }
@@ -828,13 +968,31 @@ function HomePageContent() {
       }
 
       if (isNavigatingRef.current) {
-        // Update MapLibre marker, accuracy halo, weak opacity & camera imperatively (zero React overhead)
-        mapControllerRef.current?.updateLivePose(nextDisplayCoords, nextHeading, {
-          followCamera: followUserRef.current && !result.isHeld,
-          useJumpTo: false,
+        if (routeLockStateRef.current !== result.routeLockState) {
+          routeLockStateRef.current = result.routeLockState;
+          setRouteLockState(result.routeLockState);
+        }
+        setLiveOffPathDistanceM(result.distanceFromRouteMeters);
+
+        // Drive 60 FPS locked route glide (or OFF_PATH fallback) imperatively with zero per-frame React overhead
+        mapControllerRef.current?.updateLockedRouteTarget({
+          routeLockState: result.routeLockState,
+          targetS: result.lockedProgressS,
+          rawCoords: nextRawCoords,
+          displayCoords: nextDisplayCoords,
+          compassHeadingDeg: hasFreshCompass ? liveHeadingRef.current : null,
+          isStationary: result.isStationary,
+          followCamera:
+            followUserRef.current &&
+            (!result.isHeld || result.routeLockState === "ON_PATH_LOCKED"),
           accuracyMeters: roundedAccuracy,
           signalTier: result.tier,
         });
+
+        if (result.routeLockState === "OFF_PATH") {
+          setLiveLockedDisplayS(null);
+        }
+
         // Throttle React UI state updates (ETA / remaining meters / turns) to >= 1m change or >= 350ms
         const nowPerf = performance.now();
         if (
@@ -843,7 +1001,7 @@ function HomePageContent() {
         ) {
           lastNavGpsCommitAtRef.current = nowPerf;
           setUserGpsCoords(nextRawCoords);
-          if (headingChanged) {
+          if (headingChanged && result.routeLockState !== "ON_PATH_LOCKED") {
             setUserHeadingDeg(nextHeading);
           }
         }
@@ -1175,13 +1333,13 @@ function HomePageContent() {
       );
 
       // Edge Case 2: If no watchPosition callback arrives for > 11s under a covered roof,
-      // gracefully degrade to "weak" signal & suppress Auto-Reroute until fresh GPS returns.
+      // gracefully degrade to "weak" signal & suppress Auto-Reroute while preserving ON_PATH_LOCKED & s.
       if (lastRefMs > 0 && now - lastRefMs >= STALE_GPS_TIMEOUT_MS) {
         if (gpsSignalTierRef.current !== "weak") {
           gpsSignalTierRef.current = "weak";
           setGpsSignalTier("weak");
         }
-        gpsFilterRef.current?.notifyRouteChanged();
+        gpsFilterRef.current?.markSignalStale();
         setShowWeakSignalPill(true);
         return;
       }
@@ -1223,7 +1381,13 @@ function HomePageContent() {
       liveHeadingRef.current = smoothed;
 
       if (isNavigatingRef.current) {
-        // Imperatively rotate marker & camera without triggering React re-render storm
+        if (routeLockStateRef.current === "ON_PATH_LOCKED") {
+          // When ON_PATH_LOCKED, never overwrite marker coordinates or snap raw compass directly;
+          // feed compass into the 8 deg deadband path-aligned heading stabilizer instead.
+          mapControllerRef.current?.updateCompassHeading(smoothed);
+          return;
+        }
+        // OFF_PATH navigation: imperatively rotate marker & camera without triggering React re-render storm
         mapControllerRef.current?.updateLivePose(
           liveCoordsRef.current,
           smoothed,
@@ -1332,6 +1496,16 @@ function HomePageContent() {
       target: MapNode,
       options?: { isAutoReroute?: boolean; startNodeId?: number | null }
     ) => {
+      if (target.is_active === false) {
+        setRouteData(null);
+        setIsLoadingRoute(false);
+        setRouteError(
+          langRef.current === "en"
+            ? "This building is temporarily closed and cannot be navigated to."
+            : "อาคารนี้ปิดใช้งานชั่วคราว ไม่สามารถนำทางได้"
+        );
+        return;
+      }
       // Cancel any in-flight /api/route request immediately so rapid building clicks never race
       if (routeAbortControllerRef.current) {
         routeAbortControllerRef.current.abort();
@@ -1789,8 +1963,9 @@ function HomePageContent() {
 
   // Primary "Start Navigation" — enters Real GPS Navigation immediately (directional arrow, clean HUD)
   const handleStartNavigation = useCallback(() => {
-    if (!routeData || !targetBuilding) return;
+    if (!routeData || !targetBuilding || targetBuilding.is_active === false) return;
     requestCompassPermission();
+    if (voiceEnabled) unlockSpeechSynthesis();
     dismissedArrivalKeyRef.current = null;
     setShowArrivalModal(false);
     setHasArrivedCurrentTarget(false);
@@ -1815,6 +1990,15 @@ function HomePageContent() {
         : routeData.path[0];
       qrAnchorCoordsRef.current = isStartingFromQr ? seedStart : null;
       gpsFilterRef.current?.reset(seedStart);
+      const seeded = gpsFilterRef.current?.seedNavigationStart(
+        seedStart,
+        5,
+        routeData.path
+      );
+      routeLockStateRef.current = seeded?.routeLockState ?? "OFF_PATH";
+      setRouteLockState(routeLockStateRef.current);
+      setLiveLockedDisplayS(seeded?.lockedProgressS ?? null);
+      setLiveOffPathDistanceM(seeded?.distanceFromRouteMeters ?? 0);
       setShowLowAccuracyStartGuard(false);
       setOriginMode("gps");
       setOriginBuildingId(null);
@@ -1825,6 +2009,22 @@ function HomePageContent() {
       gpsFilterRef.current?.reset(
         hasInitialGpsFixRef.current ? liveCoordsRef.current : null
       );
+      if (hasInitialGpsFixRef.current && routeData.path.length >= 2) {
+        const seeded = gpsFilterRef.current?.seedNavigationStart(
+          liveCoordsRef.current,
+          lastGpsAccuracyRef.current ?? 15,
+          routeData.path
+        );
+        routeLockStateRef.current = seeded?.routeLockState ?? "OFF_PATH";
+        setRouteLockState(routeLockStateRef.current);
+        setLiveLockedDisplayS(seeded?.lockedProgressS ?? null);
+        setLiveOffPathDistanceM(seeded?.distanceFromRouteMeters ?? 0);
+      } else {
+        routeLockStateRef.current = "OFF_PATH";
+        setRouteLockState("OFF_PATH");
+        setLiveLockedDisplayS(null);
+        setLiveOffPathDistanceM(0);
+      }
       // Start-Point Guard: do not block navigation, but offer a gentle 1-tap manual-origin helper chip
       // if current GPS accuracy is > 25m or signal tier is weak.
       const isLowStartAccuracy =
@@ -1870,6 +2070,7 @@ function HomePageContent() {
   // Secondary "3D Guided Tour" — separate walkthrough mode with 3D standing avatar, speed control, and step skipping
   const handleStartGuidedTour = useCallback(() => {
     if (!routeData || !targetBuilding || routeData.path.length < 2) return;
+    if (voiceEnabled) unlockSpeechSynthesis();
     preTourCoordsRef.current = liveCoordsRef.current;
     dismissedArrivalKeyRef.current = null;
     setShowArrivalModal(false);
@@ -1921,6 +2122,7 @@ function HomePageContent() {
   const handleSwitchToRealNavigation = useCallback(() => {
     if (!routeData || !targetBuilding) return;
     requestCompassPermission();
+    if (voiceEnabled) unlockSpeechSynthesis();
     stopThaiNavigationSpeech();
     spokenKeysRef.current.clear();
 
@@ -1937,6 +2139,22 @@ function HomePageContent() {
       gpsFilterRef.current?.reset(
         hasInitialGpsFixRef.current ? liveCoordsRef.current : null
       );
+    }
+    if (hasInitialGpsFixRef.current && routeData.path.length >= 2) {
+      const seeded = gpsFilterRef.current?.seedNavigationStart(
+        liveCoordsRef.current,
+        lastGpsAccuracyRef.current ?? 15,
+        routeData.path
+      );
+      routeLockStateRef.current = seeded?.routeLockState ?? "OFF_PATH";
+      setRouteLockState(routeLockStateRef.current);
+      setLiveLockedDisplayS(seeded?.lockedProgressS ?? null);
+      setLiveOffPathDistanceM(seeded?.distanceFromRouteMeters ?? 0);
+    } else {
+      routeLockStateRef.current = "OFF_PATH";
+      setRouteLockState("OFF_PATH");
+      setLiveLockedDisplayS(null);
+      setLiveOffPathDistanceM(0);
     }
     const isLowStartAccuracy =
       (lastGpsAccuracyRef.current !== null &&
@@ -2037,6 +2255,11 @@ function HomePageContent() {
     gpsFilterRef.current?.reset(
       hasInitialGpsFixRef.current ? liveCoordsRef.current : null
     );
+    mapControllerRef.current?.resetLiveGlide();
+    routeLockStateRef.current = "OFF_PATH";
+    setRouteLockState("OFF_PATH");
+    setLiveLockedDisplayS(null);
+    setLiveOffPathDistanceM(0);
     setShowWeakSignalPill(false);
     setShowLowAccuracyStartGuard(false);
     setIsPreviewingRoute(false);
@@ -2067,7 +2290,9 @@ function HomePageContent() {
   const handleToggleVoice = useCallback(() => {
     setVoiceEnabled((prev) => {
       const next = !prev;
-      if (!next) {
+      if (next) {
+        unlockSpeechSynthesis();
+      } else {
         stopThaiNavigationSpeech();
       }
       return next;
@@ -2110,6 +2335,15 @@ function HomePageContent() {
   }, [routeData]);
 
   const handleSelectRoute = useCallback((building: MapNode) => {
+    if (building.is_active === false) {
+      setDetailBuilding(building);
+      setFocusedNode(building);
+      setActiveChipId(null);
+      setActiveQuickMenu(null);
+      setPanelView("detail");
+      setSheetDetent("half");
+      return;
+    }
     dismissedArrivalKeyRef.current = null;
     setShowArrivalModal(false);
     setHasArrivedCurrentTarget(false);
@@ -2311,6 +2545,10 @@ function HomePageContent() {
       if (next) {
         setOriginMode("gps");
         setOriginBuildingId(null);
+        routeLockStateRef.current = "OFF_PATH";
+        setRouteLockState("OFF_PATH");
+        setLiveLockedDisplayS(null);
+        mapControllerRef.current?.resetLiveGlide();
       } else {
         setIsMockWalking(false);
       }
@@ -2683,9 +2921,13 @@ function HomePageContent() {
     headingUpMode,
     locateTrigger,
     isSnappedToPath: snapResult.isSnapped,
+    routeLockState: isLiveLockedNav ? "ON_PATH_LOCKED" : ("OFF_PATH" as RouteLockState),
     closestPointOnPath: snapResult.closestPointOnPath,
     offPathDistanceM:
-      originMode === "gps" ? snapResult.distanceFromPathMeters : 0,
+      originMode === "gps" && !isLiveLockedNav
+        ? snapResult.distanceFromPathMeters
+        : 0,
+    onLiveDisplaySChange: handleLiveDisplaySChange,
     isAutoRerouting,
     distanceToTargetMeters,
     focusedNode,
@@ -3199,6 +3441,38 @@ function HomePageContent() {
                   </span>
                 </div>
                 <div className="space-y-1">
+                  <div className="flex items-center flex-wrap gap-1.5 pb-1 mb-1 border-b border-white/10">
+                    <span
+                      className={
+                        !mockGpsEnabled && routeLockState === "ON_PATH_LOCKED"
+                          ? "px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold"
+                          : "px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 font-bold"
+                      }
+                    >
+                      {!mockGpsEnabled && routeLockState === "ON_PATH_LOCKED"
+                        ? "LOCKED"
+                        : "OFF"}
+                    </span>
+                    <span>
+                      s=
+                      {liveLockedDisplayS !== null
+                        ? `${Math.round(liveLockedDisplayS)}m`
+                        : gpsDebugInfo.progressS !== null
+                          ? `${Math.round(gpsDebugInfo.progressS)}m`
+                          : "n/a"}
+                    </span>
+                    <span className="text-white/25">·</span>
+                    <span>
+                      acc=
+                      {gpsDebugInfo.rawAccuracy !== null
+                        ? `${gpsDebugInfo.rawAccuracy}m`
+                        : "n/a"}
+                    </span>
+                    <span className="text-white/25">·</span>
+                    <span>
+                      off={Math.round(gpsDebugInfo.offPathM || snapResult.distanceFromPathMeters)}m
+                    </span>
+                  </div>
                   <div>
                     <span className="text-slate-400">RAW: </span>
                     {rawPt

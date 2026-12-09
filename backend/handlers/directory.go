@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -424,6 +425,17 @@ func CreateServicePoint(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถสร้างจุดบริการได้"})
 		return
 	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "service_point_create",
+		ActionLabel: "เพิ่มจุดบริการ",
+		EntityType:  "service_point",
+		EntityID:    item.ID,
+		BadgeText:   "จุดบริการ",
+		TargetTitle: item.Name,
+		Summary:     fmt.Sprintf("เพิ่มจุดบริการ \"%s\" (%s)", item.Name, item.Type),
+		Before:      nil,
+		After:       item,
+	})
 	c.JSON(http.StatusCreated, item)
 }
 
@@ -454,6 +466,7 @@ func UpdateServicePoint(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบจุดบริการที่ต้องการแก้ไข"})
 		return
 	}
+	beforeSnap := item
 
 	item.NodeID = req.NodeID
 	if strings.TrimSpace(req.Type) != "" {
@@ -470,6 +483,17 @@ func UpdateServicePoint(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถบันทึกจุดบริการได้"})
 		return
 	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "service_point_update",
+		ActionLabel: "แก้ไขจุดบริการ",
+		EntityType:  "service_point",
+		EntityID:    item.ID,
+		BadgeText:   "จุดบริการ",
+		TargetTitle: item.Name,
+		Summary:     fmt.Sprintf("แก้ไขจุดบริการ \"%s\"", item.Name),
+		Before:      beforeSnap,
+		After:       item,
+	})
 	c.JSON(http.StatusOK, item)
 }
 
@@ -477,6 +501,11 @@ func DeleteServicePoint(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil || id == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "รหัสจุดบริการไม่ถูกต้อง"})
+		return
+	}
+	var before models.ServicePoint
+	if err := config.DB.First(&before, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบจุดบริการที่ต้องการลบ"})
 		return
 	}
 	res := config.DB.Delete(&models.ServicePoint{}, id)
@@ -488,6 +517,17 @@ func DeleteServicePoint(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบจุดบริการที่ต้องการลบ"})
 		return
 	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "service_point_delete",
+		ActionLabel: "ลบจุดบริการ",
+		EntityType:  "service_point",
+		EntityID:    before.ID,
+		BadgeText:   "จุดบริการ",
+		TargetTitle: before.Name,
+		Summary:     fmt.Sprintf("ลบจุดบริการ \"%s\"", before.Name),
+		Before:      before,
+		After:       nil,
+	})
 	c.JSON(http.StatusOK, gin.H{"message": "ลบจุดบริการเรียบร้อยแล้ว", "id": id})
 }
 
@@ -518,9 +558,10 @@ func parseAnnouncementImageList(raw models.JSONB) []string {
 	return urls
 }
 
-// cleanupUnreferencedAnnouncementImages safely deletes uploaded image files from disk
-// only if they reside strictly inside `uploads/` and are not referenced by any remaining announcement.
-func cleanupUnreferencedAnnouncementImages(candidateURLs []string) int {
+// cleanupUnreferencedUploadImages safely deletes uploaded image files from disk
+// ONLY if they reside strictly inside `uploads/` and are NOT referenced by ANY
+// remaining announcement (`announcements.images`) OR building/node (`map_nodes.image_url`, `map_nodes.image_urls`).
+func cleanupUnreferencedUploadImages(candidateURLs []string) int {
 	if len(candidateURLs) == 0 || config.DB == nil {
 		return 0
 	}
@@ -530,17 +571,48 @@ func cleanupUnreferencedAnnouncementImages(candidateURLs []string) int {
 		return 0
 	}
 
-	// Collect all image URLs still referenced by any remaining announcement
-	var remaining []models.Announcement
 	referenced := make(map[string]struct{})
-	if err := config.DB.Select("images").Find(&remaining).Error; err == nil {
-		for _, a := range remaining {
-			for _, u := range parseAnnouncementImageList(a.Images) {
-				referenced[strings.TrimSpace(u)] = struct{}{}
+
+	// 1. Collect all image URLs still referenced by any announcement
+	var remainingAnnouncements []models.Announcement
+	if err := config.DB.Select("images").Find(&remainingAnnouncements).Error; err != nil {
+		log.Printf("[Uploads] Abort orphan cleanup: failed to inspect announcements references: %v", err)
+		return 0
+	}
+	for _, a := range remainingAnnouncements {
+		for _, u := range parseAnnouncementImageList(a.Images) {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				referenced[trimmed] = struct{}{}
 			}
 		}
 	}
 
+	// 2. Collect all image URLs still referenced by any map_node (building/node cover + gallery)
+	var remainingNodes []struct {
+		ImageURL  string       `gorm:"column:image_url"`
+		ImageURLs models.JSONB `gorm:"column:image_urls"`
+	}
+	if err := config.DB.Table("map_nodes").Select("image_url, image_urls").Find(&remainingNodes).Error; err != nil {
+		log.Printf("[Uploads] Abort orphan cleanup: failed to inspect map_nodes references: %v", err)
+		return 0
+	}
+	for _, n := range remainingNodes {
+		if trimmed := strings.TrimSpace(n.ImageURL); trimmed != "" {
+			referenced[trimmed] = struct{}{}
+		}
+		for _, u := range parseNodeImageURLs(n.ImageURLs) {
+			if trimmed := strings.TrimSpace(u); trimmed != "" {
+				referenced[trimmed] = struct{}{}
+			}
+		}
+	}
+
+	return deleteUnreferencedFilesInDir(absUploadDir, candidateURLs, referenced)
+}
+
+// deleteUnreferencedFilesInDir performs path-traversal-safe deletion of upload files
+// not present in `referenced`. Separated as a pure filesystem helper for unit testing.
+func deleteUnreferencedFilesInDir(absUploadDir string, candidateURLs []string, referenced map[string]struct{}) int {
 	seen := make(map[string]struct{}, len(candidateURLs))
 	deletedCount := 0
 	for _, rawURL := range candidateURLs {
@@ -579,6 +651,11 @@ func cleanupUnreferencedAnnouncementImages(candidateURLs []string) int {
 	}
 
 	return deletedCount
+}
+
+// cleanupUnreferencedAnnouncementImages delegates to cross-table orphan image cleanup.
+func cleanupUnreferencedAnnouncementImages(candidateURLs []string) int {
+	return cleanupUnreferencedUploadImages(candidateURLs)
 }
 
 // PurgeExpiredAnnouncements permanently hard-deletes expired announcements (DB rows + unreferenced images).
@@ -626,17 +703,34 @@ func PurgeExpiredAnnouncements() (int, int) {
 	return int(deletedRows), deletedFiles
 }
 
-// StartAnnouncementExpiryWorker runs an initial purge on startup and periodically purges expired notices.
-func StartAnnouncementExpiryWorker(interval time.Duration) {
+// StartAnnouncementExpiryWorker runs an initial purge on startup and periodically purges expired notices
+// with panic recovery and clean cancellation via ctx.
+func StartAnnouncementExpiryWorker(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 10 * time.Minute
 	}
-	go func() {
+
+	runOnce := func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[Announcements] Recovered from panic during expiry purge: %v", r)
+			}
+		}()
 		PurgeExpiredAnnouncements()
+	}
+
+	go func() {
+		runOnce()
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for range ticker.C {
-			PurgeExpiredAnnouncements()
+		for {
+			select {
+			case <-ctx.Done():
+				log.Println("[Announcements] Expiry worker stopped cleanly")
+				return
+			case <-ticker.C:
+				runOnce()
+			}
 		}
 	}()
 }
@@ -795,6 +889,21 @@ func CreateAnnouncement(c *gin.Context) {
 		return
 	}
 	normalizeAnnouncementRecord(&item)
+	annTitle := item.Title
+	if annTitle == "" {
+		annTitle = fmt.Sprintf("ประกาศ #%d", item.ID)
+	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "announcement_create",
+		ActionLabel: "สร้างประกาศหน้าเว็บ",
+		EntityType:  "announcement",
+		EntityID:    item.ID,
+		BadgeText:   "ประกาศ",
+		TargetTitle: annTitle,
+		Summary:     fmt.Sprintf("สร้างประกาศ \"%s\" (ระดับ: %s, รูปแนบ %d รูป)", annTitle, item.Level, len(parseAnnouncementImageList(item.Images))),
+		Before:      nil,
+		After:       gin.H{"id": item.ID, "title": item.Title, "level": item.Level, "is_active": item.IsActive, "images_count": len(parseAnnouncementImageList(item.Images))},
+	})
 	c.JSON(http.StatusCreated, item)
 }
 
@@ -829,6 +938,9 @@ func UpdateAnnouncement(c *gin.Context) {
 		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบประกาศที่ต้องการแก้ไข"})
 		return
 	}
+	beforeTitle := item.Title
+	beforeActive := item.IsActive
+	beforeLevel := item.Level
 
 	oldImages := parseAnnouncementImageList(item.Images)
 
@@ -883,6 +995,21 @@ func UpdateAnnouncement(c *gin.Context) {
 	}
 
 	normalizeAnnouncementRecord(&item)
+	annTitle := item.Title
+	if annTitle == "" {
+		annTitle = fmt.Sprintf("ประกาศ #%d", item.ID)
+	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "announcement_update",
+		ActionLabel: "แก้ไขประกาศหน้าเว็บ",
+		EntityType:  "announcement",
+		EntityID:    item.ID,
+		BadgeText:   "ประกาศ",
+		TargetTitle: annTitle,
+		Summary:     fmt.Sprintf("แก้ไขประกาศ \"%s\" (สถานะ: %v, รูปแนบ %d รูป)", annTitle, item.IsActive, len(parseAnnouncementImageList(item.Images))),
+		Before:      gin.H{"id": item.ID, "title": beforeTitle, "level": beforeLevel, "is_active": beforeActive},
+		After:       gin.H{"id": item.ID, "title": item.Title, "level": item.Level, "is_active": item.IsActive, "images_count": len(parseAnnouncementImageList(item.Images))},
+	})
 	c.JSON(http.StatusOK, item)
 }
 
@@ -911,5 +1038,20 @@ func DeleteAnnouncement(c *gin.Context) {
 	}
 
 	cleanupUnreferencedAnnouncementImages(candidateImages)
+	annTitle := item.Title
+	if annTitle == "" {
+		annTitle = fmt.Sprintf("ประกาศ #%d", item.ID)
+	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "announcement_delete",
+		ActionLabel: "ลบประกาศหน้าเว็บ",
+		EntityType:  "announcement",
+		EntityID:    item.ID,
+		BadgeText:   "ประกาศ",
+		TargetTitle: annTitle,
+		Summary:     fmt.Sprintf("ลบประกาศ \"%s\"", annTitle),
+		Before:      gin.H{"id": item.ID, "title": item.Title, "level": item.Level},
+		After:       nil,
+	})
 	c.JSON(http.StatusOK, gin.H{"message": "ลบประกาศเรียบร้อยแล้ว", "id": id})
 }

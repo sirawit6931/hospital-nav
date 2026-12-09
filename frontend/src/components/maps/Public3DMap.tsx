@@ -52,12 +52,14 @@ import {
 } from "@/lib/hospital3d";
 import {
   computeCumulativeDistances,
+  computePathAlignedHeading,
+  samplePointAndBearingAtDistance,
   type ActiveNavigationProgress,
 } from "@/lib/navigation";
 import ActiveNavigationOverlay from "@/components/ActiveNavigationOverlay";
 import LanguageToggle from "@/components/LanguageToggle";
 import { useLanguage } from "@/contexts/LanguageContext";
-import type { GpsSignalTier } from "@/utils/gpsFilter";
+import type { GpsSignalTier, RouteLockState } from "@/utils/gpsFilter";
 import {
   formatDistance,
   formatFloorCount,
@@ -85,6 +87,18 @@ function isWebGL2Available(): boolean {
   }
 }
 
+export interface LiveLockedRoutePose {
+  routeLockState: RouteLockState;
+  targetS: number | null;
+  rawCoords: [number, number];
+  displayCoords: [number, number];
+  compassHeadingDeg: number | null;
+  isStationary: boolean;
+  followCamera?: boolean;
+  accuracyMeters?: number | null;
+  signalTier?: GpsSignalTier;
+}
+
 export interface Public3DMapLiveController {
   updateLivePose: (
     coords: [number, number],
@@ -100,6 +114,9 @@ export interface Public3DMapLiveController {
       headingOnly?: boolean;
     }
   ) => void;
+  updateLockedRouteTarget: (pose: LiveLockedRoutePose) => void;
+  updateCompassHeading: (headingDeg: number) => void;
+  resetLiveGlide: () => void;
 }
 
 interface Public3DMapProps {
@@ -124,8 +141,10 @@ interface Public3DMapProps {
   headingUpMode: boolean;
   locateTrigger: number;
   isSnappedToPath: boolean;
+  routeLockState?: RouteLockState;
   closestPointOnPath?: [number, number] | null;
   offPathDistanceM?: number;
+  onLiveDisplaySChange?: (displayS: number) => void;
   isAutoRerouting: boolean;
   distanceToTargetMeters: number | null;
   focusedNode: MapNode | null;
@@ -593,6 +612,14 @@ const INDOOR_NODE_TYPE_LABEL: Record<string, string> = {
   building: "จุดหมาย",
 };
 
+const INDOOR_NODE_TYPE_LABEL_EN: Record<string, string> = {
+  building_entrance: "Entrance",
+  indoor_walkway: "Walkway",
+  elevator: "Elevator",
+  stairs: "Stairs",
+  building: "Destination",
+};
+
 const BUILDING_INTERACTIVE_LAYERS = [
   "buildings-3d",
   ...PUBLIC_OPACITY_BUCKET_LAYER_IDS,
@@ -647,8 +674,10 @@ function Public3DMap({
   headingUpMode,
   locateTrigger,
   isSnappedToPath,
+  routeLockState = "OFF_PATH",
   closestPointOnPath = null,
   offPathDistanceM = 0,
+  onLiveDisplaySChange,
   isAutoRerouting,
   distanceToTargetMeters,
   focusedNode,
@@ -740,12 +769,24 @@ function Public3DMap({
       group.push(node);
       groups.set(node.building_node_id, group);
     }
-    return Array.from(groups.entries()).map(([buildingId, nodes]) => ({
-      buildingId,
-      nodes,
-      building: buildings.find((building) => building.id === buildingId),
-      floors: Array.from(new Set(nodes.map((node) => node.floor.trim()))),
-    }));
+    return Array.from(groups.entries())
+      .filter(([, groupNodes]) =>
+        // Only activate the indoor floor-picker when the route traverses actual indoor nodes
+        // or specifies a floor — never for a standalone outdoor Orange building_entrance arrival dot.
+        groupNodes.some(
+          (n) =>
+            n.node_type === "indoor_walkway" ||
+            n.node_type === "elevator" ||
+            n.node_type === "stairs" ||
+            n.floor.trim() !== ""
+        )
+      )
+      .map(([buildingId, nodes]) => ({
+        buildingId,
+        nodes,
+        building: buildings.find((building) => building.id === buildingId),
+        floors: Array.from(new Set(nodes.map((node) => node.floor.trim()))),
+      }));
   }, [routeData?.route_nodes, buildings]);
 
   const selectedIndoorBuildingId = indoorBuildingRoutes.some(
@@ -1066,6 +1107,105 @@ function Public3DMap({
   const isMockWalkingLocalRef = useRef<boolean>(isMockWalking);
   const gpsStatusLocalRef = useRef(gpsStatus);
   const gpsSignalTierLocalRef = useRef<GpsSignalTier>(gpsSignalTier);
+  const routeLockStateRef = useRef<RouteLockState>(routeLockState);
+  const onLiveDisplaySChangeRef = useRef(onLiveDisplaySChange);
+
+  useEffect(() => {
+    routeLockStateRef.current = routeLockState;
+  }, [routeLockState]);
+
+  useEffect(() => {
+    onLiveDisplaySChangeRef.current = onLiveDisplaySChange;
+  }, [onLiveDisplaySChange]);
+
+  // Precomputed active route polyline + cumulative distances for zero-allocation 60 FPS 1D glide
+  const activeRouteGeom = useMemo(() => {
+    const path = routeData?.path ?? null;
+    if (!path || path.length < 2) {
+      return { path: null as [number, number][] | null, cum: [] as number[] };
+    }
+    return { path, cum: computeCumulativeDistances(path) };
+  }, [routeData?.path]);
+
+  const routePathRef = useRef<[number, number][] | null>(activeRouteGeom.path);
+  const routeCumRef = useRef<number[]>(activeRouteGeom.cum);
+
+  const liveGlideRef = useRef<{
+    active: boolean;
+    rafId: number;
+    targetS: number;
+    displayS: number;
+    initialized: boolean;
+    currentBearingDeg: number;
+    bearingInitialized: boolean;
+    isTurning: boolean;
+    compassHeadingDeg: number | null;
+    isStationary: boolean;
+    followCamera: boolean;
+    accuracyMeters: number | null;
+    signalTier: GpsSignalTier;
+    lastFrameAt: number;
+    lastTargetUpdateAt: number;
+    lastUiReportAt: number;
+    lastReportedDisplayS: number;
+    lastHaloS: number;
+    lastHaloAcc: number | null;
+  }>({
+    active: false,
+    rafId: 0,
+    targetS: 0,
+    displayS: 0,
+    initialized: false,
+    currentBearingDeg: 0,
+    bearingInitialized: false,
+    isTurning: false,
+    compassHeadingDeg: null,
+    isStationary: false,
+    followCamera: false,
+    accuracyMeters: null,
+    signalTier: "good",
+    lastFrameAt: 0,
+    lastTargetUpdateAt: 0,
+    lastUiReportAt: 0,
+    lastReportedDisplayS: -999,
+    lastHaloS: -999,
+    lastHaloAcc: null,
+  });
+
+  const stopLiveGlideLoop = useCallback((resetState = false) => {
+    const g = liveGlideRef.current;
+    if (g.rafId) {
+      window.cancelAnimationFrame(g.rafId);
+      g.rafId = 0;
+    }
+    g.lastFrameAt = 0;
+    if (resetState) {
+      g.active = false;
+      g.initialized = false;
+      g.bearingInitialized = false;
+      g.isTurning = false;
+      g.lastReportedDisplayS = -999;
+      g.lastHaloS = -999;
+    }
+  }, []);
+
+  useEffect(() => {
+    routePathRef.current = activeRouteGeom.path;
+    routeCumRef.current = activeRouteGeom.cum;
+    stopLiveGlideLoop(true);
+  }, [activeRouteGeom, stopLiveGlideLoop]);
+
+  useEffect(() => {
+    if (!isNavigating || isGuidedTourMode || isSimulatingWalk || mockGpsEnabled) {
+      stopLiveGlideLoop(true);
+    }
+  }, [isNavigating, isGuidedTourMode, isSimulatingWalk, mockGpsEnabled, stopLiveGlideLoop]);
+
+  useEffect(() => {
+    return () => {
+      stopLiveGlideLoop(true);
+    };
+  }, [stopLiveGlideLoop]);
 
   useEffect(() => {
     isSimulatingWalkLocalRef.current = isSimulatingWalk;
@@ -1179,6 +1319,185 @@ function Public3DMap({
   // Imperative 60fps pose & camera controller (bypasses React state completely during Active Navigation / Simulation)
   useEffect(() => {
     if (!liveControllerRef) return;
+
+    const ensureLiveGlideRunning = () => {
+      const g = liveGlideRef.current;
+      if (g.rafId || !g.active) return;
+
+      const tick = (now: number) => {
+        const state = liveGlideRef.current;
+        state.rafId = 0;
+        const map = mapRef.current;
+        const path = routePathRef.current;
+        const cum = routeCumRef.current;
+        if (
+          !state.active ||
+          !map ||
+          !path ||
+          path.length < 2 ||
+          cum.length !== path.length ||
+          !isNavigatingRef.current ||
+          isGuidedTourModeRef.current ||
+          isSimulatingWalkLocalRef.current ||
+          mockGpsRef.current
+        ) {
+          state.active = false;
+          state.lastFrameAt = 0;
+          return;
+        }
+
+        const dt =
+          state.lastFrameAt > 0
+            ? Math.min(0.1, Math.max(0.001, (now - state.lastFrameAt) / 1000))
+            : 1 / 60;
+        state.lastFrameAt = now;
+
+        // 1. Exponentially damp displayS -> targetS along the Admin route polyline
+        const sDiff = state.targetS - state.displayS;
+        if (Math.abs(sDiff) < 0.02) {
+          state.displayS = state.targetS;
+        } else {
+          const sAlpha = 1 - Math.exp(-5.5 * dt);
+          state.displayS += sDiff * sAlpha;
+        }
+
+        // 2. Sample exact [lat, lng] & tangent bearing on the Admin route polyline (zero lateral wobble)
+        const sampled = samplePointAndBearingAtDistance(path, cum, state.displayS);
+        const pt = sampled.point;
+
+        // 3. Path-aligned heading stabilization (8 deg deadband + gentle stationary compass blend)
+        let headingSettled = true;
+        if (!state.bearingInitialized) {
+          state.currentBearingDeg = sampled.bearingDeg;
+          state.bearingInitialized = true;
+          state.isTurning = false;
+        } else {
+          const headingRes = computePathAlignedHeading({
+            currentBearingDeg: state.currentBearingDeg,
+            segmentBearingDeg: sampled.bearingDeg,
+            compassHeadingDeg: state.compassHeadingDeg,
+            isStationary: state.isStationary && Math.abs(sDiff) < 0.15,
+            dtSec: dt,
+            isTurning: state.isTurning,
+          });
+          state.currentBearingDeg = headingRes.bearingDeg;
+          state.isTurning = headingRes.isTurning;
+          headingSettled = headingRes.settled;
+        }
+
+        const headingDeg = state.currentBearingDeg;
+        latestLivePoseRef.current = { coords: pt, headingDeg };
+        displayOriginCoordsRef.current = pt;
+        userHeadingDegRef.current = headingDeg;
+
+        // 4. Move & rotate directional arrow imperatively
+        if (!userMarkerRef.current) {
+          const el = document.createElement("div");
+          el.className = "pointer-events-none";
+          el.dataset.markerKind = "arrow";
+          el.dataset.mode = "live";
+          el.innerHTML = buildDirectionalUserMarkerHTML(0, false, false);
+          userMarkerRef.current = new maplibregl.Marker({
+            element: el,
+            anchor: "center",
+            rotationAlignment: "map",
+            pitchAlignment: "map",
+          })
+            .setLngLat([pt[1], pt[0]])
+            .setRotation(headingDeg)
+            .addTo(map);
+        } else {
+          userMarkerRef.current.setLngLat([pt[1], pt[0]]);
+          userMarkerRef.current.setRotation(headingDeg);
+        }
+
+        const markerEl = userMarkerRef.current.getElement();
+        if (markerEl) {
+          markerEl.style.transition = "opacity 220ms ease";
+          markerEl.style.opacity = state.signalTier === "weak" ? "0.7" : "1";
+        }
+
+        // 5. Throttle accuracy halo GeoJSON upload (only when moved >= 0.75m or accuracy changed)
+        if (
+          Math.abs(state.displayS - state.lastHaloS) >= 0.75 ||
+          state.accuracyMeters !== state.lastHaloAcc
+        ) {
+          state.lastHaloS = state.displayS;
+          state.lastHaloAcc = state.accuracyMeters;
+          const hideHalo = gpsStatusLocalRef.current !== "ready";
+          syncUserAccuracyHalo(map, pt, state.accuracyMeters, hideHalo);
+        }
+
+        // 6. Geometric X-Ray occlusion (internally throttled to 85ms)
+        if (!isPreviewingRouteRef.current) {
+          applyGhostRef.current(pt, headingDeg);
+        }
+
+        // 7. Critically-damped 60 FPS chase camera follow
+        if (
+          state.followCamera &&
+          followUserRef.current &&
+          !isPreviewingRouteRef.current &&
+          now >= recenterEasingUntilRef.current
+        ) {
+          const targetZoom = clampChaseZoom(chaseZoomRef.current);
+          const chase = getChaseCameraConfig(targetZoom);
+          const lookAhead = offsetCoordsAlongBearing(
+            pt,
+            headingDeg,
+            CHASE_LOOKAHEAD_METERS
+          );
+          const curCenter = map.getCenter();
+          const posAlpha = 1 - Math.exp(-CHASE_POS_DAMPING_SPEED * dt);
+          const nextLng = curCenter.lng + (lookAhead[1] - curCenter.lng) * posAlpha;
+          const nextLat = curCenter.lat + (lookAhead[0] - curCenter.lat) * posAlpha;
+
+          const curBearing = map.getBearing();
+          const bearingDiff = ((headingDeg - curBearing + 540) % 360) - 180;
+          const bearingAlpha = 1 - Math.exp(-CHASE_BEARING_DAMPING_SPEED * dt);
+          const smoothBearing = curBearing + bearingDiff * bearingAlpha;
+
+          const pitchAlpha = 1 - Math.exp(-CHASE_PITCH_DAMPING_SPEED * dt);
+          const zoomAlpha = 1 - Math.exp(-CHASE_ZOOM_DAMPING_SPEED * dt);
+          const curZoom = map.getZoom();
+          const curPitch = map.getPitch();
+          const smoothZoom = curZoom + (chase.zoom - curZoom) * zoomAlpha;
+          const smoothPitch = curPitch + (chase.pitch - curPitch) * pitchAlpha;
+
+          map.jumpTo({
+            center: [nextLng, nextLat],
+            bearing: smoothBearing,
+            pitch: smoothPitch,
+            zoom: smoothZoom,
+            padding: chase.padding,
+          });
+        }
+
+        // 8. Throttled displayS sync to React HUD (remaining distance & turn step banner)
+        const sSettled = Math.abs(state.targetS - state.displayS) < 0.02;
+        if (
+          (sSettled && Math.abs(state.displayS - state.lastReportedDisplayS) >= 0.05) ||
+          (now - state.lastUiReportAt >= 250 &&
+            Math.abs(state.displayS - state.lastReportedDisplayS) >= 0.8)
+        ) {
+          state.lastUiReportAt = now;
+          state.lastReportedDisplayS = state.displayS;
+          onLiveDisplaySChangeRef.current?.(state.displayS);
+        }
+
+        // 9. Auto-sleep rAF when position, heading, and camera have settled (zero idle drain)
+        const cameraSettled = now - state.lastTargetUpdateAt > 650;
+        if (!sSettled || !headingSettled || !cameraSettled) {
+          state.rafId = window.requestAnimationFrame(tick);
+        } else {
+          state.lastFrameAt = 0;
+        }
+      };
+
+      g.lastFrameAt = performance.now();
+      g.rafId = window.requestAnimationFrame(tick);
+    };
+
     liveControllerRef.current = {
       updateLivePose: (coords, headingDeg, options) => {
         const map = mapRef.current;
@@ -1359,11 +1678,79 @@ function Public3DMap({
           }
         }
       },
+      updateLockedRouteTarget: (pose) => {
+        const map = mapRef.current;
+        if (!map) return;
+
+        const isLocked =
+          pose.routeLockState === "ON_PATH_LOCKED" &&
+          typeof pose.targetS === "number" &&
+          Number.isFinite(pose.targetS) &&
+          Boolean(routePathRef.current && routePathRef.current.length >= 2) &&
+          !mockGpsRef.current &&
+          !isGuidedTourModeRef.current &&
+          !isSimulatingWalkLocalRef.current;
+
+        if (!isLocked) {
+          stopLiveGlideLoop(true);
+          liveControllerRef.current?.updateLivePose(
+            pose.displayCoords,
+            pose.compassHeadingDeg ?? userHeadingDegRef.current,
+            {
+              followCamera: pose.followCamera,
+              useJumpTo: false,
+              accuracyMeters: pose.accuracyMeters,
+              signalTier: pose.signalTier,
+            }
+          );
+          return;
+        }
+
+        // Immediately hide off-path dashed connector when locked
+        const connectorSrc = map.getSource("connector") as
+          | maplibregl.GeoJSONSource
+          | undefined;
+        if (connectorSrc && connectorHasDataRef.current) {
+          connectorHasDataRef.current = false;
+          connectorSrc.setData(EMPTY_FC);
+        }
+
+        const g = liveGlideRef.current;
+        const targetS = pose.targetS as number;
+        g.active = true;
+        g.targetS = targetS;
+        if (!g.initialized) {
+          g.displayS = targetS;
+          g.initialized = true;
+          g.lastReportedDisplayS = targetS;
+          onLiveDisplaySChangeRef.current?.(targetS);
+        }
+        g.compassHeadingDeg = pose.compassHeadingDeg;
+        g.isStationary = pose.isStationary;
+        g.followCamera = Boolean(pose.followCamera);
+        g.accuracyMeters = pose.accuracyMeters ?? null;
+        g.signalTier = pose.signalTier ?? gpsSignalTierLocalRef.current;
+        g.lastTargetUpdateAt = performance.now();
+
+        ensureLiveGlideRunning();
+      },
+      updateCompassHeading: (headingDeg) => {
+        const g = liveGlideRef.current;
+        g.compassHeadingDeg = headingDeg;
+        if (g.active) {
+          g.lastTargetUpdateAt = performance.now();
+          ensureLiveGlideRunning();
+        }
+      },
+      resetLiveGlide: () => {
+        stopLiveGlideLoop(true);
+      },
     };
     return () => {
+      stopLiveGlideLoop(true);
       liveControllerRef.current = null;
     };
-  }, [liveControllerRef, syncAvatarGroundHalo, syncUserAccuracyHalo]);
+  }, [liveControllerRef, syncAvatarGroundHalo, syncUserAccuracyHalo, stopLiveGlideLoop]);
 
   useEffect(() => {
     mockGpsRef.current = mockGpsEnabled;
@@ -2818,14 +3205,21 @@ function Public3DMap({
           typeof rawNameEn === "string" && rawNameEn.trim().length > 0
             ? rawNameEn.trim()
             : null;
+        const baseEn =
+          nodeNameEn || translatePlaceName(p.short_name || p.name, "en");
+        const baseFullEn =
+          nodeNameEn || translatePlaceName(p.name || p.short_name, "en");
+        const closedSuffix = p.is_disabled ? " (Temporarily Closed)" : "";
         return {
           ...feat,
           properties: {
             ...p,
-            short_name:
-              nodeNameEn || translatePlaceName(p.short_name || p.name, "en"),
-            name:
-              nodeNameEn || translatePlaceName(p.name || p.short_name, "en"),
+            short_name: baseEn.includes("Closed")
+              ? baseEn
+              : `${baseEn.replace(/\s*\(ปิดใช้งาน\)\s*$/, "")}${closedSuffix}`,
+            name: baseFullEn.includes("Closed")
+              ? baseFullEn
+              : `${baseFullEn.replace(/\s*\(ปิดใช้งาน\)\s*$/, "")}${closedSuffix}`,
           },
         };
       }
@@ -3141,7 +3535,9 @@ function Public3DMap({
     });
   }, [selectedIndoorBuildingId, activeIndoorFloor, activeIndoorPath, mapReady]);
 
-  // Sync Target Destination Pulsing Pin (reuse existing Marker instance to prevent flicker)
+  // Sync Target Destination Pulsing Pin (reuse existing Marker instance to prevent flicker).
+  // When a route is active for this building, anchor the pin cleanly at the Orange arrival
+  // point (arrival_lat/lng or last point of routeData.path) while the 3D building block stays highlighted.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
@@ -3152,11 +3548,30 @@ function Public3DMap({
       return;
     }
 
+    let pinLat = targetBuilding.lat;
+    let pinLng = targetBuilding.lng;
+    const isRouteForTarget =
+      routeData &&
+      (routeData.target_building_id ?? routeData.target_building?.id) ===
+        targetBuilding.id;
+    if (isRouteForTarget) {
+      if (
+        typeof routeData.arrival_lat === "number" &&
+        typeof routeData.arrival_lng === "number" &&
+        Number.isFinite(routeData.arrival_lat) &&
+        Number.isFinite(routeData.arrival_lng)
+      ) {
+        pinLat = routeData.arrival_lat;
+        pinLng = routeData.arrival_lng;
+      } else if (routeData.path && routeData.path.length > 0) {
+        const lastPt = routeData.path[routeData.path.length - 1];
+        pinLat = lastPt[0];
+        pinLng = lastPt[1];
+      }
+    }
+
     if (targetMarkerRef.current) {
-      targetMarkerRef.current.setLngLat([
-        targetBuilding.lng,
-        targetBuilding.lat,
-      ]);
+      targetMarkerRef.current.setLngLat([pinLng, pinLat]);
       return;
     }
 
@@ -3177,9 +3592,13 @@ function Public3DMap({
       anchor: "bottom",
       offset: [0, -24],
     })
-      .setLngLat([targetBuilding.lng, targetBuilding.lat])
+      .setLngLat([pinLng, pinLat])
       .addTo(map);
-  }, [targetBuilding, mapReady]);
+  }, [
+    targetBuilding,
+    routeData,
+    mapReady,
+  ]);
 
   // Sync Focused / Inspected Building Dimensional Marker with Subtle Ripple Waves
   useEffect(() => {
@@ -3284,10 +3703,12 @@ function Public3DMap({
         : buildDirectionalUserMarkerHTML(0, mockGpsEnabled, false);
     }
 
-    userMarkerRef.current.setLngLat([
-      displayOriginCoords[1],
-      displayOriginCoords[0],
-    ]);
+    if (!liveGlideRef.current.active) {
+      userMarkerRef.current.setLngLat([
+        displayOriginCoords[1],
+        displayOriginCoords[0],
+      ]);
+    }
     if (isGuidedTourMode) {
       markerEl.style.opacity = "1";
       updateCharacterWorldScale(map.getZoom());
@@ -3298,7 +3719,9 @@ function Public3DMap({
         !mockGpsEnabled && !isSimulatingWalk && gpsSignalTier === "weak"
           ? "0.7"
           : "1";
-      userMarkerRef.current.setRotation(userHeadingDeg);
+      if (!liveGlideRef.current.active) {
+        userMarkerRef.current.setRotation(userHeadingDeg);
+      }
       syncAvatarGroundHalo(map, null);
     }
 
@@ -3369,11 +3792,12 @@ function Public3DMap({
       }
     }
 
-    // Off-Path Dashed Connector: when user stands away from the admin-drawn walkway (>= 6m),
-    // draw a crisp dashed line from actual user GPS -> closest snapped entry point on the custom route.
+    // Off-Path Dashed Connector: hide completely when ON_PATH_LOCKED; show only in genuine OFF_PATH state (>= 6m).
+    const isRouteLocked = routeLockState === "ON_PATH_LOCKED";
     if (
       connectorSrc &&
       routeData &&
+      !isRouteLocked &&
       !isGuidedTourMode &&
       !isSimulatingWalk &&
       !isMockWalking &&
@@ -3429,6 +3853,7 @@ function Public3DMap({
     gpsAccuracyMeters,
     gpsSignalTier,
     isSnappedToPath,
+    routeLockState,
     closestPointOnPath,
     offPathDistanceM,
     routeData,
@@ -3794,8 +4219,8 @@ function Public3DMap({
     const map = mapRef.current;
     if (!map || !mapReady || !followUser || isPreviewingRoute) return;
     if (isNavigating) {
-      // During walk simulation, 60fps requestAnimationFrame drives the camera via jumpTo without collision
-      if (isSimulatingWalk) return;
+      // During walk simulation or locked live 60 FPS glide, rAF drives the camera via jumpTo without collision
+      if (isSimulatingWalk || liveGlideRef.current.active) return;
       const now = performance.now();
       if (
         now < recenterEasingUntilRef.current ||
@@ -4199,10 +4624,15 @@ function Public3DMap({
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-[10px] uppercase tracking-wide font-bold text-violet-700">
-                    เส้นทางย่อยภายในอาคาร
+                    {t("เส้นทางย่อยภายในอาคาร", "Indoor Route")}
                   </p>
                   <p className="text-xs font-bold text-slate-800 truncate">
-                    {activeIndoorRoute.building?.name || `อาคาร #${activeIndoorRoute.buildingId}`}
+                    {activeIndoorRoute.building
+                      ? getBuildingName(activeIndoorRoute.building, lang)
+                      : t(
+                          `อาคาร #${activeIndoorRoute.buildingId}`,
+                          `Building #${activeIndoorRoute.buildingId}`
+                        )}
                   </p>
                 </div>
                 <button
@@ -4211,8 +4641,8 @@ function Public3DMap({
                     setIndoorBuildingId(null);
                     setIndoorFloor(null);
                   }}
-                  className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center"
-                  aria-label="ออกจากมุมมองภายในอาคาร"
+                  className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center touch-manipulation cursor-pointer"
+                  aria-label={t("ออกจากมุมมองภายในอาคาร", "Exit indoor view")}
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -4223,12 +4653,14 @@ function Public3DMap({
                     key={floor || "unknown"}
                     type="button"
                     onClick={() => setIndoorFloor(floor)}
-                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors ${floor === activeIndoorFloor
+                    className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors touch-manipulation cursor-pointer ${floor === activeIndoorFloor
                       ? "bg-violet-700 border-violet-700 text-white"
                       : "bg-white border-slate-200 text-slate-700 hover:bg-violet-50"
                       }`}
                   >
-                    {floor || "ชั้นไม่ระบุ"}
+                    {floor
+                      ? translatePlaceName(floor, lang)
+                      : t("ชั้นไม่ระบุ", "Unspecified Floor")}
                   </button>
                 ))}
               </div>
@@ -4236,9 +4668,12 @@ function Public3DMap({
                 {activeIndoorRoute.nodes
                   .filter((node) => node.floor.trim() === activeIndoorFloor)
                   .map((node) =>
-                    node.name ||
-                    INDOOR_NODE_TYPE_LABEL[node.node_type] ||
-                    "จุดนำทาง"
+                    node.name
+                      ? translatePlaceName(node.name, lang)
+                      : (lang === "en"
+                          ? INDOOR_NODE_TYPE_LABEL_EN[node.node_type]
+                          : INDOOR_NODE_TYPE_LABEL[node.node_type]) ||
+                        t("จุดนำทาง", "Waypoint")
                   )
                   .join(" → ")}
               </p>
@@ -4253,11 +4688,14 @@ function Public3DMap({
                     setIndoorFloor(route.floors[0] ?? "");
                     setIndoorBuildingId(route.buildingId);
                   }}
-                  className="w-full min-h-[38px] px-2.5 rounded-xl bg-violet-50 hover:bg-violet-100 text-violet-900 text-xs font-bold flex items-center gap-2 text-left"
+                  className="w-full min-h-[38px] px-2.5 rounded-xl bg-violet-50 hover:bg-violet-100 text-violet-900 text-xs font-bold flex items-center gap-2 text-left touch-manipulation cursor-pointer"
                 >
                   <Building2 className="w-4 h-4 shrink-0" />
                   <span className="truncate">
-                    เข้าอาคาร {route.building?.name || `#${route.buildingId}`}
+                    {t(
+                      `เข้าอาคาร ${route.building ? getBuildingName(route.building, "th") : `#${route.buildingId}`}`,
+                      `Enter ${route.building ? getBuildingName(route.building, "en") : `Building #${route.buildingId}`}`
+                    )}
                   </span>
                 </button>
               ))}
@@ -4303,6 +4741,7 @@ function Public3DMap({
           tourSpeed={tourSpeed}
           totalStepsCount={totalStepsCount}
           offPathDistanceM={offPathDistanceM}
+          isRouteLocked={routeLockState === "ON_PATH_LOCKED"}
           isAutoRerouting={isAutoRerouting}
           showWeakSignalPill={showWeakSignalPill}
           showLowAccuracyStartGuard={showLowAccuracyStartGuard}
@@ -4364,7 +4803,7 @@ function Public3DMap({
                 ? t("สลับเป็นแผนที่ 2D", "Switch to 2D Map")
                 : t("สลับเป็นแผนที่ 3D", "Switch to 3D Map")
             }
-            className={`w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer ${mapViewMode === "3d"
+            className={`w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${mapViewMode === "3d"
               ? "bg-[#0F766E] text-white"
               : "text-slate-700 hover:bg-slate-100/80"
               }`}
@@ -4382,7 +4821,7 @@ function Public3DMap({
               "Layers & Display Settings"
             )}
             aria-expanded={controlsOpen}
-            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${controlsOpen || mockGpsEnabled
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${controlsOpen || mockGpsEnabled
               ? "bg-teal-50 text-[#0F766E]"
               : "text-slate-700 hover:bg-slate-100/80"
               }`}
@@ -4403,7 +4842,7 @@ function Public3DMap({
                 : t("ตำแหน่งฉัน", "My Location")
             }
             aria-label={t("ตำแหน่งฉัน", "My Location")}
-            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer ${followUser
+            className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${followUser
               ? "bg-teal-50 text-[#0F766E]"
               : "text-slate-700 hover:bg-slate-100/80"
               }`}
@@ -4426,7 +4865,7 @@ function Public3DMap({
               "เข็มทิศ / หมุนแผนที่ตามทิศ",
               "Compass / Heading-Up Mode"
             )}
-            className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer ${headingUpMode && followUser
+            className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${headingUpMode && followUser
               ? "bg-teal-50 text-[#0F766E]"
               : "text-slate-700 hover:bg-slate-100/80"
               }`}

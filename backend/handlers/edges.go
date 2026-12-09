@@ -52,6 +52,20 @@ func GetAllEdges(c *gin.Context) {
 	c.JSON(http.StatusOK, edges)
 }
 
+// hasDuplicateUndirectedEdge reports whether an undirected edge between nodeA and nodeB
+// already exists in the same map version.
+func hasDuplicateUndirectedEdge(edges []models.MapEdge, versionID, nodeA, nodeB uint) bool {
+	for _, e := range edges {
+		if e.VersionID != versionID {
+			continue
+		}
+		if (e.FromNode == nodeA && e.ToNode == nodeB) || (e.FromNode == nodeB && e.ToNode == nodeA) {
+			return true
+		}
+	}
+	return false
+}
+
 // CreateEdge creates a new map edge and calculates distance_m and LineString geom via PostGIS.
 // Enforces that both endpoints belong to the same map version.
 func CreateEdge(c *gin.Context) {
@@ -78,6 +92,26 @@ func CreateEdge(c *gin.Context) {
 		return
 	}
 	if rejectIfVersionLive(c, fromNode.VersionID) {
+		return
+	}
+
+	// Prevent overlapping duplicate undirected edges (A->B or B->A) in the same map version
+	var dupCount int64
+	if err := config.DB.Model(&models.MapEdge{}).
+		Where(
+			"version_id = ? AND ((from_node = ? AND to_node = ?) OR (from_node = ? AND to_node = ?))",
+			fromNode.VersionID, req.FromNode, req.ToNode, req.ToNode, req.FromNode,
+		).
+		Count(&dupCount).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "ไม่สามารถตรวจสอบเส้นทางซ้ำได้",
+		})
+		return
+	}
+	if dupCount > 0 {
+		c.JSON(http.StatusConflict, gin.H{
+			"error": "มีเส้นทางเชื่อมระหว่างจุดทั้งสองนี้อยู่แล้วในเวอร์ชันนี้",
+		})
 		return
 	}
 

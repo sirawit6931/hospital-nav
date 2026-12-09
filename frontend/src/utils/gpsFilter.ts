@@ -1,4 +1,9 @@
-import { calculateDistanceMeters } from "@/lib/hospital";
+import { calculateDistanceMeters } from "../lib/hospital";
+import {
+  computeCumulativeDistances,
+  projectPointOntoPolyline,
+  samplePointAndBearingAtDistance,
+} from "../lib/navigation";
 
 // =============================================================================
 // Configurable Field-Tuning Thresholds (Adaptive 3-Tier Hospital GPS Engine)
@@ -68,10 +73,10 @@ export const TELEPORT_DISTANCE_M = 25;
 export const TELEPORT_CONFIRM_COUNT = 3;
 
 /** Route-lock projection threshold during good outdoor GPS signal (meters). */
-export const ROUTE_LOCK_GOOD_M = 15;
+export const ROUTE_LOCK_GOOD_M = 14;
 
 /** Route-lock projection threshold during medium/covered-walkway GPS signal (meters). */
-export const ROUTE_LOCK_MEDIUM_M = 20;
+export const ROUTE_LOCK_MEDIUM_M = 28;
 
 /** Suppress small backward jitter along the active route polyline (meters). */
 export const BACKWARD_JITTER_SUPPRESS_M = 4.5;
@@ -85,7 +90,61 @@ export const STALE_GPS_TIMEOUT_MS = 11000;
 /** Minimum verified outdoor walk distance (meters) before releasing a scanned QR anchor. */
 export const QR_ANCHOR_RELEASE_MOVE_M = 12;
 
+// =============================================================================
+// Layer 1 & 2: Hysteresis Route-Lock & 1D Monotonic Polyline Progress Constants
+// =============================================================================
+
+/** Lock-On radius when GPS is accurate (meters). */
+export const ROUTE_LOCK_ON_DIST_M = 14;
+
+/** Open-parking-lot start exception: confident accuracy threshold (meters). */
+export const ROUTE_LOCK_START_OFFPATH_ACC_M = 12;
+
+/** Distance to path required to lock on after starting genuinely off-path (meters). */
+export const ROUTE_LOCK_START_REJOIN_M = 12;
+
+/** Accuracy above which noisy-corridor lock-on radius applies (meters). */
+export const ROUTE_LOCK_NOISY_ACC_M = 20;
+
+/** Maximum noisy-corridor lock-on radius: Math.min(28, accuracy * 0.7) (meters). */
+export const ROUTE_LOCK_NOISY_MAX_M = 28;
+
+/** Maximum accuracy allowed to count toward unlocking from ON_PATH_LOCKED -> OFF_PATH (meters). */
+export const ROUTE_UNLOCK_MAX_ACC_M = 18;
+
+/** Perpendicular distance from route required to count toward unlocking (meters). */
+export const ROUTE_UNLOCK_DIST_M = 22;
+
+/** Consecutive confident off-path fixes required to unlock ON_PATH_LOCKED -> OFF_PATH. */
+export const ROUTE_UNLOCK_CONFIRM_COUNT = 3;
+
+/** Accuracy threshold above which heavy 1D damping & jump rejection activate (meters). */
+export const PROGRESS_NOISY_ACC_M = 45;
+
+/** Maximum 1D EMA alpha when accuracy > 45m. */
+export const PROGRESS_NOISY_MAX_ALPHA = 0.12;
+
+/** Reject single-reading 1D jumps larger than this when accuracy > 45m (meters). */
+export const PROGRESS_NOISY_REJECT_JUMP_M = 18;
+
+/** Stationary deadband along the route polyline (meters). */
+export const PROGRESS_STATIONARY_DEADBAND_M = 2.5;
+
+/** Maximum forward progression speed when ON_PATH_LOCKED (m/s). */
+export const PROGRESS_MAX_WALK_SPEED_MPS = 2.8;
+
+/** Maximum accuracy allowed to confirm genuine backward walking (meters). */
+export const PROGRESS_BACKWARD_MAX_ACC_M = 20;
+
+/** Minimum backward delta required per fix to count toward backward confirmation (meters). */
+export const PROGRESS_BACKWARD_MIN_DELTA_M = 12;
+
+/** Consecutive reliable backward fixes required before allowing s to decrease. */
+export const PROGRESS_BACKWARD_CONFIRM_COUNT = 3;
+
 export type GpsSignalTier = "good" | "medium" | "weak";
+
+export type RouteLockState = "OFF_PATH" | "ON_PATH_LOCKED";
 
 export type GpsFilterStatusReason =
   | "accepted"
@@ -93,7 +152,8 @@ export type GpsFilterStatusReason =
   | "cold_start_rejected"
   | "weak_held"
   | "anti_teleport_ignored"
-  | "invalid_coords";
+  | "invalid_coords"
+  | "mock_bypass";
 
 export interface GpsReadingInput {
   lat: number;
@@ -105,6 +165,10 @@ export interface GpsReadingInput {
 export interface GpsFilterProcessOptions {
   activeRoutePath?: [number, number][] | null;
   isNavigating?: boolean;
+  /** When true, bypasses all snapping so Mock GPS markers stay at exact clicked coordinates. */
+  isMockGps?: boolean;
+  /** Optional nearby Admin walkway edge polylines for non-navigating OFF_PATH gentle snapping. */
+  nearbyWalkwaySegments?: [number, number][][] | null;
 }
 
 export interface GpsFilterResult {
@@ -114,12 +178,23 @@ export interface GpsFilterResult {
   accuracy: number;
   /** Filtered/smoothed coordinate prior to route-lock projection (or held coord when weak/rejected). */
   rawCoords: [number, number];
-  /** Final coordinate for map display (projected onto active route when within lock corridor). */
+  /** Final coordinate for map display (strictly on Admin polyline when ON_PATH_LOCKED). */
   displayCoords: [number, number];
   isHeld: boolean;
   isTeleportRejected: boolean;
   isColdStartTemporary: boolean;
   isSnappedToRoute: boolean;
+  routeLockState: RouteLockState;
+  /** Authoritative 1D distance along route polyline (meters) when ON_PATH_LOCKED; null when OFF_PATH. */
+  lockedProgressS: number | null;
+  /** Raw projected 1D distance along route polyline (meters) for diagnostics. */
+  projectedS: number | null;
+  /** Total length of active route polyline in meters (0 if no route). */
+  totalRouteLengthM: number;
+  /** Tangent bearing (deg) of the active route segment at lockedProgressS, if locked. */
+  segmentBearingDeg: number | null;
+  /** True when stationary deadband or hold suppressed movement on this reading. */
+  isStationary: boolean;
   closestPointOnRoute: [number, number] | null;
   distanceFromRouteMeters: number;
   shouldReroute: boolean;
@@ -134,12 +209,29 @@ export interface HospitalGpsFilter {
   ) => GpsFilterResult;
   /** Resets EMA, anti-teleport, route-lock progress, and hysteresis state. */
   reset: (seedCoord?: [number, number] | null) => void;
-  /** Clears route-specific projection & reroute hysteresis when a new route is loaded. */
+  /** Clears route-specific lock, progress s, & reroute hysteresis when a new route is loaded. */
   notifyRouteChanged: () => void;
+  /** Clears reroute & unlock counters during stale GPS roof silence WITHOUT losing ON_PATH_LOCKED or s. */
+  markSignalStale: () => void;
+  /** Seeds initial route-lock evaluation immediately upon starting navigation. */
+  seedNavigationStart: (
+    coord: [number, number],
+    accuracy: number,
+    routePath: [number, number][] | null,
+    timestamp?: number
+  ) => {
+    routeLockState: RouteLockState;
+    lockedProgressS: number | null;
+    displayCoords: [number, number];
+    distanceFromRouteMeters: number;
+    segmentBearingDeg: number | null;
+  };
   /** Records an external reroute trigger so cooldown remains consistent. */
   markRerouteTriggered: (timestamp?: number) => void;
   /** Returns the current held/smoothed coordinate, if any. */
   getLastCoords: () => [number, number] | null;
+  /** Returns the current route-lock state. */
+  getRouteLockState: () => RouteLockState;
 }
 
 export function classifyGpsTier(accuracyMeters: number): GpsSignalTier {
@@ -148,117 +240,12 @@ export function classifyGpsTier(accuracyMeters: number): GpsSignalTier {
   return "weak";
 }
 
-interface PolylineProjection {
-  point: [number, number];
-  distanceFromRouteMeters: number;
-  alongDistanceMeters: number;
-}
-
-function projectPointOntoPolyline(
-  point: [number, number],
-  polyline: [number, number][]
-): PolylineProjection {
-  if (polyline.length === 0) {
-    return {
-      point,
-      distanceFromRouteMeters: 0,
-      alongDistanceMeters: 0,
-    };
-  }
-  if (polyline.length === 1) {
-    return {
-      point: polyline[0],
-      distanceFromRouteMeters: calculateDistanceMeters(
-        point[0],
-        point[1],
-        polyline[0][0],
-        polyline[0][1]
-      ),
-      alongDistanceMeters: 0,
-    };
-  }
-
-  const refLatRad = (point[0] * Math.PI) / 180;
-  const mPerDegLat = 111320;
-  const mPerDegLng = 111320 * Math.cos(refLatRad);
-
-  const px = point[1] * mPerDegLng;
-  const py = point[0] * mPerDegLat;
-
-  let bestDist = Infinity;
-  let bestPoint: [number, number] = polyline[0];
-  let bestAlongM = 0;
-  let cumDistM = 0;
-
-  for (let i = 0; i < polyline.length - 1; i++) {
-    const a = polyline[i];
-    const b = polyline[i + 1];
-    const segLenM = calculateDistanceMeters(a[0], a[1], b[0], b[1]);
-
-    const ax = a[1] * mPerDegLng;
-    const ay = a[0] * mPerDegLat;
-    const bx = b[1] * mPerDegLng;
-    const by = b[0] * mPerDegLat;
-
-    const abx = bx - ax;
-    const aby = by - ay;
-    const abLenSq = abx * abx + aby * aby;
-
-    let t = 0;
-    if (abLenSq > 1e-9) {
-      t = ((px - ax) * abx + (py - ay) * aby) / abLenSq;
-      t = Math.max(0, Math.min(1, t));
-    }
-
-    const projLat = a[0] + (b[0] - a[0]) * t;
-    const projLng = a[1] + (b[1] - a[1]) * t;
-    const dist = calculateDistanceMeters(point[0], point[1], projLat, projLng);
-
-    if (dist < bestDist) {
-      bestDist = dist;
-      bestPoint = [projLat, projLng];
-      bestAlongM = cumDistM + segLenM * t;
-    }
-
-    cumDistM += segLenM;
-  }
-
-  return {
-    point: bestPoint,
-    distanceFromRouteMeters: bestDist,
-    alongDistanceMeters: bestAlongM,
-  };
-}
-
-function samplePointAtDistance(
-  polyline: [number, number][],
-  targetAlongM: number
-): [number, number] {
-  if (polyline.length === 0) return [0, 0];
-  if (polyline.length === 1 || targetAlongM <= 0) return polyline[0];
-
-  let cumM = 0;
-  for (let i = 0; i < polyline.length - 1; i++) {
-    const a = polyline[i];
-    const b = polyline[i + 1];
-    const segLenM = calculateDistanceMeters(a[0], a[1], b[0], b[1]);
-    if (cumM + segLenM >= targetAlongM) {
-      const frac = segLenM > 1e-6 ? (targetAlongM - cumM) / segLenM : 0;
-      return [a[0] + (b[0] - a[0]) * frac, a[1] + (b[1] - a[1]) * frac];
-    }
-    cumM += segLenM;
-  }
-
-  return polyline[polyline.length - 1];
-}
-
 function computeDynamicEmaAlpha(
   tier: GpsSignalTier,
   accuracy: number,
   jumpMeters: number
 ): number {
   if (tier === "good") {
-    // 0.75 at <= 5m down to 0.60 at 15m; gently damp standing-still micro-jitter
     const clampedAcc = Math.max(5, Math.min(GOOD_ACCURACY_M, accuracy));
     const ratio = (clampedAcc - 5) / (GOOD_ACCURACY_M - 5);
     const baseAlpha = 0.75 - ratio * 0.15;
@@ -269,7 +256,6 @@ function computeDynamicEmaAlpha(
   }
 
   if (tier === "medium") {
-    // 0.35 at 15m down to 0.20 at 40m for smooth indoor/covered-walkway gliding
     const clampedAcc = Math.max(GOOD_ACCURACY_M, Math.min(MEDIUM_ACCURACY_M, accuracy));
     const ratio =
       (clampedAcc - GOOD_ACCURACY_M) / (MEDIUM_ACCURACY_M - GOOD_ACCURACY_M);
@@ -277,6 +263,27 @@ function computeDynamicEmaAlpha(
   }
 
   return 0;
+}
+
+/**
+ * Computes 1D progress smoothing alpha when ON_PATH_LOCKED:
+ * - accuracy <= 15m: 0.75 -> 0.55
+ * - 15m < accuracy <= 45m: 0.45 -> 0.15
+ * - accuracy > 45m: heavily damped <= 0.12 (0.12 down to 0.06)
+ */
+function compute1DProgressAlpha(accuracy: number): number {
+  if (accuracy <= GOOD_ACCURACY_M) {
+    const clamped = Math.max(5, Math.min(GOOD_ACCURACY_M, accuracy));
+    const ratio = (clamped - 5) / (GOOD_ACCURACY_M - 5);
+    return 0.75 - ratio * 0.2;
+  }
+  if (accuracy <= PROGRESS_NOISY_ACC_M) {
+    const ratio =
+      (accuracy - GOOD_ACCURACY_M) / (PROGRESS_NOISY_ACC_M - GOOD_ACCURACY_M);
+    return 0.45 - ratio * 0.3;
+  }
+  const noisyRatio = Math.min(1, (accuracy - PROGRESS_NOISY_ACC_M) / 40);
+  return Math.min(PROGRESS_NOISY_MAX_ALPHA, 0.12 - noisyRatio * 0.06);
 }
 
 export function createHospitalGpsFilter(): HospitalGpsFilter {
@@ -289,85 +296,52 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   let teleportCandidateCoords: [number, number] | null = null;
   let teleportCandidateCount = 0;
 
-  // Route-lock anti-backward-jitter state
-  let lastRouteAlongM: number | null = null;
+  // Layer 1 & 2: Hysteresis Route-Lock & 1D Monotonic Progress state
+  let routeLockState: RouteLockState = "OFF_PATH";
+  let currentS: number | null = null;
+  let lastProgressTimestampMs = 0;
+  let unlockConfidentCount = 0;
+  let backwardConfidentCount = 0;
+  let hasEvaluatedRouteStart = false;
+  let startedOffPathConfident = false;
+
+  // Cached cumulative distances for the active route polyline reference
+  let cachedRouteRef: [number, number][] | null = null;
+  let cachedRouteCum: number[] = [];
 
   // Auto-reroute hysteresis state
   let offRouteCount = 0;
   let offRouteSinceMs: number | null = null;
   let lastRerouteAtMs = 0;
 
+  const getRouteCum = (routePath: [number, number][]): number[] => {
+    if (cachedRouteRef === routePath && cachedRouteCum.length === routePath.length) {
+      return cachedRouteCum;
+    }
+    cachedRouteRef = routePath;
+    cachedRouteCum = computeCumulativeDistances(routePath);
+    return cachedRouteCum;
+  };
+
   const clearRerouteHysteresis = () => {
     offRouteCount = 0;
     offRouteSinceMs = null;
   };
 
-  const evaluateRouteProjection = (
-    coord: [number, number],
-    tier: GpsSignalTier,
-    routePath?: [number, number][] | null,
-    isNavigating = false
-  ): {
-    displayCoords: [number, number];
-    isSnappedToRoute: boolean;
-    closestPointOnRoute: [number, number] | null;
-    distanceFromRouteMeters: number;
-  } => {
-    if (!routePath || routePath.length < 2) {
-      return {
-        displayCoords: coord,
-        isSnappedToRoute: false,
-        closestPointOnRoute: null,
-        distanceFromRouteMeters: 0,
-      };
-    }
-
-    const proj = projectPointOntoPolyline(coord, routePath);
-    const lockRadius = isNavigating
-      ? tier === "good"
-        ? ROUTE_LOCK_GOOD_M
-        : ROUTE_LOCK_MEDIUM_M
-      : 10;
-
-    if (proj.distanceFromRouteMeters <= lockRadius) {
-      let lockedPoint = proj.point;
-
-      if (isNavigating && lastRouteAlongM !== null) {
-        const backwardDelta = lastRouteAlongM - proj.alongDistanceMeters;
-        if (backwardDelta > 0 && backwardDelta <= BACKWARD_JITTER_SUPPRESS_M) {
-          // Gently resist small backward GPS jitter while walking forward along the corridor
-          lockedPoint = samplePointAtDistance(routePath, lastRouteAlongM);
-        } else {
-          lastRouteAlongM = proj.alongDistanceMeters;
-        }
-      } else if (isNavigating) {
-        lastRouteAlongM = proj.alongDistanceMeters;
-      }
-
-      return {
-        displayCoords: lockedPoint,
-        isSnappedToRoute: true,
-        closestPointOnRoute: proj.point,
-        distanceFromRouteMeters: proj.distanceFromRouteMeters,
-      };
-    }
-
-    if (isNavigating) {
-      lastRouteAlongM = proj.alongDistanceMeters;
-    }
-
-    return {
-      displayCoords: coord,
-      isSnappedToRoute: false,
-      closestPointOnRoute: proj.point,
-      distanceFromRouteMeters: proj.distanceFromRouteMeters,
-    };
+  const clearRouteLockState = () => {
+    routeLockState = "OFF_PATH";
+    currentS = null;
+    lastProgressTimestampMs = 0;
+    unlockConfidentCount = 0;
+    backwardConfidentCount = 0;
+    hasEvaluatedRouteStart = false;
+    startedOffPathConfident = false;
   };
 
   const reset = (seedCoord?: [number, number] | null) => {
     teleportCandidateCoords = null;
     teleportCandidateCount = 0;
-    lastRouteAlongM = null;
+    clearRouteLockState();
     clearRerouteHysteresis();
     lastAcceptedTimestamp = 0;
 
@@ -387,8 +361,16 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   };
 
   const notifyRouteChanged = () => {
-    lastRouteAlongM = null;
+    clearRouteLockState();
     clearRerouteHysteresis();
+    cachedRouteRef = null;
+    cachedRouteCum = [];
+  };
+
+  const markSignalStale = () => {
+    clearRerouteHysteresis();
+    unlockConfidentCount = 0;
+    backwardConfidentCount = 0;
   };
 
   const markRerouteTriggered = (timestamp?: number) => {
@@ -401,6 +383,124 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
   const getLastCoords = (): [number, number] | null => {
     return smoothedCoords ? [smoothedCoords[0], smoothedCoords[1]] : null;
+  };
+
+  const getRouteLockState = (): RouteLockState => routeLockState;
+
+  const shouldLockOnFromOffPath = (
+    distToRouteM: number,
+    accuracy: number
+  ): boolean => {
+    const noisyCorridorM =
+      accuracy > ROUTE_LOCK_NOISY_ACC_M
+        ? Math.min(ROUTE_LOCK_NOISY_MAX_M, accuracy * 0.7)
+        : 0;
+    if (startedOffPathConfident) {
+      return (
+        distToRouteM <= ROUTE_LOCK_START_REJOIN_M ||
+        (noisyCorridorM > 0 && distToRouteM <= noisyCorridorM)
+      );
+    }
+    return (
+      distToRouteM <= ROUTE_LOCK_ON_DIST_M ||
+      (noisyCorridorM > 0 && distToRouteM <= noisyCorridorM)
+    );
+  };
+
+  const seedNavigationStart = (
+    coord: [number, number],
+    accuracy: number,
+    routePath: [number, number][] | null,
+    timestamp?: number
+  ) => {
+    const now =
+      typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0
+        ? timestamp
+        : Date.now();
+    clearRouteLockState();
+    clearRerouteHysteresis();
+
+    if (!routePath || routePath.length < 2) {
+      return {
+        routeLockState: "OFF_PATH" as RouteLockState,
+        lockedProgressS: null,
+        displayCoords: coord,
+        distanceFromRouteMeters: 0,
+        segmentBearingDeg: null,
+      };
+    }
+
+    const cum = getRouteCum(routePath);
+    const proj = projectPointOntoPolyline(coord, routePath, cum);
+    hasEvaluatedRouteStart = true;
+
+    // Navigation start exception: confident open-sky fix > 14m from route starts OFF_PATH
+    if (
+      accuracy <= ROUTE_LOCK_START_OFFPATH_ACC_M &&
+      proj.distanceFromRouteMeters > ROUTE_LOCK_ON_DIST_M
+    ) {
+      startedOffPathConfident = true;
+      return {
+        routeLockState: "OFF_PATH" as RouteLockState,
+        lockedProgressS: null,
+        displayCoords: coord,
+        distanceFromRouteMeters: proj.distanceFromRouteMeters,
+        segmentBearingDeg: null,
+      };
+    }
+
+    if (shouldLockOnFromOffPath(proj.distanceFromRouteMeters, accuracy)) {
+      routeLockState = "ON_PATH_LOCKED";
+      currentS = Math.max(
+        0,
+        Math.min(proj.totalLengthMeters, proj.alongDistanceMeters)
+      );
+      lastProgressTimestampMs = now;
+      const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
+      return {
+        routeLockState: "ON_PATH_LOCKED" as RouteLockState,
+        lockedProgressS: currentS,
+        displayCoords: pose.point,
+        distanceFromRouteMeters: proj.distanceFromRouteMeters,
+        segmentBearingDeg: pose.bearingDeg,
+      };
+    }
+
+    return {
+      routeLockState: "OFF_PATH" as RouteLockState,
+      lockedProgressS: null,
+      displayCoords: coord,
+      distanceFromRouteMeters: proj.distanceFromRouteMeters,
+      segmentBearingDeg: null,
+    };
+  };
+
+  const projectOntoOptionalWalkways = (
+    coord: [number, number],
+    segments?: [number, number][][] | null
+  ): {
+    point: [number, number];
+    snapped: boolean;
+    distanceM: number;
+  } => {
+    if (!segments || segments.length === 0) {
+      return { point: coord, snapped: false, distanceM: 0 };
+    }
+    let bestDist = Infinity;
+    let bestPoint: [number, number] = coord;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg || seg.length < 2) continue;
+      const proj = projectPointOntoPolyline(coord, seg);
+      if (proj.distanceFromRouteMeters < bestDist) {
+        bestDist = proj.distanceFromRouteMeters;
+        bestPoint = proj.point;
+      }
+    }
+    if (bestDist <= 10) {
+      return { point: bestPoint, snapped: true, distanceM: bestDist };
+    }
+    return { point: coord, snapped: false, distanceM: Number.isFinite(bestDist) ? bestDist : 0 };
   };
 
   const process = (
@@ -423,7 +523,9 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         : 25;
     const tier = classifyGpsTier(accuracy);
     const routePath = options?.activeRoutePath ?? null;
+    const hasRoute = Boolean(routePath && routePath.length >= 2);
     const isNavigating = Boolean(options?.isNavigating);
+    const isMockGps = Boolean(options?.isMockGps);
 
     if (!Number.isFinite(rawLat) || !Number.isFinite(rawLng)) {
       const fallback = smoothedCoords ?? [0, 0];
@@ -437,7 +539,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         isHeld: true,
         isTeleportRejected: false,
         isColdStartTemporary: isColdStartTemp,
-        isSnappedToRoute: false,
+        isSnappedToRoute: routeLockState === "ON_PATH_LOCKED",
+        routeLockState,
+        lockedProgressS: currentS,
+        projectedS: currentS,
+        totalRouteLengthM:
+          hasRoute && routePath ? getRouteCum(routePath)[routePath.length - 1] || 0 : 0,
+        segmentBearingDeg: null,
+        isStationary: true,
         closestPointOnRoute: null,
         distanceFromRouteMeters: 0,
         shouldReroute: false,
@@ -448,117 +557,485 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
     const incomingCoord: [number, number] = [rawLat, rawLng];
 
+    // 0. Mock GPS mode: NEVER snap (keep exact clicked coordinate for off-path testing)
+    if (isMockGps) {
+      let closestPt: [number, number] | null = null;
+      let distFromRoute = 0;
+      let projS: number | null = null;
+      let totalLen = 0;
+      if (hasRoute && routePath) {
+        const cum = getRouteCum(routePath);
+        const proj = projectPointOntoPolyline(incomingCoord, routePath, cum);
+        closestPt = proj.point;
+        distFromRoute = proj.distanceFromRouteMeters;
+        projS = proj.alongDistanceMeters;
+        totalLen = proj.totalLengthMeters;
+      }
+      return {
+        accepted: true,
+        reason: "mock_bypass",
+        tier: "good",
+        accuracy,
+        rawCoords: incomingCoord,
+        displayCoords: incomingCoord,
+        isHeld: false,
+        isTeleportRejected: false,
+        isColdStartTemporary: false,
+        isSnappedToRoute: false,
+        routeLockState: "OFF_PATH",
+        lockedProgressS: null,
+        projectedS: projS,
+        totalRouteLengthM: totalLen,
+        segmentBearingDeg: null,
+        isStationary: false,
+        closestPointOnRoute: closestPt,
+        distanceFromRouteMeters: distFromRoute,
+        shouldReroute: false,
+        jumpMeters: 0,
+        timestamp: now,
+      };
+    }
+
     // 1. First-Fix Cold Start (patient opens app under a roof with no prior fix)
     if (!hasFix || !smoothedCoords) {
-      if (accuracy <= MEDIUM_ACCURACY_M) {
-        hasFix = true;
-        isColdStartTemp = false;
-        smoothedCoords = incomingCoord;
-        lastAcceptedTimestamp = now;
-        const proj = evaluateRouteProjection(
-          smoothedCoords,
+      if (accuracy > COLD_START_MAX_ACCURACY_M) {
+        return {
+          accepted: false,
+          reason: "cold_start_rejected",
+          tier: "weak",
+          accuracy,
+          rawCoords: incomingCoord,
+          displayCoords: incomingCoord,
+          isHeld: true,
+          isTeleportRejected: false,
+          isColdStartTemporary: false,
+          isSnappedToRoute: false,
+          routeLockState: "OFF_PATH",
+          lockedProgressS: null,
+          projectedS: null,
+          totalRouteLengthM: 0,
+          segmentBearingDeg: null,
+          isStationary: true,
+          closestPointOnRoute: null,
+          distanceFromRouteMeters: 0,
+          shouldReroute: false,
+          jumpMeters: 0,
+          timestamp: now,
+        };
+      }
+
+      hasFix = true;
+      isColdStartTemp = accuracy > MEDIUM_ACCURACY_M;
+      smoothedCoords = incomingCoord;
+      lastAcceptedTimestamp = now;
+
+      if (isNavigating && hasRoute && routePath) {
+        const seeded = seedNavigationStart(incomingCoord, accuracy, routePath, now);
+        const cum = getRouteCum(routePath);
+        const totalLen = cum[cum.length - 1] || 0;
+        const proj = projectPointOntoPolyline(incomingCoord, routePath, cum);
+        return {
+          accepted: true,
+          reason: isColdStartTemp ? "cold_start_temporary" : "accepted",
           tier,
-          routePath,
-          isNavigating
+          accuracy,
+          rawCoords: smoothedCoords,
+          displayCoords: seeded.displayCoords,
+          isHeld: false,
+          isTeleportRejected: false,
+          isColdStartTemporary: isColdStartTemp,
+          isSnappedToRoute: seeded.routeLockState === "ON_PATH_LOCKED",
+          routeLockState: seeded.routeLockState,
+          lockedProgressS: seeded.lockedProgressS,
+          projectedS: proj.alongDistanceMeters,
+          totalRouteLengthM: totalLen,
+          segmentBearingDeg: seeded.segmentBearingDeg,
+          isStationary: false,
+          closestPointOnRoute: proj.point,
+          distanceFromRouteMeters: proj.distanceFromRouteMeters,
+          shouldReroute: false,
+          jumpMeters: 999,
+          timestamp: now,
+        };
+      }
+
+      const walkwaySnap = projectOntoOptionalWalkways(
+        smoothedCoords,
+        options?.nearbyWalkwaySegments
+      );
+      return {
+        accepted: true,
+        reason: isColdStartTemp ? "cold_start_temporary" : "accepted",
+        tier,
+        accuracy,
+        rawCoords: smoothedCoords,
+        displayCoords: walkwaySnap.point,
+        isHeld: false,
+        isTeleportRejected: false,
+        isColdStartTemporary: isColdStartTemp,
+        isSnappedToRoute: walkwaySnap.snapped,
+        routeLockState: "OFF_PATH",
+        lockedProgressS: null,
+        projectedS: null,
+        totalRouteLengthM: 0,
+        segmentBearingDeg: null,
+        isStationary: false,
+        closestPointOnRoute: walkwaySnap.snapped ? walkwaySnap.point : null,
+        distanceFromRouteMeters: walkwaySnap.distanceM,
+        shouldReroute: false,
+        jumpMeters: 999,
+        timestamp: now,
+      };
+    }
+
+    // 2. Active Navigation Map-Matching Pipeline (Layers 1 & 2)
+    if (isNavigating && hasRoute && routePath) {
+      const cum = getRouteCum(routePath);
+      const totalLen = cum[cum.length - 1] || 0;
+
+      // Reject absurdly coarse readings (> 120m, e.g. IP geolocation) while holding current lock
+      if (accuracy > COLD_START_MAX_ACCURACY_M) {
+        clearRerouteHysteresis();
+        unlockConfidentCount = 0;
+        const lockedPose =
+          routeLockState === "ON_PATH_LOCKED" && currentS !== null
+            ? samplePointAndBearingAtDistance(routePath, cum, currentS)
+            : null;
+        return {
+          accepted: true,
+          reason: "weak_held",
+          tier: "weak",
+          accuracy,
+          rawCoords: smoothedCoords,
+          displayCoords: lockedPose ? lockedPose.point : smoothedCoords,
+          isHeld: true,
+          isTeleportRejected: false,
+          isColdStartTemporary: isColdStartTemp,
+          isSnappedToRoute: routeLockState === "ON_PATH_LOCKED",
+          routeLockState,
+          lockedProgressS: currentS,
+          projectedS: currentS,
+          totalRouteLengthM: totalLen,
+          segmentBearingDeg: lockedPose ? lockedPose.bearingDeg : null,
+          isStationary: true,
+          closestPointOnRoute: lockedPose ? lockedPose.point : null,
+          distanceFromRouteMeters: 0,
+          shouldReroute: false,
+          jumpMeters: 0,
+          timestamp: now,
+        };
+      }
+
+      const rawProj = projectPointOntoPolyline(incomingCoord, routePath, cum);
+
+      // 2A. Currently ON_PATH_LOCKED
+      if (routeLockState === "ON_PATH_LOCKED") {
+        // Check Lock-Off: ONLY 3 consecutive confident fixes (accuracy <= 18m) > 22m off-path
+        if (
+          accuracy <= ROUTE_UNLOCK_MAX_ACC_M &&
+          rawProj.distanceFromRouteMeters > ROUTE_UNLOCK_DIST_M
+        ) {
+          unlockConfidentCount += 1;
+          offRouteCount += 1;
+          if (offRouteSinceMs === null) {
+            offRouteSinceMs = now;
+          }
+
+          if (unlockConfidentCount >= ROUTE_UNLOCK_CONFIRM_COUNT) {
+            // Transition ON_PATH_LOCKED -> OFF_PATH
+            routeLockState = "OFF_PATH";
+            unlockConfidentCount = 0;
+            backwardConfidentCount = 0;
+            currentS = null;
+            lastProgressTimestampMs = 0;
+            startedOffPathConfident = false;
+
+            const prevSmoothed = smoothedCoords;
+            smoothedCoords = incomingCoord;
+            isColdStartTemp = false;
+            lastAcceptedTimestamp = now;
+            teleportCandidateCoords = null;
+            teleportCandidateCount = 0;
+
+            const cooldownElapsed = now - lastRerouteAtMs >= REROUTE_COOLDOWN_MS;
+            const shouldReroute = cooldownElapsed;
+            if (shouldReroute) {
+              lastRerouteAtMs = now;
+            }
+            clearRerouteHysteresis();
+
+            const jumpM = calculateDistanceMeters(
+              prevSmoothed[0],
+              prevSmoothed[1],
+              smoothedCoords[0],
+              smoothedCoords[1]
+            );
+
+            return {
+              accepted: true,
+              reason: "accepted",
+              tier,
+              accuracy,
+              rawCoords: smoothedCoords,
+              displayCoords: smoothedCoords,
+              isHeld: false,
+              isTeleportRejected: false,
+              isColdStartTemporary: false,
+              isSnappedToRoute: false,
+              routeLockState: "OFF_PATH",
+              lockedProgressS: null,
+              projectedS: rawProj.alongDistanceMeters,
+              totalRouteLengthM: totalLen,
+              segmentBearingDeg: null,
+              isStationary: false,
+              closestPointOnRoute: rawProj.point,
+              distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
+              shouldReroute,
+              jumpMeters: jumpM,
+              timestamp: now,
+            };
+          }
+
+          // Confident off-path fix #1 or #2: remain anchored ON_PATH_LOCKED while confirming
+          const lockedS = currentS ?? rawProj.alongDistanceMeters;
+          const pose = samplePointAndBearingAtDistance(routePath, cum, lockedS);
+          return {
+            accepted: true,
+            reason: "accepted",
+            tier,
+            accuracy,
+            rawCoords: smoothedCoords,
+            displayCoords: pose.point,
+            isHeld: true,
+            isTeleportRejected: false,
+            isColdStartTemporary: false,
+            isSnappedToRoute: true,
+            routeLockState: "ON_PATH_LOCKED",
+            lockedProgressS: lockedS,
+            projectedS: rawProj.alongDistanceMeters,
+            totalRouteLengthM: totalLen,
+            segmentBearingDeg: pose.bearingDeg,
+            isStationary: true,
+            closestPointOnRoute: rawProj.point,
+            distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
+            shouldReroute: false,
+            jumpMeters: 0,
+            timestamp: now,
+          };
+        }
+
+        // Otherwise: remain ON_PATH_LOCKED (including noisy sideways drift into buildings)
+        unlockConfidentCount = 0;
+        clearRerouteHysteresis();
+
+        const prevS = currentS ?? rawProj.alongDistanceMeters;
+        const projectedS = rawProj.alongDistanceMeters;
+        const deltaS = projectedS - prevS;
+        const dtSec =
+          lastProgressTimestampMs > 0
+            ? Math.max(0.25, Math.min(10, (now - lastProgressTimestampMs) / 1000))
+            : 1.0;
+
+        let nextS = prevS;
+        let isStationary = false;
+        let isHeld = false;
+
+        // 1) Accuracy-Weighted Outlier Rejection (accuracy > 45m & sudden jump > 18m)
+        if (
+          accuracy > PROGRESS_NOISY_ACC_M &&
+          Math.abs(deltaS) > PROGRESS_NOISY_REJECT_JUMP_M
+        ) {
+          backwardConfidentCount = 0;
+          isStationary = true;
+          isHeld = true;
+        }
+        // 2) Stationary Deadband (|deltaS| < 2.5m)
+        else if (Math.abs(deltaS) < PROGRESS_STATIONARY_DEADBAND_M) {
+          backwardConfidentCount = 0;
+          lastProgressTimestampMs = now;
+          isStationary = true;
+        }
+        // 3) Anti-Backward Hysteresis (deltaS < 0)
+        else if (deltaS < 0) {
+          if (
+            accuracy <= PROGRESS_BACKWARD_MAX_ACC_M &&
+            projectedS < prevS - PROGRESS_BACKWARD_MIN_DELTA_M
+          ) {
+            backwardConfidentCount += 1;
+            if (backwardConfidentCount >= PROGRESS_BACKWARD_CONFIRM_COUNT) {
+              const alpha = compute1DProgressAlpha(accuracy);
+              const maxBackward = PROGRESS_MAX_WALK_SPEED_MPS * dtSec;
+              const step = Math.min(Math.abs(deltaS) * alpha, maxBackward);
+              nextS = Math.max(0, prevS - step);
+              backwardConfidentCount = 0;
+              lastProgressTimestampMs = now;
+              isStationary = step < 0.05;
+            } else {
+              isStationary = true;
+              isHeld = true;
+            }
+          } else {
+            backwardConfidentCount = 0;
+            isStationary = true;
+            isHeld = true;
+          }
+        }
+        // 4) Walking-Speed Forward Clamp (deltaS >= 2.5m)
+        else {
+          backwardConfidentCount = 0;
+          const alpha = compute1DProgressAlpha(accuracy);
+          const maxForward = PROGRESS_MAX_WALK_SPEED_MPS * dtSec;
+          const step = Math.min(deltaS * alpha, maxForward);
+          nextS = Math.min(totalLen, prevS + step);
+          lastProgressTimestampMs = now;
+          isStationary = step < 0.05;
+        }
+
+        currentS = nextS;
+        const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
+
+        // Keep smoothedCoords gently updated when signal is good/medium (for non-locked transitions)
+        if (accuracy <= MEDIUM_ACCURACY_M) {
+          const prevSmoothed = smoothedCoords;
+          const rawJump = calculateDistanceMeters(
+            prevSmoothed[0],
+            prevSmoothed[1],
+            rawLat,
+            rawLng
+          );
+          const emaAlpha = computeDynamicEmaAlpha(tier, accuracy, rawJump);
+          smoothedCoords = [
+            prevSmoothed[0] + (rawLat - prevSmoothed[0]) * emaAlpha,
+            prevSmoothed[1] + (rawLng - prevSmoothed[1]) * emaAlpha,
+          ];
+          isColdStartTemp = false;
+        }
+        lastAcceptedTimestamp = now;
+
+        return {
+          accepted: true,
+          reason: tier === "weak" && isHeld ? "weak_held" : "accepted",
+          tier,
+          accuracy,
+          rawCoords: smoothedCoords,
+          displayCoords: pose.point,
+          isHeld,
+          isTeleportRejected: false,
+          isColdStartTemporary: isColdStartTemp,
+          isSnappedToRoute: true,
+          routeLockState: "ON_PATH_LOCKED",
+          lockedProgressS: currentS,
+          projectedS,
+          totalRouteLengthM: totalLen,
+          segmentBearingDeg: pose.bearingDeg,
+          isStationary,
+          closestPointOnRoute: rawProj.point,
+          distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
+          shouldReroute: false,
+          jumpMeters: Math.abs(currentS - prevS),
+          timestamp: now,
+        };
+      }
+
+      // 2B. Currently OFF_PATH while navigating: evaluate Lock-On
+      if (!hasEvaluatedRouteStart) {
+        hasEvaluatedRouteStart = true;
+        if (
+          accuracy <= ROUTE_LOCK_START_OFFPATH_ACC_M &&
+          rawProj.distanceFromRouteMeters > ROUTE_LOCK_ON_DIST_M
+        ) {
+          startedOffPathConfident = true;
+        }
+      }
+
+      if (shouldLockOnFromOffPath(rawProj.distanceFromRouteMeters, accuracy)) {
+        routeLockState = "ON_PATH_LOCKED";
+        startedOffPathConfident = false;
+        unlockConfidentCount = 0;
+        backwardConfidentCount = 0;
+        clearRerouteHysteresis();
+
+        currentS = Math.max(
+          0,
+          Math.min(totalLen, rawProj.alongDistanceMeters)
         );
+        lastProgressTimestampMs = now;
+        const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
+
+        if (accuracy <= MEDIUM_ACCURACY_M) {
+          smoothedCoords = incomingCoord;
+          isColdStartTemp = false;
+        }
+        lastAcceptedTimestamp = now;
+
         return {
           accepted: true,
           reason: "accepted",
           tier,
           accuracy,
           rawCoords: smoothedCoords,
-          displayCoords: proj.displayCoords,
+          displayCoords: pose.point,
           isHeld: false,
           isTeleportRejected: false,
-          isColdStartTemporary: false,
-          isSnappedToRoute: proj.isSnappedToRoute,
-          closestPointOnRoute: proj.closestPointOnRoute,
-          distanceFromRouteMeters: proj.distanceFromRouteMeters,
+          isColdStartTemporary: isColdStartTemp,
+          isSnappedToRoute: true,
+          routeLockState: "ON_PATH_LOCKED",
+          lockedProgressS: currentS,
+          projectedS: rawProj.alongDistanceMeters,
+          totalRouteLengthM: totalLen,
+          segmentBearingDeg: pose.bearingDeg,
+          isStationary: false,
+          closestPointOnRoute: rawProj.point,
+          distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
           shouldReroute: false,
-          jumpMeters: 999,
+          jumpMeters: 0,
           timestamp: now,
         };
       }
-
-      if (accuracy <= COLD_START_MAX_ACCURACY_M) {
-        hasFix = true;
-        isColdStartTemp = true;
-        smoothedCoords = incomingCoord;
-        lastAcceptedTimestamp = now;
-        const proj = evaluateRouteProjection(
-          smoothedCoords,
-          "weak",
-          routePath,
-          isNavigating
-        );
-        return {
-          accepted: true,
-          reason: "cold_start_temporary",
-          tier: "weak",
-          accuracy,
-          rawCoords: smoothedCoords,
-          displayCoords: proj.displayCoords,
-          isHeld: false,
-          isTeleportRejected: false,
-          isColdStartTemporary: true,
-          isSnappedToRoute: proj.isSnappedToRoute,
-          closestPointOnRoute: proj.closestPointOnRoute,
-          distanceFromRouteMeters: proj.distanceFromRouteMeters,
-          shouldReroute: false,
-          jumpMeters: 999,
-          timestamp: now,
-        };
-      }
-
-      // Coarse cold-start outlier (> 120m, e.g. desktop IP geolocation): reject until a usable fix arrives
-      return {
-        accepted: false,
-        reason: "cold_start_rejected",
-        tier: "weak",
-        accuracy,
-        rawCoords: incomingCoord,
-        displayCoords: incomingCoord,
-        isHeld: true,
-        isTeleportRejected: false,
-        isColdStartTemporary: false,
-        isSnappedToRoute: false,
-        closestPointOnRoute: null,
-        distanceFromRouteMeters: 0,
-        shouldReroute: false,
-        jumpMeters: 0,
-        timestamp: now,
-      };
+      // Fall through to standard 2D OFF_PATH handling + Auto-Reroute hysteresis below
     }
 
-    // 2. Weak Signal Hold (> 40m): preserve last trusted position and never trigger reroute
+    // 3. Weak Signal Hold (> 40m) when OFF_PATH or not navigating
     if (tier === "weak") {
       clearRerouteHysteresis();
-      const proj = evaluateRouteProjection(
-        smoothedCoords,
-        "weak",
-        routePath,
-        isNavigating
-      );
+      let closestPt: [number, number] | null = null;
+      let distFromRoute = 0;
+      let projS: number | null = null;
+      let totalLen = 0;
+      if (hasRoute && routePath) {
+        const cum = getRouteCum(routePath);
+        const proj = projectPointOntoPolyline(smoothedCoords, routePath, cum);
+        closestPt = proj.point;
+        distFromRoute = proj.distanceFromRouteMeters;
+        projS = proj.alongDistanceMeters;
+        totalLen = proj.totalLengthMeters;
+      }
       return {
         accepted: true,
         reason: "weak_held",
         tier: "weak",
         accuracy,
         rawCoords: smoothedCoords,
-        displayCoords: proj.displayCoords,
+        displayCoords: smoothedCoords,
         isHeld: true,
         isTeleportRejected: false,
         isColdStartTemporary: isColdStartTemp,
-        isSnappedToRoute: proj.isSnappedToRoute,
-        closestPointOnRoute: proj.closestPointOnRoute,
-        distanceFromRouteMeters: proj.distanceFromRouteMeters,
+        isSnappedToRoute: false,
+        routeLockState: "OFF_PATH",
+        lockedProgressS: null,
+        projectedS: projS,
+        totalRouteLengthM: totalLen,
+        segmentBearingDeg: null,
+        isStationary: true,
+        closestPointOnRoute: closestPt,
+        distanceFromRouteMeters: distFromRoute,
         shouldReroute: false,
         jumpMeters: 0,
         timestamp: now,
       };
     }
 
-    // 3. Anti-Teleport Sanity Check (bypassed when upgrading from a cold-start/reset seed)
+    // 4. Anti-Teleport Sanity Check (OFF_PATH or non-navigating)
     const rawJumpMeters = calculateDistanceMeters(
       smoothedCoords[0],
       smoothedCoords[1],
@@ -566,13 +1043,16 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       rawLng
     );
 
+    const effectiveTeleportDistM =
+      accuracy <= ROUTE_UNLOCK_MAX_ACC_M ? 40 : TELEPORT_DISTANCE_M;
+
     let confirmedTeleportJump = false;
     if (!isColdStartTemp && lastAcceptedTimestamp > 0) {
       const dtSec = Math.max(0.25, (now - lastAcceptedTimestamp) / 1000);
       const impliedSpeedMps = rawJumpMeters / dtSec;
 
       if (
-        rawJumpMeters > TELEPORT_DISTANCE_M &&
+        rawJumpMeters > effectiveTeleportDistM &&
         impliedSpeedMps > MAX_WALKING_SPEED_MPS
       ) {
         if (teleportCandidateCoords) {
@@ -582,7 +1062,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             rawLat,
             rawLng
           );
-          if (distToCandidate <= TELEPORT_DISTANCE_M) {
+          if (distToCandidate <= effectiveTeleportDistM) {
             teleportCandidateCount += 1;
             teleportCandidateCoords = [
               (teleportCandidateCoords[0] + rawLat) / 2,
@@ -598,33 +1078,43 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         }
 
         if (teleportCandidateCount < TELEPORT_CONFIRM_COUNT) {
-          // Reject transient GPS spike; hold last trusted position
-          const proj = evaluateRouteProjection(
-            smoothedCoords,
-            tier,
-            routePath,
-            isNavigating
-          );
+          let closestPt: [number, number] | null = null;
+          let distFromRoute = 0;
+          let projS: number | null = null;
+          let totalLen = 0;
+          if (hasRoute && routePath) {
+            const cum = getRouteCum(routePath);
+            const proj = projectPointOntoPolyline(smoothedCoords, routePath, cum);
+            closestPt = proj.point;
+            distFromRoute = proj.distanceFromRouteMeters;
+            projS = proj.alongDistanceMeters;
+            totalLen = proj.totalLengthMeters;
+          }
           return {
             accepted: true,
             reason: "anti_teleport_ignored",
             tier,
             accuracy,
             rawCoords: smoothedCoords,
-            displayCoords: proj.displayCoords,
+            displayCoords: smoothedCoords,
             isHeld: true,
             isTeleportRejected: true,
             isColdStartTemporary: false,
-            isSnappedToRoute: proj.isSnappedToRoute,
-            closestPointOnRoute: proj.closestPointOnRoute,
-            distanceFromRouteMeters: proj.distanceFromRouteMeters,
+            isSnappedToRoute: false,
+            routeLockState: "OFF_PATH",
+            lockedProgressS: null,
+            projectedS: projS,
+            totalRouteLengthM: totalLen,
+            segmentBearingDeg: null,
+            isStationary: true,
+            closestPointOnRoute: closestPt,
+            distanceFromRouteMeters: distFromRoute,
             shouldReroute: false,
             jumpMeters: 0,
             timestamp: now,
           };
         }
 
-        // New area confirmed across consecutive readings (e.g., phone screen was locked)
         confirmedTeleportJump = true;
       }
     }
@@ -632,7 +1122,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     teleportCandidateCoords = null;
     teleportCandidateCount = 0;
 
-    // 4. Accuracy-Weighted EMA Smoothing
+    // 5. Accuracy-Weighted 2D EMA Smoothing (OFF_PATH or non-navigating)
     const prevSmoothed = smoothedCoords;
     if (isColdStartTemp || confirmedTeleportJump || lastAcceptedTimestamp === 0) {
       smoothedCoords = incomingCoord;
@@ -653,22 +1143,39 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       smoothedCoords[1]
     );
 
-    // 5. Route-Lock / Projection Support
-    const proj = evaluateRouteProjection(
-      smoothedCoords,
-      tier,
-      routePath,
-      isNavigating
-    );
+    let closestPointOnRoute: [number, number] | null = null;
+    let distanceFromRouteMeters = 0;
+    let projectedS: number | null = null;
+    let totalRouteLengthM = 0;
+    let displayCoords: [number, number] = smoothedCoords;
+    let isSnappedToRoute = false;
+
+    if (hasRoute && routePath) {
+      const cum = getRouteCum(routePath);
+      const proj = projectPointOntoPolyline(smoothedCoords, routePath, cum);
+      closestPointOnRoute = proj.point;
+      distanceFromRouteMeters = proj.distanceFromRouteMeters;
+      projectedS = proj.alongDistanceMeters;
+      totalRouteLengthM = proj.totalLengthMeters;
+    } else if (!isNavigating && options?.nearbyWalkwaySegments) {
+      const walkwaySnap = projectOntoOptionalWalkways(
+        smoothedCoords,
+        options.nearbyWalkwaySegments
+      );
+      displayCoords = walkwaySnap.point;
+      isSnappedToRoute = walkwaySnap.snapped;
+      closestPointOnRoute = walkwaySnap.snapped ? walkwaySnap.point : null;
+      distanceFromRouteMeters = walkwaySnap.distanceM;
+    }
 
     // 6. Hysteresis Auto-Reroute Guard (strictly requires accuracy <= 20m & sustained off-route)
     let shouldReroute = false;
     if (
       isNavigating &&
+      hasRoute &&
       routePath &&
-      routePath.length >= 2 &&
       accuracy <= REROUTE_MAX_ACCURACY_M &&
-      proj.distanceFromRouteMeters > REROUTE_DISTANCE_M
+      distanceFromRouteMeters > REROUTE_DISTANCE_M
     ) {
       offRouteCount += 1;
       if (offRouteSinceMs === null) {
@@ -695,13 +1202,19 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       tier,
       accuracy,
       rawCoords: smoothedCoords,
-      displayCoords: proj.displayCoords,
+      displayCoords,
       isHeld: false,
       isTeleportRejected: false,
       isColdStartTemporary: false,
-      isSnappedToRoute: proj.isSnappedToRoute,
-      closestPointOnRoute: proj.closestPointOnRoute,
-      distanceFromRouteMeters: proj.distanceFromRouteMeters,
+      isSnappedToRoute,
+      routeLockState: "OFF_PATH",
+      lockedProgressS: null,
+      projectedS,
+      totalRouteLengthM,
+      segmentBearingDeg: null,
+      isStationary: smoothedJumpMeters < 0.5,
+      closestPointOnRoute,
+      distanceFromRouteMeters,
       shouldReroute,
       jumpMeters: smoothedJumpMeters,
       timestamp: now,
@@ -712,7 +1225,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     process,
     reset,
     notifyRouteChanged,
+    markSignalStale,
+    seedNavigationStart,
     markRerouteTriggered,
     getLastCoords,
+    getRouteLockState,
   };
 }

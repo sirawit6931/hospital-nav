@@ -109,6 +109,7 @@ type MapNode struct {
 	Name           string       `gorm:"column:name;type:varchar(255)" json:"name"`
 	NameEn         string       `gorm:"column:name_en;type:text;not null;default:''" json:"name_en"`
 	IsBuilding     bool         `gorm:"column:is_building;default:false" json:"is_building"`
+	IsActive       bool         `gorm:"column:is_active;not null;default:true" json:"is_active"`
 	NodeType       string       `gorm:"column:node_type;type:varchar(40);not null;default:'junction'" json:"node_type"`
 	Floor          string       `gorm:"column:floor;type:varchar(40);not null;default:''" json:"floor"`
 	BuildingNodeID *uint        `gorm:"column:building_node_id;index" json:"building_node_id"`

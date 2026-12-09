@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,9 +22,91 @@ import (
 	"hospital-nav-backend/models"
 )
 
-const map3DOverridesFile = "uploads/custom_3d_overrides.json"
+const (
+	map3DOverridesDir    = "data/map3d"
+	map3DOverridesFile   = "data/map3d/custom_3d_overrides.json"
+	maxMap3DPayloadBytes = 5 << 20 // 5 MB max JSON request body
+	maxMap3DHeightM      = 500.0
+	maxMap3DExtentM      = 2000.0
+	maxMap3DRadiusM      = 1000.0
+	maxWalkwayWidthM     = 100.0
+)
 
 var map3DMu sync.RWMutex
+
+// MigrateLegacyMap3DFiles safely migrates any custom_3d_overrides*.json files out of
+// public ./uploads/ into private ./data/map3d/ on startup, verifying each write before
+// removing the legacy public copy so zero 3D building/skywalk/opacity edits are lost.
+func MigrateLegacyMap3DFiles() error {
+	map3DMu.Lock()
+	defer map3DMu.Unlock()
+
+	if err := os.MkdirAll(map3DOverridesDir, 0o755); err != nil {
+		return fmt.Errorf("failed to create %s directory: %w", map3DOverridesDir, err)
+	}
+
+	entries, err := os.ReadDir(uploadDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to scan %s for legacy 3D overrides: %w", uploadDir, err)
+	}
+
+	migrated := 0
+	cleanedDuplicates := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		name := entry.Name()
+		if !strings.HasPrefix(name, "custom_3d_overrides") || !strings.HasSuffix(name, ".json") {
+			continue
+		}
+
+		srcPath := filepath.Join(uploadDir, name)
+		dstPath := filepath.Join(map3DOverridesDir, name)
+
+		if info, statErr := os.Stat(dstPath); statErr == nil && info.Size() > 0 {
+			// Destination already exists with valid content; remove stale public copy in uploads/
+			if rmErr := os.Remove(srcPath); rmErr != nil && !os.IsNotExist(rmErr) {
+				log.Printf("[Map3D] Warning: failed to remove duplicate legacy file %s: %v", srcPath, rmErr)
+			} else {
+				cleanedDuplicates++
+			}
+			continue
+		}
+
+		raw, readErr := os.ReadFile(srcPath)
+		if readErr != nil {
+			return fmt.Errorf("failed to read legacy 3D override file %s: %w", srcPath, readErr)
+		}
+
+		tmpPath := dstPath + ".tmp"
+		if writeErr := os.WriteFile(tmpPath, raw, 0o644); writeErr != nil {
+			return fmt.Errorf("failed to write migrated 3D override file %s: %w", tmpPath, writeErr)
+		}
+		if renameErr := os.Rename(tmpPath, dstPath); renameErr != nil {
+			_ = os.Remove(tmpPath)
+			return fmt.Errorf("failed to finalize migrated 3D override file %s: %w", dstPath, renameErr)
+		}
+
+		dstInfo, verifyErr := os.Stat(dstPath)
+		if verifyErr != nil || int(dstInfo.Size()) != len(raw) {
+			return fmt.Errorf("verification failed for migrated 3D override file %s", dstPath)
+		}
+
+		if rmErr := os.Remove(srcPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			log.Printf("[Map3D] Warning: migrated %s but failed to remove old copy: %v", name, rmErr)
+		}
+		migrated++
+	}
+
+	if migrated > 0 || cleanedDuplicates > 0 {
+		log.Printf("[Map3D] Migrated %d legacy 3D override file(s) from %s/ to %s/ (cleaned %d duplicate(s))", migrated, uploadDir, map3DOverridesDir, cleanedDuplicates)
+	}
+	return nil
+}
 
 // Building3DOverride represents admin customizations to an existing 3D building footprint.
 type Building3DOverride struct {
@@ -101,6 +185,63 @@ type Map3DOverridesPayload struct {
 	HiddenElementIDs     []string                      `json:"hidden_element_ids,omitempty"`
 	WalkwayLines         []WalkwayLineOverride         `json:"walkway_lines,omitempty"`
 	HiddenWalkwayLineIDs []string                      `json:"hidden_walkway_line_ids,omitempty"`
+	Revision             string                        `json:"revision,omitempty"`
+	BaseRevision         string                        `json:"base_revision,omitempty"`
+}
+
+func computeMap3DRevision(payload Map3DOverridesPayload) string {
+	normalized := payload
+	normalized.Revision = ""
+	normalized.BaseRevision = ""
+	if normalized.Overrides == nil {
+		normalized.Overrides = map[string]Building3DOverride{}
+	}
+	if normalized.CustomParts == nil {
+		normalized.CustomParts = []Custom3DPart{}
+	}
+	if normalized.CustomElements == nil {
+		normalized.CustomElements = []CustomMapElement{}
+	}
+	if normalized.HiddenElementIDs == nil {
+		normalized.HiddenElementIDs = []string{}
+	}
+	if normalized.WalkwayLines == nil {
+		normalized.WalkwayLines = []WalkwayLineOverride{}
+	}
+	if normalized.HiddenWalkwayLineIDs == nil {
+		normalized.HiddenWalkwayLineIDs = []string{}
+	}
+	encoded, err := json.Marshal(normalized)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(encoded)
+	return hex.EncodeToString(sum[:8])
+}
+
+func extractExpectedMap3DRevision(c *gin.Context, bodyBaseRevision string) string {
+	if rev := strings.TrimSpace(bodyBaseRevision); rev != "" {
+		return rev
+	}
+	ifMatch := strings.TrimSpace(c.GetHeader("If-Match"))
+	if ifMatch == "" || ifMatch == "*" {
+		return ""
+	}
+	ifMatch = strings.TrimPrefix(ifMatch, "W/")
+	ifMatch = strings.Trim(ifMatch, `"`)
+	return strings.TrimSpace(ifMatch)
+}
+
+func verifyMap3DRevisionUnlocked(versionID uint, expectedRevision string) (currentRevision string, conflict bool, err error) {
+	if strings.TrimSpace(expectedRevision) == "" {
+		return "", false, nil
+	}
+	currentPayload, readErr := readMap3DPayloadUnlocked(versionID)
+	if readErr != nil {
+		return "", false, readErr
+	}
+	currentRevision = computeMap3DRevision(currentPayload)
+	return currentRevision, currentRevision != expectedRevision, nil
 }
 
 func defaultMap3DPayload() Map3DOverridesPayload {
@@ -132,6 +273,151 @@ type map3DNodeCreate struct {
 
 func hasLinkedNodeID(nodeID *uint) bool {
 	return nodeID != nil && *nodeID > 0
+}
+
+func validateFiniteRange(val, minVal, maxVal float64, label string) error {
+	if math.IsNaN(val) || math.IsInf(val, 0) || val < minVal || val > maxVal {
+		return fmt.Errorf("%s ไม่ถูกต้อง (ต้องอยู่ระหว่าง %.0f ถึง %.0f)", label, minVal, maxVal)
+	}
+	return nil
+}
+
+// validateMap3DPayloadDimensions rejects clearly corrupted values (NaN, Inf, negative heights,
+// or extreme dimensions) while safely allowing 0-height/flat and legacy items.
+func validateMap3DPayloadDimensions(payload Map3DOverridesPayload) error {
+	for id, ov := range payload.Overrides {
+		if err := validateFiniteRange(ov.Height, 0, maxMap3DHeightM, fmt.Sprintf("ความสูงของตึก %s", id)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(ov.BaseHeight, 0, maxMap3DHeightM, fmt.Sprintf("ระดับฐานของตึก %s", id)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(ov.WidthM, 0, maxMap3DExtentM, fmt.Sprintf("ความกว้างของตึก %s", id)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(ov.DepthM, 0, maxMap3DExtentM, fmt.Sprintf("ความลึกของตึก %s", id)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(ov.AngleDeg, -3600, 3600, fmt.Sprintf("มุมหมุนของตึก %s", id)); err != nil {
+			return err
+		}
+		if ov.CenterLat != 0 || ov.CenterLng != 0 {
+			if err := validateMap3DCoordinates(ov.CenterLat, ov.CenterLng); err != nil {
+				return err
+			}
+		}
+	}
+	for i, part := range payload.CustomParts {
+		label := strings.TrimSpace(part.ID)
+		if label == "" {
+			label = fmt.Sprintf("#%d", i+1)
+		}
+		if err := validateFiniteRange(part.Height, 0, maxMap3DHeightM, fmt.Sprintf("ความสูงของชิ้นส่วน %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(part.BaseHeight, 0, maxMap3DHeightM, fmt.Sprintf("ระดับฐานของชิ้นส่วน %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(part.WidthM, 0, maxMap3DExtentM, fmt.Sprintf("ความกว้างของชิ้นส่วน %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(part.DepthM, 0, maxMap3DExtentM, fmt.Sprintf("ความลึกของชิ้นส่วน %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(part.AngleDeg, -3600, 3600, fmt.Sprintf("มุมหมุนของชิ้นส่วน %s", label)); err != nil {
+			return err
+		}
+		if part.CenterLat != 0 || part.CenterLng != 0 {
+			if err := validateMap3DCoordinates(part.CenterLat, part.CenterLng); err != nil {
+				return err
+			}
+		}
+	}
+	for i, el := range payload.CustomElements {
+		label := strings.TrimSpace(el.ID)
+		if label == "" {
+			label = fmt.Sprintf("#%d", i+1)
+		}
+		if err := validateFiniteRange(el.Height, 0, maxMap3DHeightM, fmt.Sprintf("ความสูงขององค์ประกอบ %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(el.BaseHeight, 0, maxMap3DHeightM, fmt.Sprintf("ระดับฐานขององค์ประกอบ %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(el.WidthM, 0, maxMap3DExtentM, fmt.Sprintf("ความกว้างขององค์ประกอบ %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(el.DepthM, 0, maxMap3DExtentM, fmt.Sprintf("ความลึกขององค์ประกอบ %s", label)); err != nil {
+			return err
+		}
+		if err := validateFiniteRange(el.RadiusM, 0, maxMap3DRadiusM, fmt.Sprintf("รัศมีขององค์ประกอบ %s", label)); err != nil {
+			return err
+		}
+		if el.CenterLat != 0 || el.CenterLng != 0 {
+			if err := validateMap3DCoordinates(el.CenterLat, el.CenterLng); err != nil {
+				return err
+			}
+		}
+	}
+	for i, line := range payload.WalkwayLines {
+		if err := validateFiniteRange(line.WidthM, 0, maxWalkwayWidthM, fmt.Sprintf("ความกว้างทางเชื่อม #%d", i+1)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// unlinkNodeFromMap3DVersion clears any dangling linked_node_id referencing nodeID inside the
+// version's 3D override file (and legacy live file when applicable). Errors are logged non-fatally.
+func unlinkNodeFromMap3DVersion(versionID, nodeID uint) {
+	if versionID == 0 || nodeID == 0 {
+		return
+	}
+	map3DMu.Lock()
+	defer map3DMu.Unlock()
+
+	filePath := map3DVersionFilePath(versionID)
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[Map3D] Warning: failed to read %s while unlinking node #%d: %v", filePath, nodeID, err)
+		}
+		return
+	}
+
+	var payload Map3DOverridesPayload
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		log.Printf("[Map3D] Warning: failed to parse %s while unlinking node #%d: %v", filePath, nodeID, err)
+		return
+	}
+
+	changed := false
+	for k, ov := range payload.Overrides {
+		if ov.LinkedNodeID != nil && *ov.LinkedNodeID == nodeID {
+			ov.LinkedNodeID = nil
+			payload.Overrides[k] = ov
+			changed = true
+		}
+	}
+	for i := range payload.CustomParts {
+		if payload.CustomParts[i].LinkedNodeID != nil && *payload.CustomParts[i].LinkedNodeID == nodeID {
+			payload.CustomParts[i].LinkedNodeID = nil
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+
+	if err := writeMap3DPayloadUnlocked(filePath, payload); err != nil {
+		log.Printf("[Map3D] Warning: failed to persist unlinked node #%d in %s: %v", nodeID, filePath, err)
+		return
+	}
+	if liveID, liveErr := ResolveLiveVersionID(); liveErr == nil && liveID == versionID {
+		if err := writeMap3DPayloadUnlocked(map3DOverridesFile, payload); err != nil {
+			log.Printf("[Map3D] Warning: failed to sync legacy 3D file after unlinking node #%d: %v", nodeID, err)
+		}
+	}
 }
 
 func validateMap3DCoordinates(lat, lng float64) error {
@@ -261,7 +547,7 @@ func createMapNodeFrom3D(tx *gorm.DB, versionID uint, building map3DNodeCreate) 
 		)
 		VALUES (?, ?, TRUE, 'building', '', NULL, '', '', 'open', NULL, '', '', '', '[]'::jsonb, ?, ?,
 			ST_SetSRID(ST_MakePoint(?, ?), 4326))
-		RETURNING id, version_id, name, is_building, node_type, floor, building_node_id, badge_label,
+		RETURNING id, version_id, name, is_building, is_active, node_type, floor, building_node_id, badge_label,
 			floor_range, service_status, category_id, keywords, indoor_guide,
 			image_url, image_urls, lat, lng, created_at
 	`,
@@ -276,7 +562,7 @@ func createMapNodeFrom3D(tx *gorm.DB, versionID uint, building map3DNodeCreate) 
 }
 
 func map3DVersionFilePath(versionID uint) string {
-	return fmt.Sprintf("uploads/custom_3d_overrides_v%d.json", versionID)
+	return filepath.Join(map3DOverridesDir, fmt.Sprintf("custom_3d_overrides_v%d.json", versionID))
 }
 
 func readMap3DPayloadUnlocked(versionID uint) (Map3DOverridesPayload, error) {
@@ -383,13 +669,18 @@ func cloneMap3DOverridesFile(srcVersionID, dstVersionID uint, oldToNewNodeID map
 	})
 }
 
-// syncLiveMap3DLegacyFile keeps uploads/custom_3d_overrides.json aligned with the current Live version.
+// syncLiveMap3DLegacyFile keeps data/map3d/custom_3d_overrides.json aligned with the current Live version.
 func syncLiveMap3DLegacyFile(liveVersionID uint) {
 	map3DMu.Lock()
 	defer map3DMu.Unlock()
 
-	if payload, err := readMap3DPayloadUnlocked(liveVersionID); err == nil {
-		_ = writeMap3DPayloadUnlocked(map3DOverridesFile, payload)
+	payload, err := readMap3DPayloadUnlocked(liveVersionID)
+	if err != nil {
+		log.Printf("[Map3D] Warning: failed to read live version #%d overrides for legacy sync: %v", liveVersionID, err)
+		return
+	}
+	if err := writeMap3DPayloadUnlocked(map3DOverridesFile, payload); err != nil {
+		log.Printf("[Map3D] Warning: failed to sync legacy live 3D overrides file (%s): %v", map3DOverridesFile, err)
 	}
 }
 
@@ -411,6 +702,13 @@ func GetMap3DOverrides(c *gin.Context) {
 		return
 	}
 
+	rev := computeMap3DRevision(payload)
+	payload.Revision = rev
+	payload.BaseRevision = ""
+	if rev != "" {
+		c.Header("ETag", fmt.Sprintf("%q", rev))
+	}
+
 	c.JSON(http.StatusOK, payload)
 }
 
@@ -426,11 +724,27 @@ func SaveMap3DOverrides(c *gin.Context) {
 		return
 	}
 
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxMap3DPayloadBytes)
+
 	var payload Map3DOverridesPayload
 	if err := c.ShouldBindJSON(&payload); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "ขนาดข้อมูลโมเดล 3D เกินขีดจำกัด 5MB"})
+			return
+		}
 		c.JSON(http.StatusBadRequest, gin.H{"error": "รูปแบบข้อมูลโมเดล 3D ไม่ถูกต้อง"})
 		return
 	}
+
+	if err := validateMap3DPayloadDimensions(payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	expectedRevision := extractExpectedMap3DRevision(c, payload.BaseRevision)
+	payload.BaseRevision = ""
+	payload.Revision = ""
 
 	if payload.Overrides == nil {
 		payload.Overrides = map[string]Building3DOverride{}
@@ -500,6 +814,18 @@ func SaveMap3DOverrides(c *gin.Context) {
 	syncLegacyFile := liveVersionErr == nil && liveVersionID == versionID
 
 	map3DMu.Lock()
+	if currentRevision, conflict, revErr := verifyMap3DRevisionUnlocked(versionID, expectedRevision); revErr != nil {
+		map3DMu.Unlock()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถตรวจสอบเวอร์ชันข้อมูลโมเดล 3D ล่าสุดได้"})
+		return
+	} else if conflict {
+		map3DMu.Unlock()
+		c.JSON(http.StatusConflict, gin.H{
+			"error":            "มีการบันทึกข้อมูลแผนที่ใหม่กว่าโดยเจ้าหน้าที่ท่านอื่น กรุณาโหลดข้อมูลล่าสุดก่อนบันทึก",
+			"current_revision": currentRevision,
+		})
+		return
+	}
 	versionFilePath := map3DVersionFilePath(versionID)
 	previousFile, previousFileErr := os.ReadFile(versionFilePath)
 	if previousFileErr != nil && !os.IsNotExist(previousFileErr) {
@@ -677,6 +1003,41 @@ func SaveMap3DOverrides(c *gin.Context) {
 			After:       created,
 		})
 	}
+
+	savedRevision := computeMap3DRevision(payload)
+	payload.Revision = savedRevision
+	if savedRevision != "" {
+		c.Header("ETag", fmt.Sprintf("%q", savedRevision))
+	}
+
+	// Always record a lightweight 3D Studio save summary (even when only 3D shapes/opacity/props changed)
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "map3d_save",
+		ActionLabel: "บันทึกโมเดลแผนที่ 3D",
+		EntityType:  "map_3d",
+		EntityID:    versionID,
+		BadgeText:   "MAP 3D",
+		TargetTitle: fmt.Sprintf("แผนที่ 3D เวอร์ชัน #%d", versionID),
+		Summary: fmt.Sprintf(
+			"บันทึกโมเดล 3D (rev: %s · ตึกปรับแต่ง %d · ชิ้นส่วนเสริม %d · องค์ประกอบ %d · ทางเชื่อม %d)",
+			savedRevision,
+			len(payload.Overrides),
+			len(payload.CustomParts),
+			len(payload.CustomElements),
+			len(payload.WalkwayLines),
+		),
+		Before: nil,
+		After: gin.H{
+			"version_id":       versionID,
+			"revision":         savedRevision,
+			"overrides_count":  len(payload.Overrides),
+			"custom_parts":     len(payload.CustomParts),
+			"custom_elements":  len(payload.CustomElements),
+			"walkway_lines":    len(payload.WalkwayLines),
+			"synced_nodes":     len(changedNodes),
+			"created_nodes":    len(createdNodes),
+		},
+	})
 
 	c.JSON(http.StatusOK, payload)
 }

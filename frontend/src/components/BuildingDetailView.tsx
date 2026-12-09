@@ -218,6 +218,7 @@ export default function BuildingDetailView({
       : `ชั้น ${building.floor_range}`
     : "";
 
+  const isBuildingClosed = building.is_active === false;
   const resolvedStatus = resolveBuildingStatus(
     building.service_status,
     building.status_color
@@ -461,17 +462,26 @@ export default function BuildingDetailView({
                 </span>
               )}
 
-              <span
-                title={statusBadge.label}
-                style={statusBadge.badgeStyle}
-                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border max-w-full"
-              >
+              {isBuildingClosed ? (
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-bold border bg-amber-50 text-amber-900 border-amber-300 max-w-full">
+                  <span className="w-1.5 h-1.5 rounded-full bg-amber-600 shrink-0" />
+                  <span className="truncate">
+                    {t("ปิดใช้งานชั่วคราว", "Temporarily Closed")}
+                  </span>
+                </span>
+              ) : (
                 <span
-                  style={statusBadge.dotStyle}
-                  className="w-1.5 h-1.5 rounded-full shrink-0"
-                />
-                <span className="truncate">{statusBadge.label}</span>
-              </span>
+                  title={statusBadge.label}
+                  style={statusBadge.badgeStyle}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border max-w-full"
+                >
+                  <span
+                    style={statusBadge.dotStyle}
+                    className="w-1.5 h-1.5 rounded-full shrink-0"
+                  />
+                  <span className="truncate">{statusBadge.label}</span>
+                </span>
+              )}
             </div>
 
             {subtitleText && (
@@ -485,12 +495,21 @@ export default function BuildingDetailView({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => onSelectRoute(building)}
-              className="flex-1 h-11 px-4 rounded-full bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white text-sm font-bold inline-flex items-center justify-center gap-2 shadow-[0_4px_14px_rgba(15,118,110,0.28)] transition-colors cursor-pointer whitespace-nowrap min-w-0"
+              disabled={isBuildingClosed}
+              onClick={() => {
+                if (!isBuildingClosed) onSelectRoute(building);
+              }}
+              className={`flex-1 h-11 px-4 rounded-full text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap min-w-0 ${
+                isBuildingClosed
+                  ? "bg-slate-200 text-slate-500 cursor-not-allowed"
+                  : "bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white shadow-[0_4px_14px_rgba(15,118,110,0.28)] cursor-pointer"
+              }`}
             >
               <Navigation className="w-4 h-4 shrink-0" />
               <span className="truncate">
-                {t("ดูเส้นทาง", "Directions")}
+                {isBuildingClosed
+                  ? t("ปิดใช้งานชั่วคราว", "Temporarily Closed")
+                  : t("นำทางไปอาคารนี้", "Directions")}
               </span>
             </button>
 

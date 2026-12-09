@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -17,9 +21,32 @@ import (
 	"hospital-nav-backend/middleware"
 )
 
-func isAllowedOrigin(origin string) bool {
-	if origin == "http://localhost:3000" || origin == "http://127.0.0.1:3000" {
+func loadAllowedOrigins() map[string]bool {
+	raw := strings.TrimSpace(os.Getenv("ALLOWED_ORIGINS"))
+	if raw == "" {
+		raw = "http://localhost:3000,http://127.0.0.1:3000"
+	}
+	allowed := make(map[string]bool)
+	for _, part := range strings.Split(raw, ",") {
+		o := strings.TrimRight(strings.TrimSpace(part), "/")
+		if o != "" {
+			allowed[strings.ToLower(o)] = true
+		}
+	}
+	return allowed
+}
+
+func isAllowedOrigin(origin string, allowedOrigins map[string]bool, allowCloudflareTunnel bool) bool {
+	normalized := strings.ToLower(strings.TrimRight(strings.TrimSpace(origin), "/"))
+	if normalized == "" {
+		return false
+	}
+	if allowedOrigins[normalized] {
 		return true
+	}
+
+	if !allowCloudflareTunnel {
+		return false
 	}
 
 	parsed, err := url.Parse(origin)
@@ -35,14 +62,16 @@ func isAllowedOrigin(origin string) bool {
 }
 
 func corsMiddleware() gin.HandlerFunc {
+	allowedOrigins := loadAllowedOrigins()
+	allowCloudflareTunnel := strings.EqualFold(strings.TrimSpace(os.Getenv("ALLOW_CLOUDFLARE_TUNNEL")), "true")
 	return func(c *gin.Context) {
 		origin := c.GetHeader("Origin")
-		if origin != "" && isAllowedOrigin(origin) {
+		if origin != "" && isAllowedOrigin(origin, allowedOrigins, allowCloudflareTunnel) {
 			c.Header("Access-Control-Allow-Origin", origin)
 			c.Header("Vary", "Origin")
 			c.Header("Access-Control-Allow-Credentials", "true")
 			c.Header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-			c.Header("Access-Control-Allow-Headers", "Origin, Content-Type, Accept, Authorization")
+			c.Header("Access-Control-Allow-Headers", "Origin, Content-Type, Accept, Authorization, X-Allow-Live-Edit, If-Match")
 		}
 
 		if c.Request.Method == http.MethodOptions {
@@ -65,19 +94,19 @@ func healthCheckHandler(c *gin.Context) {
 
 	sqlDB, err := config.DB.DB()
 	if err != nil {
+		log.Printf("[Health] Failed to get sql.DB: %v", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"status":   "error",
 			"database": "disconnected",
-			"error":    err.Error(),
 		})
 		return
 	}
 
 	if err := sqlDB.Ping(); err != nil {
+		log.Printf("[Health] Database ping failed: %v", err)
 		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"status":   "error",
 			"database": "disconnected",
-			"error":    err.Error(),
 		})
 		return
 	}
@@ -105,11 +134,19 @@ func main() {
 		log.Fatalf("Initial buildings seed error: %v", err)
 	}
 
+	// Safely migrate any legacy 3D override JSON files out of public ./uploads/ into private ./data/map3d/
+	if err := handlers.MigrateLegacyMap3DFiles(); err != nil {
+		log.Fatalf("3D overrides migration error: %v", err)
+	}
+
 	if err := config.MigrateAndSeedAdminTables(); err != nil {
 		log.Fatalf("Admin tables migration/seed error: %v", err)
 	}
 
-	config.StartAuditRetentionWorker(6 * time.Hour)
+	shutdownCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	config.StartAuditRetentionWorker(shutdownCtx, 6*time.Hour)
 
 	if err := keywords.SyncAllKeywords(config.DB); err != nil {
 		log.Printf("Warning: auto-keywords sync failed: %v", err)
@@ -121,14 +158,39 @@ func main() {
 	}
 
 	// Periodically hard-delete expired announcements and clean up their unreferenced image files.
-	handlers.StartAnnouncementExpiryWorker(10 * time.Minute)
+	handlers.StartAnnouncementExpiryWorker(shutdownCtx, 10*time.Minute)
 
 	router := gin.Default()
 	router.MaxMultipartMemory = 10 << 20 // 10 MB
+
+	// Configure trusted proxies explicitly (nil by default so spoofed X-Forwarded-For headers are ignored)
+	rawTrustedProxies := strings.TrimSpace(os.Getenv("TRUSTED_PROXIES"))
+	if rawTrustedProxies == "" {
+		if err := router.SetTrustedProxies(nil); err != nil {
+			log.Printf("Warning: failed to disable trusted proxies: %v", err)
+		}
+	} else {
+		var proxies []string
+		for _, p := range strings.Split(rawTrustedProxies, ",") {
+			if trimmed := strings.TrimSpace(p); trimmed != "" {
+				proxies = append(proxies, trimmed)
+			}
+		}
+		if err := router.SetTrustedProxies(proxies); err != nil {
+			log.Fatalf("Invalid TRUSTED_PROXIES configuration: %v", err)
+		}
+	}
+
 	router.Use(corsMiddleware())
 
-	// Static route for uploaded building photos.
-	router.Static("/uploads", "./uploads")
+	// Static route for uploaded building & announcement photos (unique timestamp+hex filenames).
+	uploadsGroup := router.Group("/uploads")
+	uploadsGroup.Use(func(c *gin.Context) {
+		c.Header("X-Content-Type-Options", "nosniff")
+		c.Header("Cache-Control", "public, max-age=31536000, immutable")
+		c.Next()
+	})
+	uploadsGroup.Static("/", "./uploads")
 
 	api := router.Group("/api")
 	{
@@ -151,8 +213,9 @@ func main() {
 		admin := api.Group("/admin")
 		admin.Use(middleware.AdminAuthMiddleware())
 		{
-			// Current Admin Session (Sliding Expiration)
+			// Current Admin Session (Sliding Expiration) & Password Change
 			admin.GET("/me", handlers.AdminMe)
+			admin.POST("/change-password", handlers.AdminChangePassword)
 
 			// Map Versions (Live / Clone Draft / Switch Live)
 			admin.GET("/map-versions", handlers.GetMapVersions)
@@ -166,6 +229,7 @@ func main() {
 			admin.GET("/nodes", handlers.GetAllNodes)
 			admin.POST("/nodes", handlers.CreateNode)
 			admin.PUT("/nodes/:id", handlers.UpdateNode)
+			admin.PATCH("/nodes/:id/active", handlers.ToggleNodeActive)
 			admin.DELETE("/nodes/:id", handlers.DeleteNode)
 
 			// Map Edges
@@ -240,8 +304,37 @@ func main() {
 		port = "8080"
 	}
 
-	log.Printf("Server listening on http://localhost:%s", port)
-	if err := router.Run(":" + port); err != nil {
-		log.Fatalf("Failed to start server: %v", err)
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+
+	serverErrCh := make(chan error, 1)
+	go func() {
+		log.Printf("Server listening on http://localhost:%s", port)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErrCh <- err
+		}
+		close(serverErrCh)
+	}()
+
+	select {
+	case err := <-serverErrCh:
+		if err != nil {
+			log.Fatalf("Server error: %v", err)
+		}
+	case <-shutdownCtx.Done():
+		log.Println("Shutdown signal received; draining active HTTP requests...")
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelDrain()
+		if err := srv.Shutdown(drainCtx); err != nil {
+			log.Printf("Graceful shutdown timed out or failed: %v", err)
+		} else {
+			log.Println("Server shut down cleanly")
+		}
 	}
 }

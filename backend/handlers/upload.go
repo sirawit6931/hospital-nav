@@ -131,16 +131,38 @@ func UploadImage(c *gin.Context) {
 	defer dst.Close()
 
 	if _, err := dst.Write(headerBuf[:n]); err != nil {
+		_ = dst.Close()
 		_ = os.Remove(dstPath)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "Failed to save uploaded file",
 		})
 		return
 	}
-	if _, err := io.Copy(dst, src); err != nil {
+
+	// Enforce actual byte limit on stream copy (never rely solely on Content-Length / fileHeader.Size).
+	remainingAllowed := int64(maxUploadFileSize) - int64(n)
+	if remainingAllowed < 0 {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+			"error": "File size exceeds maximum limit of 10MB",
+		})
+		return
+	}
+	written, err := io.Copy(dst, io.LimitReader(src, remainingAllowed+1))
+	if err != nil {
+		_ = dst.Close()
 		_ = os.Remove(dstPath)
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "Failed to save uploaded file",
+		})
+		return
+	}
+	if int64(n)+written > maxUploadFileSize {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+			"error": "File size exceeds maximum limit of 10MB",
 		})
 		return
 	}

@@ -35,15 +35,30 @@ type loginAttemptRecord struct {
 }
 
 var (
-	loginRateMu  sync.Mutex
-	loginRateMap = make(map[string]*loginAttemptRecord)
+	loginRateMu        sync.Mutex
+	loginRateMap       = make(map[string]*loginAttemptRecord)
+	lastLoginRatePrune = time.Now()
 )
+
+func pruneExpiredLoginAttemptsLocked(now time.Time) {
+	if len(loginRateMap) < 100 && now.Sub(lastLoginRatePrune) < 5*time.Minute {
+		return
+	}
+	lastLoginRatePrune = now
+	for ip, rec := range loginRateMap {
+		if (!rec.lockedUntil.IsZero() && !now.Before(rec.lockedUntil)) ||
+			(rec.lockedUntil.IsZero() && now.Sub(rec.firstFailed) > loginLockoutDuration) {
+			delete(loginRateMap, ip)
+		}
+	}
+}
 
 func checkLoginRateLimit(ip string) (bool, time.Duration) {
 	loginRateMu.Lock()
 	defer loginRateMu.Unlock()
 
 	now := time.Now()
+	pruneExpiredLoginAttemptsLocked(now)
 	rec, exists := loginRateMap[ip]
 	if !exists {
 		return false, 0
@@ -64,6 +79,7 @@ func recordLoginFailure(ip string) (locked bool) {
 	defer loginRateMu.Unlock()
 
 	now := time.Now()
+	pruneExpiredLoginAttemptsLocked(now)
 	rec, exists := loginRateMap[ip]
 	if !exists || now.Sub(rec.firstFailed) > loginLockoutDuration {
 		rec = &loginAttemptRecord{
@@ -331,5 +347,111 @@ func AdminLogout(c *gin.Context) {
 	middleware.ClearAdminCookie(c)
 	c.JSON(http.StatusOK, gin.H{
 		"message": "ออกจากระบบเรียบร้อยแล้ว",
+	})
+}
+
+type changePasswordRequest struct {
+	CurrentPassword string `json:"current_password" binding:"required"`
+	NewPassword     string `json:"new_password" binding:"required"`
+}
+
+// AdminChangePassword allows the currently authenticated admin to update their password
+// after verifying the current password and enforcing minimum strength.
+func AdminChangePassword(c *gin.Context) {
+	adminIDVal, _ := c.Get("admin_id")
+	adminID, _ := adminIDVal.(uint)
+	if adminID == 0 {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "กรุณาเข้าสู่ระบบผู้ดูแลก่อนใช้งาน",
+		})
+		return
+	}
+
+	var req changePasswordRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "กรุณากรอกรหัสผ่านเดิมและรหัสผ่านใหม่ให้ครบถ้วน",
+		})
+		return
+	}
+
+	if len([]rune(req.NewPassword)) < 8 {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 8 ตัวอักษร",
+		})
+		return
+	}
+	if req.NewPassword == req.CurrentPassword {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "รหัสผ่านใหม่ต้องแตกต่างจากรหัสผ่านเดิม",
+		})
+		return
+	}
+
+	var admin models.Admin
+	if err := config.DB.First(&admin, adminID).Error; err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "ไม่พบบัญชีผู้ดูแลระบบ",
+		})
+		return
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(admin.PasswordHash), []byte(req.CurrentPassword)); err != nil {
+		c.JSON(http.StatusUnauthorized, gin.H{
+			"error": "รหัสผ่านเดิมไม่ถูกต้อง",
+		})
+		return
+	}
+
+	newHash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "ไม่สามารถเข้ารหัสรหัสผ่านใหม่ได้",
+		})
+		return
+	}
+
+	if err := config.DB.Model(&models.Admin{}).
+		Where("id = ?", admin.ID).
+		Update("password_hash", string(newHash)).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "ไม่สามารถบันทึกรหัสผ่านใหม่ได้",
+		})
+		return
+	}
+
+	// Revoke all OTHER active sessions for this admin while keeping the current session alive
+	currentSIDVal, _ := c.Get("session_id")
+	currentSID, _ := currentSIDVal.(string)
+	revokeQuery := config.DB.Model(&models.AdminSession{}).
+		Where("admin_id = ? AND revoked = ?", admin.ID, false)
+	if strings.TrimSpace(currentSID) != "" {
+		revokeQuery = revokeQuery.Where("id <> ?", strings.TrimSpace(currentSID))
+	}
+	revokedRes := revokeQuery.Updates(map[string]any{
+		"revoked":    true,
+		"updated_at": time.Now(),
+	})
+	revokedOthers := int64(0)
+	if revokedRes.Error == nil {
+		revokedOthers = revokedRes.RowsAffected
+	}
+
+	// Record password change in audit_logs (never store plaintext or hashed password)
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "admin_password_change",
+		ActionLabel: "เปลี่ยนรหัสผ่านผู้ดูแลระบบ",
+		EntityType:  "admin",
+		EntityID:    admin.ID,
+		BadgeText:   "SECURITY",
+		TargetTitle: admin.Username,
+		Summary:     fmt.Sprintf("เปลี่ยนรหัสผ่านบัญชี \"%s\" และยกเลิกเซสชันอื่น %d รายการ", admin.Username, revokedOthers),
+		Before:      nil,
+		After:       gin.H{"admin_id": admin.ID, "username": admin.Username, "revoked_other_sessions": revokedOthers},
+	})
+
+	c.JSON(http.StatusOK, gin.H{
+		"message":                "เปลี่ยนรหัสผ่านผู้ดูแลระบบเรียบร้อยแล้ว",
+		"revoked_other_sessions": revokedOthers,
 	})
 }

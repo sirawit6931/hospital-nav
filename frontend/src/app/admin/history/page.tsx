@@ -2,7 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
+  ChevronDown,
   Info,
+  Loader2,
   RefreshCw,
   RotateCcw,
   Search,
@@ -10,6 +12,16 @@ import {
   X,
 } from "lucide-react";
 import { api, extractApiError, type AuditLog } from "@/lib/api";
+
+interface PaginatedAuditLogsResponse {
+  items: AuditLog[];
+  total: number;
+  limit: number;
+  offset: number;
+  has_more: boolean;
+}
+
+const AUDIT_PAGE_SIZE = 50;
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
 
@@ -85,28 +97,69 @@ function formatThaiTime(iso: string): string {
 export default function AdminHistoryPage() {
   const confirm = useConfirm();
   const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [totalLogs, setTotalLogs] = useState<number>(0);
+  const [hasMore, setHasMore] = useState<boolean>(false);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   const [searchText, setSearchText] = useState("");
   const [selectedDate, setSelectedDate] = useState("");
   const [scopeFilter, setScopeFilter] = useState<QuickScopeFilter>("all");
   const { showToast } = useAdminToast();
 
-  const fetchLogs = useCallback(async () => {
-    setIsLoading(true);
-    try {
-      const params: Record<string, string> = {};
-      if (searchText.trim()) params.q = searchText.trim();
-      if (selectedDate) params.date = selectedDate;
-      const res = await api.get<AuditLog[]>("/api/admin/audit-logs", {
-        params,
-      });
-      setLogs(Array.isArray(res.data) ? res.data : []);
-    } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถโหลดประวัติการแก้ไขได้"));
-    } finally {
-      setIsLoading(false);
-    }
-  }, [searchText, selectedDate, showToast]);
+  const fetchLogs = useCallback(
+    async (options?: { append?: boolean; offset?: number }) => {
+      const append = Boolean(options?.append);
+      const nextOffset = options?.offset ?? 0;
+      if (append) {
+        setIsLoadingMore(true);
+      } else {
+        setIsLoading(true);
+      }
+      try {
+        const params: Record<string, string> = {
+          paginate: "1",
+          limit: String(AUDIT_PAGE_SIZE),
+          offset: String(nextOffset),
+        };
+        if (searchText.trim()) params.q = searchText.trim();
+        if (selectedDate) params.date = selectedDate;
+        const res = await api.get<PaginatedAuditLogsResponse | AuditLog[]>(
+          "/api/admin/audit-logs",
+          { params }
+        );
+        if (Array.isArray(res.data)) {
+          setLogs(res.data);
+          setTotalLogs(res.data.length);
+          setHasMore(false);
+        } else {
+          const nextItems = Array.isArray(res.data?.items) ? res.data.items : [];
+          setLogs((prev) => {
+            if (!append) return nextItems;
+            const seen = new Set(prev.map((row) => row.id));
+            return [...prev, ...nextItems.filter((row) => !seen.has(row.id))];
+          });
+          setTotalLogs(
+            typeof res.data?.total === "number" ? res.data.total : nextItems.length
+          );
+          setHasMore(Boolean(res.data?.has_more));
+        }
+      } catch (err) {
+        showToast("error", extractApiError(err, "ไม่สามารถโหลดประวัติการแก้ไขได้"));
+      } finally {
+        if (append) {
+          setIsLoadingMore(false);
+        } else {
+          setIsLoading(false);
+        }
+      }
+    },
+    [searchText, selectedDate, showToast]
+  );
+
+  const handleLoadMore = useCallback(() => {
+    if (isLoading || isLoadingMore || !hasMore) return;
+    void fetchLogs({ append: true, offset: logs.length });
+  }, [fetchLogs, hasMore, isLoading, isLoadingMore, logs.length]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -175,15 +228,20 @@ export default function AdminHistoryPage() {
             <h1 className="font-heading text-xl font-semibold text-slate-900 tracking-tight">
               ประวัติการแก้ไข
             </h1>
-            <p className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5">
+            <p className="flex items-center gap-1.5 text-xs text-slate-500 mt-0.5 flex-wrap">
               <Info size={13} className="text-slate-400 shrink-0" />
               <span>ระบบจัดเก็บประวัติย้อนหลัง 7 วัน เพื่อประสิทธิภาพของระบบ</span>
+              {!isLoading && totalLogs > 0 && (
+                <span className="text-slate-400 tabular-nums">
+                  · แสดง {logs.length} จาก {totalLogs} รายการ
+                </span>
+              )}
             </p>
           </div>
 
           <button
             type="button"
-            onClick={fetchLogs}
+            onClick={() => void fetchLogs({ append: false, offset: 0 })}
             disabled={isLoading}
             aria-label="รีเฟรชประวัติ"
             className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-xs font-medium flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer disabled:opacity-50"
@@ -410,6 +468,30 @@ export default function AdminHistoryPage() {
             ))
           )}
         </div>
+
+        {/* Load More Pagination Bar */}
+        {!isLoading && hasMore && (
+          <div className="mt-4 flex flex-col items-center gap-1.5">
+            <button
+              type="button"
+              onClick={handleLoadMore}
+              disabled={isLoadingMore}
+              className="h-9 px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer"
+            >
+              {isLoadingMore ? (
+                <Loader2 size={14} className="animate-spin text-teal-700" />
+              ) : (
+                <ChevronDown size={14} className="text-slate-500" />
+              )}
+              <span>
+                {isLoadingMore ? "กำลังโหลดเพิ่มเติม..." : "โหลดประวัติเพิ่มเติม"}
+              </span>
+            </button>
+            <span className="text-[11px] text-slate-400 tabular-nums">
+              แสดงแล้ว {logs.length} จากทั้งหมด {totalLogs} รายการ
+            </span>
+          </div>
+        )}
       </div>
     </div>
   );

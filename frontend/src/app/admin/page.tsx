@@ -21,6 +21,7 @@ import {
   Phone,
   Pipette,
   Plus,
+  Power,
   RefreshCw,
   Save,
   Search,
@@ -506,6 +507,7 @@ export default function AdminBuildingsWorkspacePage() {
   });
   const statusInputRef = useRef<HTMLInputElement | null>(null);
   const [isSavingEditor, setIsSavingEditor] = useState(false);
+  const [isTogglingBuildingActive, setIsTogglingBuildingActive] = useState(false);
 
   const [selectedCatId, setSelectedCatId] = useState<number | "all">("all");
   const [onlyIncomplete, setOnlyIncomplete] = useState(false);
@@ -652,6 +654,49 @@ export default function AdminBuildingsWorkspacePage() {
     },
     [categories, selectedCatId]
   );
+
+  const handleToggleBuildingActive = async (
+    building: MapNode,
+    nextActive: boolean
+  ) => {
+    if (isTogglingBuildingActive) return;
+    setIsTogglingBuildingActive(true);
+    try {
+      const res = await api.patch<{ node: MapNode }>(
+        `/api/admin/nodes/${building.id}/active`,
+        { is_active: nextActive }
+      );
+      const updated = res.data.node;
+      setNodes((prev) =>
+        prev.map((n) => {
+          if (n.id === building.id) {
+            return { ...n, ...updated, is_active: nextActive };
+          }
+          if (
+            !n.is_building &&
+            n.node_type === "building_entrance" &&
+            n.building_node_id === building.id
+          ) {
+            return { ...n, is_active: nextActive };
+          }
+          return n;
+        })
+      );
+      showToast(
+        "success",
+        nextActive
+          ? `เปิดใช้งานอาคาร "${building.name}" แล้ว`
+          : `ปิดใช้งานอาคาร "${building.name}" ชั่วคราวแล้ว`
+      );
+    } catch (err) {
+      showToast(
+        "error",
+        extractApiError(err, "ไม่สามารถเปลี่ยนสถานะเปิด/ปิดอาคารได้")
+      );
+    } finally {
+      setIsTogglingBuildingActive(false);
+    }
+  };
 
   const handleSaveFullPageEditor = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -2171,16 +2216,23 @@ export default function AdminBuildingsWorkspacePage() {
                                 {/* 4. Readiness / Status */}
                                 <td className="py-3 px-3 whitespace-nowrap">
                                   <div className="space-y-0.5">
-                                    <div
-                                      className="inline-flex items-center gap-1.5 text-xs text-slate-700 max-w-[180px]"
-                                      title={statusMeta.label}
-                                    >
-                                      <span
-                                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                                        style={statusMeta.dotStyle}
-                                      />
-                                      <span className="truncate">{statusMeta.label}</span>
-                                    </div>
+                                    {b.is_active === false ? (
+                                      <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[11px] font-bold">
+                                        <Power className="w-3 h-3 shrink-0" />
+                                        <span>ปิดใช้งานชั่วคราว</span>
+                                      </div>
+                                    ) : (
+                                      <div
+                                        className="inline-flex items-center gap-1.5 text-xs text-slate-700 max-w-[180px]"
+                                        title={statusMeta.label}
+                                      >
+                                        <span
+                                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                                          style={statusMeta.dotStyle}
+                                        />
+                                        <span className="truncate">{statusMeta.label}</span>
+                                      </div>
+                                    )}
                                     <div className="flex items-center gap-2 text-[11px] tabular-nums">
                                       <span
                                         className={
@@ -2299,16 +2351,23 @@ export default function AdminBuildingsWorkspacePage() {
 
                           {/* Restrained Neutral Metadata Line */}
                           <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-500 tabular-nums">
-                            <span
-                              className="inline-flex items-center gap-1.5 text-slate-700 max-w-[180px]"
-                              title={statusMeta.label}
-                            >
+                            {b.is_active === false ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[11px] font-bold">
+                                <Power className="w-3 h-3 shrink-0" />
+                                <span>ปิดใช้งานชั่วคราว</span>
+                              </span>
+                            ) : (
                               <span
-                                className="w-1.5 h-1.5 rounded-full shrink-0"
-                                style={statusMeta.dotStyle}
-                              />
-                              <span className="truncate">{statusMeta.label}</span>
-                            </span>
+                                className="inline-flex items-center gap-1.5 text-slate-700 max-w-[180px]"
+                                title={statusMeta.label}
+                              >
+                                <span
+                                  className="w-1.5 h-1.5 rounded-full shrink-0"
+                                  style={statusMeta.dotStyle}
+                                />
+                                <span className="truncate">{statusMeta.label}</span>
+                              </span>
+                            )}
                             <span className="text-slate-300">·</span>
                             <span>
                               {b.floor_range
@@ -2410,6 +2469,29 @@ export default function AdminBuildingsWorkspacePage() {
                             : "ยังไม่วาง 3D"}
                         </span>
                       </span>
+                      <button
+                        type="button"
+                        disabled={isTogglingBuildingActive}
+                        onClick={() =>
+                          void handleToggleBuildingActive(
+                            selectedBuilding,
+                            selectedBuilding.is_active === false
+                          )
+                        }
+                        title="เปิด/ปิดการใช้งานอาคารนี้ชั่วคราว (ซิงค์กับ 3D Studio)"
+                        className={`px-2 py-0.5 rounded-full text-[10.5px] font-bold border inline-flex items-center gap-1 cursor-pointer transition-colors disabled:opacity-50 ${
+                          selectedBuilding.is_active === false
+                            ? "bg-amber-100 text-amber-900 border-amber-300 hover:bg-amber-200"
+                            : "bg-teal-50 text-[#0F766E] border-teal-200 hover:bg-teal-100"
+                        }`}
+                      >
+                        <Power className="w-3 h-3" />
+                        <span>
+                          {selectedBuilding.is_active === false
+                            ? "ปิดใช้งานชั่วคราว (คลิกเพื่อเปิด)"
+                            : "เปิดใช้งานอยู่"}
+                        </span>
+                      </button>
                     </div>
                   )}
                 </div>

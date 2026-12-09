@@ -77,6 +77,7 @@ export interface Building3DProps {
   linked_node_id?: number | null;
   is_target?: boolean;
   is_selected?: boolean;
+  is_disabled?: boolean;
   route_through?: boolean;
   user_inside?: boolean;
 }
@@ -159,6 +160,8 @@ export interface Map3DOverridesPayload {
   hidden_element_ids?: string[];
   walkway_lines?: WalkwayLineOverride[];
   hidden_walkway_line_ids?: string[];
+  revision?: string;
+  base_revision?: string;
 }
 
 export const EMPTY_MAP_3D_OVERRIDES: Map3DOverridesPayload = {
@@ -199,6 +202,7 @@ export interface BuildingLabelProps {
   priority: number;
   height: number;
   is_target: boolean;
+  is_disabled?: boolean;
   linked_node_id: number | null;
   sort_key: number;
 }
@@ -1188,6 +1192,11 @@ export function bindMapNodesTo3DBuildings(
         featureIdByNodeId.set(node.id, f.properties.id);
       }
       f.properties.is_target = targetNodeId === node.id;
+      if (node.is_active === false) {
+        f.properties.is_disabled = true;
+        f.properties.color = "#CBD5E1";
+        f.properties.opacity_bucket = 5;
+      }
       claimedFeatureIds.add(f.properties.id);
     }
   }
@@ -1258,6 +1267,11 @@ export function bindMapNodesTo3DBuildings(
         node.indoor_guide || matched.properties.indoor_guide;
       matched.properties.linked_node_id = node.id;
       matched.properties.is_target = targetNodeId === node.id;
+      if (node.is_active === false) {
+        matched.properties.is_disabled = true;
+        matched.properties.color = "#CBD5E1";
+        matched.properties.opacity_bucket = 5;
+      }
 
       nodeByFeatureId.set(matched.properties.id, node);
       featureIdByNodeId.set(node.id, matched.properties.id);
@@ -1389,11 +1403,12 @@ export function bindMapNodesTo3DBuildings(
           properties: {
             id: p.id,
             name: p.name,
-            short_name: p.short_name,
+            short_name: p.is_disabled ? `${p.short_name} (ปิดใช้งาน)` : p.short_name,
             category: p.category,
             priority: isTarget || hasCustomBlankLabel ? 1 : p.priority,
             height: p.height,
             is_target: isTarget,
+            is_disabled: Boolean(p.is_disabled),
             linked_node_id: p.linked_node_id ?? null,
             sort_key: isTarget ? 0 : p.priority === 1 || hasCustomBlankLabel ? 10 : p.linked_node_id ? 20 : 30,
           },

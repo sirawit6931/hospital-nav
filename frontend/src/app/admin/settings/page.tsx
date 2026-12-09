@@ -3,15 +3,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import QRCode from "qrcode";
 import {
+  AlertTriangle,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
   Copy,
   DatabaseBackup,
   Download,
+  Eye,
+  EyeOff,
   ImagePlus,
   Images,
   Info,
+  KeyRound,
   Loader2,
   MapPin,
   Megaphone,
@@ -20,6 +25,7 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  ShieldCheck,
   Star,
   Trash2,
   X,
@@ -34,8 +40,9 @@ import {
 import { uploadCompressedImages } from "@/lib/imageUpload";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
+import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 
-type SettingsTab = "announcements" | "qrcode" | "backup";
+type SettingsTab = "announcements" | "qrcode" | "backup" | "security";
 
 const MAX_ANNOUNCEMENT_IMAGES = 5;
 
@@ -119,7 +126,77 @@ export default function AdminSettingsPage() {
   const [qrNodeId, setQrNodeId] = useState<string>("");
   const [qrBaseUrl, setQrBaseUrl] = useState<string>("");
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
+
+  // Account Security / Change Password state
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [showCurrentPw, setShowCurrentPw] = useState(false);
+  const [showNewPw, setShowNewPw] = useState(false);
+  const [showConfirmPw, setShowConfirmPw] = useState(false);
+  const [pwError, setPwError] = useState<string | null>(null);
+  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
+  const [isChangingPw, setIsChangingPw] = useState(false);
+
   const { showToast } = useAdminToast();
+
+  // Warn before closing tab or navigating away while announcement editor modal is open
+  useUnsavedGuard("admin-settings-announcement", {
+    isDirty: Boolean(annModal),
+    title: "มีประกาศที่กำลังแก้ไขค้างอยู่",
+    description:
+      "หากออกจากหน้านี้ตอนนี้ ข้อมูลประกาศและรูปภาพที่ยังไม่ได้บันทึกจะสูญหาย",
+  });
+
+  const handleChangePassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setPwError(null);
+    setPwSuccess(null);
+
+    if (!currentPassword || !newPassword || !confirmPassword) {
+      setPwError("กรุณากรอกข้อมูลรหัสผ่านให้ครบทุกช่อง");
+      return;
+    }
+    if (newPassword.length < 8) {
+      setPwError("รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 8 ตัวอักษร");
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPwError("รหัสผ่านใหม่และยืนยันรหัสผ่านไม่ตรงกัน");
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setPwError("รหัสผ่านใหม่ต้องแตกต่างจากรหัสผ่านเดิม");
+      return;
+    }
+
+    setIsChangingPw(true);
+    try {
+      const res = await api.post<{
+        message?: string;
+        revoked_other_sessions?: number;
+      }>("/api/admin/change-password", {
+        current_password: currentPassword,
+        new_password: newPassword,
+      });
+      const revoked = res.data?.revoked_other_sessions ?? 0;
+      const successMsg =
+        revoked > 0
+          ? `เปลี่ยนรหัสผ่านเรียบร้อยแล้ว และออกจากระบบอุปกรณ์อื่น ${revoked} รายการ`
+          : "เปลี่ยนรหัสผ่านผู้ดูแลระบบเรียบร้อยแล้ว";
+      setPwSuccess(successMsg);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      showToast("success", successMsg);
+    } catch (err) {
+      const msg = extractApiError(err, "ไม่สามารถเปลี่ยนรหัสผ่านได้");
+      setPwError(msg);
+      showToast("error", msg);
+    } finally {
+      setIsChangingPw(false);
+    }
+  };
 
   const loadSettingsData = useCallback(async () => {
     setIsLoading(true);
@@ -179,6 +256,28 @@ export default function AdminSettingsPage() {
     if (!qrNodeId) return `${base}/`;
     return `${base}/?start_node=${qrNodeId}`;
   }, [qrBaseUrl, qrNodeId]);
+
+  const isNonProductionQrUrl = useMemo(() => {
+    try {
+      const parsed = new URL(qrTargetUrl);
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === "localhost" ||
+        host === "127.0.0.1" ||
+        host === "::1" ||
+        host === "[::1]" ||
+        host.endsWith(".trycloudflare.com") ||
+        host.startsWith("10.") ||
+        host.startsWith("192.168.") ||
+        /^172\.(1[6-9]|2\d|3[0-1])\./.test(host)
+      ) {
+        return true;
+      }
+      return false;
+    } catch {
+      return true;
+    }
+  }, [qrTargetUrl]);
 
   useEffect(() => {
     if (!qrTargetUrl) return;
@@ -502,6 +601,11 @@ export default function AdminSettingsPage() {
                   label: "สำรองข้อมูล JSON",
                   Icon: DatabaseBackup,
                 },
+                {
+                  id: "security",
+                  label: "ความปลอดภัยบัญชี",
+                  Icon: ShieldCheck,
+                },
               ] as const
             ).map(({ id, label, Icon }) => {
               const active = activeTab === id;
@@ -823,6 +927,20 @@ export default function AdminSettingsPage() {
                   placeholder="https://nav.sakonhospital.go.th"
                   className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
                 />
+                {isNonProductionQrUrl && (
+                  <div
+                    role="status"
+                    className="rounded-lg bg-amber-50 border border-amber-200/90 px-2.5 py-2 flex items-start gap-2 text-[11.5px] text-amber-800 leading-snug"
+                  >
+                    <AlertTriangle
+                      size={14}
+                      className="text-amber-600 shrink-0 mt-0.5"
+                    />
+                    <span>
+                      URL นี้เป็นลิงก์สำหรับทดสอบ ไม่ควรนำไปพิมพ์ติดป้ายถาวรในโรงพยาบาล
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-3 py-2 flex items-center justify-between gap-2">
@@ -914,6 +1032,142 @@ export default function AdminSettingsPage() {
               )}
               <span>ดาวน์โหลดไฟล์สำรองข้อมูล (.JSON)</span>
             </button>
+          </section>
+        )}
+
+        {/* Tab 4: Account Security / Change Password */}
+        {activeTab === "security" && (
+          <section className="bg-white border border-slate-200/80 rounded-xl p-5 max-w-lg space-y-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
+                <KeyRound size={16} className="text-teal-700 shrink-0" />
+                <h2>ความปลอดภัยบัญชี / เปลี่ยนรหัสผ่าน</h2>
+              </div>
+              <p className="text-xs text-slate-500 leading-relaxed">
+                เปลี่ยนรหัสผ่านผู้ดูแลระบบที่ใช้งานอยู่ เมื่อเปลี่ยนสำเร็จระบบจะยกเลิกเซสชันในอุปกรณ์อื่นทั้งหมดโดยอัตโนมัติ (เครื่องนี้ยังใช้งานต่อได้)
+              </p>
+            </div>
+
+            {pwError && (
+              <div
+                role="alert"
+                className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 flex items-start gap-2 text-xs text-rose-700"
+              >
+                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                <span>{pwError}</span>
+              </div>
+            )}
+
+            {pwSuccess && (
+              <div
+                role="status"
+                className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-start gap-2 text-xs text-emerald-800"
+              >
+                <CheckCircle2 size={14} className="shrink-0 mt-0.5 text-emerald-600" />
+                <span>{pwSuccess}</span>
+              </div>
+            )}
+
+            <form onSubmit={handleChangePassword} className="space-y-3.5">
+              <div className="space-y-1">
+                <label
+                  htmlFor="pw-current"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  รหัสผ่านเดิม
+                </label>
+                <div className="relative">
+                  <input
+                    id="pw-current"
+                    type={showCurrentPw ? "text" : "password"}
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    autoComplete="current-password"
+                    placeholder="กรอกรหัสผ่านปัจจุบัน"
+                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowCurrentPw((v) => !v)}
+                    aria-label={showCurrentPw ? "ซ่อนรหัสผ่านเดิม" : "แสดงรหัสผ่านเดิม"}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
+                  >
+                    {showCurrentPw ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="pw-new"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  รหัสผ่านใหม่ (อย่างน้อย 8 ตัวอักษร)
+                </label>
+                <div className="relative">
+                  <input
+                    id="pw-new"
+                    type={showNewPw ? "text" : "password"}
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder="ตั้งรหัสผ่านใหม่อย่างน้อย 8 ตัวอักษร"
+                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowNewPw((v) => !v)}
+                    aria-label={showNewPw ? "ซ่อนรหัสผ่านใหม่" : "แสดงรหัสผ่านใหม่"}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
+                  >
+                    {showNewPw ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <label
+                  htmlFor="pw-confirm"
+                  className="block text-xs font-medium text-slate-700"
+                >
+                  ยืนยันรหัสผ่านใหม่
+                </label>
+                <div className="relative">
+                  <input
+                    id="pw-confirm"
+                    type={showConfirmPw ? "text" : "password"}
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    autoComplete="new-password"
+                    placeholder="กรอกรหัสผ่านใหม่อีกครั้ง"
+                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowConfirmPw((v) => !v)}
+                    aria-label={showConfirmPw ? "ซ่อนยืนยันรหัสผ่าน" : "แสดงยืนยันรหัสผ่าน"}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
+                  >
+                    {showConfirmPw ? <EyeOff size={14} /> : <Eye size={14} />}
+                  </button>
+                </div>
+              </div>
+
+              <div className="pt-1">
+                <button
+                  type="submit"
+                  disabled={isChangingPw}
+                  className="h-9 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                >
+                  {isChangingPw ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <ShieldCheck size={14} />
+                  )}
+                  <span>บันทึกรหัสผ่านใหม่</span>
+                </button>
+              </div>
+            </form>
           </section>
         )}
       </div>

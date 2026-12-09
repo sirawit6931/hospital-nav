@@ -92,6 +92,9 @@ interface OfflineDraftState {
   trackPoints: [number, number][];
   quickWaypoints: QuickWaypoint[];
   elapsedSec: number;
+  trackName?: string;
+  trackZone?: string;
+  trackStatus?: "in_progress" | "completed";
   savedAt: string;
 }
 
@@ -120,6 +123,7 @@ export default function AdminSurveyPage() {
   const [wakeLockActive, setWakeLockActive] = useState(false);
   const [trackPoints, setTrackPoints] = useState<[number, number][]>([]);
   const [quickWaypoints, setQuickWaypoints] = useState<QuickWaypoint[]>([]);
+  const [pendingDraft, setPendingDraft] = useState<OfflineDraftState | null>(null);
 
   // Save Track Modal + Status / Zone + Resume Existing Track
   const [saveModalOpen, setSaveModalOpen] = useState(false);
@@ -183,7 +187,7 @@ export default function AdminSurveyPage() {
     }
   }, []);
 
-  // Load field data & restore offline draft (auth is guarded by AdminLayout via /api/admin/me)
+  // Load field data & inspect any saved offline draft (prompt user via top banner to restore or discard)
   useEffect(() => {
     setAuthChecked(true);
     loadFieldData();
@@ -193,32 +197,28 @@ export default function AdminSurveyPage() {
       if (raw) {
         const draft = JSON.parse(raw) as OfflineDraftState;
         if (Array.isArray(draft.trackPoints) && draft.trackPoints.length > 0) {
-          setTrackPoints(draft.trackPoints);
-          setQuickWaypoints(
-            Array.isArray(draft.quickWaypoints) ? draft.quickWaypoints : []
-          );
-          setElapsedSec(typeof draft.elapsedSec === "number" ? draft.elapsedSec : 0);
-          setRecordState("paused");
-          notify(
-            "success",
-            `กู้คืนรอยเดินที่บันทึกค้างไว้จากเครื่อง (${draft.trackPoints.length} พิกัด)`
-          );
+          setPendingDraft(draft);
         }
       }
     } catch {
-      // Ignore corrupt draft
+      // Ignore corrupt draft or restricted storage
     }
-  }, [router, loadFieldData, notify]);
+  }, [router, loadFieldData]);
 
-  // Persist offline draft automatically whenever track points change
+  // Persist offline draft automatically whenever track points or route form metadata change
   useEffect(() => {
     if (!authChecked) return;
+    // Do not overwrite/clear an unacted recovery draft before the user chooses Restore or Discard
+    if (pendingDraft && trackPoints.length === 0) return;
     try {
       if (trackPoints.length > 0) {
         const draft: OfflineDraftState = {
           trackPoints,
           quickWaypoints,
           elapsedSec,
+          trackName,
+          trackZone,
+          trackStatus,
           savedAt: new Date().toISOString(),
         };
         window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
@@ -226,9 +226,57 @@ export default function AdminSurveyPage() {
         window.localStorage.removeItem(DRAFT_STORAGE_KEY);
       }
     } catch {
-      // Ignore storage quota issues
+      // Ignore storage quota / private-mode issues
     }
-  }, [authChecked, trackPoints, quickWaypoints, elapsedSec]);
+  }, [
+    authChecked,
+    pendingDraft,
+    trackPoints,
+    quickWaypoints,
+    elapsedSec,
+    trackName,
+    trackZone,
+    trackStatus,
+  ]);
+
+  const handleRestorePendingDraft = useCallback(() => {
+    if (!pendingDraft) return;
+    setTrackPoints(pendingDraft.trackPoints);
+    setQuickWaypoints(
+      Array.isArray(pendingDraft.quickWaypoints) ? pendingDraft.quickWaypoints : []
+    );
+    setElapsedSec(
+      typeof pendingDraft.elapsedSec === "number" ? pendingDraft.elapsedSec : 0
+    );
+    if (typeof pendingDraft.trackName === "string") {
+      setTrackName(pendingDraft.trackName);
+    }
+    if (typeof pendingDraft.trackZone === "string") {
+      setTrackZone(pendingDraft.trackZone);
+    }
+    if (
+      pendingDraft.trackStatus === "in_progress" ||
+      pendingDraft.trackStatus === "completed"
+    ) {
+      setTrackStatus(pendingDraft.trackStatus);
+    }
+    setRecordState("paused");
+    setPendingDraft(null);
+    notify(
+      "success",
+      `กู้คืนรอยเดินที่เก็บค้างไว้ (${pendingDraft.trackPoints.length} พิกัด) เรียบร้อยแล้ว`
+    );
+  }, [pendingDraft, notify]);
+
+  const handleDiscardPendingDraft = useCallback(() => {
+    setPendingDraft(null);
+    try {
+      window.localStorage.removeItem(DRAFT_STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+    notify("success", "ลบแบบร่างที่เก็บค้างไว้เรียบร้อยแล้ว");
+  }, [notify]);
 
   useEffect(() => {
     recordStateRef.current = recordState;
@@ -1035,6 +1083,50 @@ export default function AdminSurveyPage() {
 
       {/* ================= TOP FLOATING GEO TRACKER TELEMETRY HUD ================= */}
       <div className="absolute top-3 left-3 right-3 z-[430] pointer-events-none flex flex-col items-center gap-1.5">
+        {pendingDraft && (
+          <div
+            role="status"
+            className="pointer-events-auto w-full max-w-xl rounded-xl bg-amber-50/98 border border-amber-300/90 shadow-md px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950"
+          >
+            <div className="min-w-0 flex-1">
+              <p className="font-semibold text-amber-900">
+                พบแบบร่างเส้นทางที่เก็บค้างไว้ ({pendingDraft.trackPoints.length} พิกัด)
+              </p>
+              <p className="text-[11px] text-amber-700 truncate">
+                {pendingDraft.trackName ? `${pendingDraft.trackName} · ` : ""}
+                บันทึกล่าสุด{" "}
+                {(() => {
+                  const dt = new Date(pendingDraft.savedAt);
+                  return Number.isNaN(dt.getTime())
+                    ? "-"
+                    : dt.toLocaleString("th-TH", {
+                        day: "numeric",
+                        month: "short",
+                        hour: "2-digit",
+                        minute: "2-digit",
+                        hour12: false,
+                      });
+                })()}
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleRestorePendingDraft}
+                className="h-8 px-3 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold cursor-pointer transition-colors"
+              >
+                กู้คืนที่เก็บค้างไว้
+              </button>
+              <button
+                type="button"
+                onClick={handleDiscardPendingDraft}
+                className="h-8 px-2.5 rounded-lg border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 text-xs font-medium cursor-pointer transition-colors"
+              >
+                เริ่มใหม่ / ลบแบบร่าง
+              </button>
+            </div>
+          </div>
+        )}
         <div className="pointer-events-auto w-full max-w-xl rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-lg px-3.5 py-2.5 space-y-2">
           {/* Status Row: Recording Indicator + GPS Accuracy + Filter + WakeLock */}
           <div className="flex items-center justify-between gap-2 flex-wrap">

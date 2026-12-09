@@ -12,6 +12,7 @@ import {
   Layers,
   Loader2,
   Map as MapIcon,
+  MapPin,
   Minus,
   Orbit,
   Plus,
@@ -92,6 +93,8 @@ interface Admin3DMapEditorProps {
   onLiveTransformElement?: (patch: Partial<CustomMapElement>) => void;
   onDoubleClickElement?: () => void;
   isPlacingBlock3D?: boolean;
+  placingArrivalBuilding?: { id: number; name: string } | null;
+  onCancelPlacementArrival?: () => void;
   ghostBlockTemplate?: PlacementGhostTemplate;
   onCancelPlacement3D?: () => void;
   showSatelliteUnderlay?: boolean;
@@ -117,6 +120,8 @@ interface Admin3DMapEditorProps {
   onSplitTrackClick?: (trackId: number, lat: number, lng: number) => void;
   onRefresh?: () => void;
   isRefreshing?: boolean;
+  focusTarget?: { lat: number; lng: number; seq: number } | null;
+  linkedBuildingNodeIds?: ReadonlySet<number>;
 }
 
 const DEFAULT_3D_CENTER: [number, number] = [104.1581, 17.1633];
@@ -441,6 +446,8 @@ export default function Admin3DMapEditor({
   onLiveTransformElement,
   onDoubleClickElement,
   isPlacingBlock3D = false,
+  placingArrivalBuilding = null,
+  onCancelPlacementArrival,
   ghostBlockTemplate,
   onCancelPlacement3D,
   showSatelliteUnderlay = false,
@@ -465,10 +472,14 @@ export default function Admin3DMapEditor({
   onSplitTrackClick,
   onRefresh,
   isRefreshing = false,
+  focusTarget = null,
+  linkedBuildingNodeIds,
 }: Admin3DMapEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
   const nodeMarkersRef = useRef<maplibregl.Marker[]>([]);
+  const nodeMarkerByIdRef = useRef<Map<number, maplibregl.Marker>>(new Map());
+  const suppressEmptyClickUntilRef = useRef<number>(0);
   const handleMarkersRef = useRef<maplibregl.Marker[]>([]);
   const vertexMarkersRef = useRef<maplibregl.Marker[]>([]);
   const walkwayVertexMarkersRef = useRef<maplibregl.Marker[]>([]);
@@ -485,7 +496,11 @@ export default function Admin3DMapEditor({
   const onLiveWalkwayCoordsChangeRef = useRef(onLiveWalkwayCoordsChange);
   const onWalkwayDrawClickRef = useRef(onWalkwayDrawClick);
   const isDrawingWalkwayRef = useRef(isDrawingWalkway);
+  const placingArrivalBuildingRef = useRef(placingArrivalBuilding);
+  const editVertices3DRef = useRef(editVertices3D);
+  const linkedBuildingNodeIdsRef = useRef(linkedBuildingNodeIds);
   const edgesListRef = useRef(edges);
+  const nodesListRef = useRef(nodes);
   const overrides3DRef = useRef(overrides3D);
   const lockedIdsRef = useRef(lockedIds);
   const readOnlyRef = useRef(readOnly);
@@ -509,7 +524,11 @@ export default function Admin3DMapEditor({
     onLiveWalkwayCoordsChangeRef.current = onLiveWalkwayCoordsChange;
     onWalkwayDrawClickRef.current = onWalkwayDrawClick;
     isDrawingWalkwayRef.current = isDrawingWalkway;
+    placingArrivalBuildingRef.current = placingArrivalBuilding;
+    editVertices3DRef.current = editVertices3D;
+    linkedBuildingNodeIdsRef.current = linkedBuildingNodeIds;
     edgesListRef.current = edges;
+    nodesListRef.current = nodes;
     overrides3DRef.current = overrides3D;
     lockedIdsRef.current = lockedIds;
     readOnlyRef.current = readOnly;
@@ -525,7 +544,9 @@ export default function Admin3DMapEditor({
     onLiveWalkwayCoordsChange,
     onWalkwayDrawClick,
     isDrawingWalkway,
+    placingArrivalBuilding,
     edges,
+    nodes,
     overrides3D,
     lockedIds,
   ]);
@@ -657,6 +678,20 @@ export default function Admin3DMapEditor({
     for (const e of edges) m.set(e.id, e);
     edgesByIdRef.current = m;
   }, [edges]);
+
+  // Smooth camera fly-to when an external tool (e.g., GraphHealthModal) focuses a node/building
+  useEffect(() => {
+    if (!focusTarget) return;
+    const map = mapRef.current;
+    if (!map) return;
+    if (!Number.isFinite(focusTarget.lat) || !Number.isFinite(focusTarget.lng)) return;
+    map.flyTo({
+      center: [focusTarget.lng, focusTarget.lat],
+      zoom: Math.max(map.getZoom(), 18.8),
+      duration: 550,
+      essential: true,
+    });
+  }, [focusTarget]);
 
   // Load 3D hospital GeoJSON once
   useEffect(() => {
@@ -818,6 +853,7 @@ export default function Admin3DMapEditor({
             data: dataset.labels as unknown as GeoJSON.FeatureCollection,
           },
           adminEdges: { type: "geojson", data: EMPTY_FC },
+          adminArrivalLinks: { type: "geojson", data: EMPTY_FC },
           adminSurveys: { type: "geojson", data: EMPTY_FC },
           adminDraftPath: { type: "geojson", data: EMPTY_FC },
           adminDraftWalkway: { type: "geojson", data: EMPTY_FC },
@@ -983,17 +1019,38 @@ export default function Admin3DMapEditor({
               "line-opacity": 0.92,
             },
           },
-          // Admin Edges: Active (solid sky-blue) & Inactive (red dashed)
+          // Admin Edges: Active (solid sky-blue), Auto-closed Spur (muted dashed gray), & Manually Inactive (red dashed)
           {
             id: "admin-edges-active",
             type: "line",
             source: "adminEdges",
-            filter: ["==", ["get", "is_active"], true],
+            filter: [
+              "all",
+              ["==", ["get", "is_active"], true],
+              ["!=", ["get", "auto_closed"], true],
+            ],
             layout: { "line-cap": "round", "line-join": "round" },
             paint: {
               "line-color": "#0EA5E9",
               "line-width": 5.5,
               "line-opacity": 0.96,
+            },
+          },
+          {
+            id: "admin-edges-auto-closed",
+            type: "line",
+            source: "adminEdges",
+            filter: [
+              "all",
+              ["==", ["get", "is_active"], true],
+              ["==", ["get", "auto_closed"], true],
+            ],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#94A3B8",
+              "line-width": 4.5,
+              "line-opacity": 0.85,
+              "line-dasharray": [2.2, 2],
             },
           },
           {
@@ -1007,6 +1064,29 @@ export default function Admin3DMapEditor({
               "line-width": 5.5,
               "line-opacity": 0.95,
               "line-dasharray": [2, 1.5],
+            },
+          },
+          // Editor-only visual association line: Orange Destination Dot -> Green Building Center (muted gray when building is closed)
+          {
+            id: "admin-arrival-links",
+            type: "line",
+            source: "adminArrivalLinks",
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": [
+                "case",
+                ["boolean", ["get", "is_disabled"], false],
+                "#94A3B8",
+                "#F97316",
+              ],
+              "line-width": 3,
+              "line-opacity": [
+                "case",
+                ["boolean", ["get", "is_disabled"], false],
+                0.7,
+                0.95,
+              ],
+              "line-dasharray": [3, 2.5],
             },
           },
           // Wide invisible hitbox so clicking edges in 3D is easy
@@ -1760,8 +1840,13 @@ export default function Admin3DMapEditor({
           if (selectElementHit(top, kind)) return;
         }
 
-        // Empty ground click -> deselect everything cleanly
-        onDeselectAllRef.current?.();
+        // Empty ground click -> deselect everything cleanly (ignore right after handle drag or during vertex edit)
+        if (
+          !editVertices3DRef.current &&
+          performance.now() >= suppressEmptyClickUntilRef.current
+        ) {
+          onDeselectAllRef.current?.();
+        }
         return;
       }
 
@@ -1776,6 +1861,10 @@ export default function Admin3DMapEditor({
           layers: ["covered-walkway-hitbox"],
         });
         if (wlHits.length > 0) return;
+      }
+      if (placingArrivalBuildingRef.current && !readOnlyRef.current) {
+        onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
+        return;
       }
       if (modeRef.current === "add_node" || modeRef.current === "draw_path") {
         onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
@@ -1854,7 +1943,12 @@ export default function Admin3DMapEditor({
             return;
           }
         }
-        onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
+        if (
+          !editVertices3DRef.current &&
+          performance.now() >= suppressEmptyClickUntilRef.current
+        ) {
+          onMapClickRef.current(e.lngLat.lat, e.lngLat.lng);
+        }
       }
     });
 
@@ -1893,6 +1987,7 @@ export default function Admin3DMapEditor({
       resizeObserver.disconnect();
       for (const m of nodeMarkersRef.current) m.remove();
       nodeMarkersRef.current = [];
+      nodeMarkerByIdRef.current.clear();
       for (const m of handleMarkersRef.current) m.remove();
       handleMarkersRef.current = [];
       map.remove();
@@ -2073,7 +2168,7 @@ export default function Admin3DMapEditor({
   // Interactive 3D Transform Handles (Move + 4 Edge Resize + Rotate) in Select & 3D Studio modes
   const selectedIdForHandles =
     !readOnly &&
-    (mode === "customize_3d" || mode === "select") &&
+      (mode === "customize_3d" || mode === "select") &&
       !isPlacingBlock3D &&
       !editVertices3D
       ? selected3D?.id ?? null
@@ -2210,6 +2305,48 @@ export default function Admin3DMapEditor({
           ),
         } as unknown as GeoJSON.FeatureCollection);
       }
+
+      // Live-sync linked Green building-center dot & orange dashed association lines (Orange/Blue nodes stay stationary)
+      const linkedNodeId = snap.linked_node_id;
+      if (linkedNodeId && linkedNodeId > 0) {
+        const greenMarker = nodeMarkerByIdRef.current.get(linkedNodeId);
+        greenMarker?.setLngLat([center_lng, center_lat]);
+
+        const arrivalSrc = map.getSource("adminArrivalLinks") as
+          | maplibregl.GeoJSONSource
+          | undefined;
+        if (arrivalSrc) {
+          const byId = new Map(nodesListRef.current.map((n) => [n.id, n]));
+          const linkFeatures: GeoJSON.Feature[] = [];
+          for (const n of nodesListRef.current) {
+            if (
+              n.is_building ||
+              n.node_type !== "building_entrance" ||
+              !n.building_node_id
+            ) {
+              continue;
+            }
+            const parent = byId.get(n.building_node_id);
+            if (!parent) continue;
+            const parentCoord: [number, number] =
+              parent.id === linkedNodeId
+                ? [center_lng, center_lat]
+                : [parent.lng, parent.lat];
+            linkFeatures.push({
+              type: "Feature",
+              properties: { arrival_id: n.id, building_id: parent.id },
+              geometry: {
+                type: "LineString",
+                coordinates: [[n.lng, n.lat], parentCoord],
+              },
+            });
+          }
+          arrivalSrc.setData({
+            type: "FeatureCollection",
+            features: linkFeatures,
+          });
+        }
+      }
     };
 
     const startPointerDrag = (
@@ -2272,6 +2409,7 @@ export default function Admin3DMapEditor({
         map.dragPan.enable();
         map.dragRotate.enable();
         map.doubleClickZoom.enable();
+        suppressEmptyClickUntilRef.current = performance.now() + 180;
 
         // Commit ONCE to Undo history + React state on mouseup/dragend!
         if (latestPatch) {
@@ -2552,8 +2690,12 @@ export default function Admin3DMapEditor({
     const map = mapRef.current;
     if (!map || !mapReady) return;
     map.getCanvas().style.cursor =
-      mode === "add_node" || mode === "customize_3d" ? "crosshair" : "";
-  }, [mode, mapReady]);
+      mode === "add_node" ||
+        mode === "customize_3d" ||
+        Boolean(placingArrivalBuilding)
+        ? "crosshair"
+        : "";
+  }, [mode, placingArrivalBuilding, mapReady]);
 
   // Sync 3D Buildings & Labels
   useEffect(() => {
@@ -2680,6 +2822,65 @@ export default function Admin3DMapEditor({
                       : f
                   ),
                 } as unknown as GeoJSON.FeatureCollection);
+
+                // Live-sync building label, Green center dot, and orange dashed association lines during polygon vertex edit
+                const c = ringCentroid(latestRing);
+                const lblSrc = map.getSource("buildingLabels") as
+                  | maplibregl.GeoJSONSource
+                  | undefined;
+                if (lblSrc) {
+                  lblSrc.setData({
+                    type: "FeatureCollection",
+                    features: currentBound.labelFeatures.map((f) =>
+                      f.properties.id === selBldg.id
+                        ? {
+                          ...f,
+                          geometry: { type: "Point", coordinates: [c.lng, c.lat] },
+                        }
+                        : f
+                    ),
+                  } as unknown as GeoJSON.FeatureCollection);
+                }
+                const linkedNodeId = selBldg.linked_node_id;
+                if (linkedNodeId && linkedNodeId > 0) {
+                  nodeMarkerByIdRef.current
+                    .get(linkedNodeId)
+                    ?.setLngLat([c.lng, c.lat]);
+                  const arrivalSrc = map.getSource("adminArrivalLinks") as
+                    | maplibregl.GeoJSONSource
+                    | undefined;
+                  if (arrivalSrc) {
+                    const byId = new Map(nodesListRef.current.map((n) => [n.id, n]));
+                    const linkFeatures: GeoJSON.Feature[] = [];
+                    for (const n of nodesListRef.current) {
+                      if (
+                        n.is_building ||
+                        n.node_type !== "building_entrance" ||
+                        !n.building_node_id
+                      ) {
+                        continue;
+                      }
+                      const parent = byId.get(n.building_node_id);
+                      if (!parent) continue;
+                      const parentCoord: [number, number] =
+                        parent.id === linkedNodeId
+                          ? [c.lng, c.lat]
+                          : [parent.lng, parent.lat];
+                      linkFeatures.push({
+                        type: "Feature",
+                        properties: { arrival_id: n.id, building_id: parent.id },
+                        geometry: {
+                          type: "LineString",
+                          coordinates: [[n.lng, n.lat], parentCoord],
+                        },
+                      });
+                    }
+                    arrivalSrc.setData({
+                      type: "FeatureCollection",
+                      features: linkFeatures,
+                    });
+                  }
+                }
               } else if (selectedElementRef.current && effectiveDatasetRef.current) {
                 const selEl = selectedElementRef.current;
                 const srcKey =
@@ -2726,6 +2927,7 @@ export default function Admin3DMapEditor({
           map.dragPan.enable();
           map.dragRotate.enable();
           map.doubleClickZoom.enable();
+          suppressEmptyClickUntilRef.current = performance.now() + 180;
           if (latestRing) {
             onBeginTransform3DRef.current?.();
             onLiveVertexRingChangeRef.current?.(latestRing);
@@ -2796,7 +2998,7 @@ export default function Admin3DMapEditor({
   // Zero-lag: pointermove updates MapLibre GeoJSON & handle markers purely via requestAnimationFrame; commits ONCE on pointerup.
   const selectedElementId =
     !readOnly &&
-    (mode === "customize_3d" || mode === "select") &&
+      (mode === "customize_3d" || mode === "select") &&
       !editVertices3D &&
       selectedElement
       ? selectedElement.id
@@ -2959,31 +3161,31 @@ export default function Admin3DMapEditor({
           ? closePolygonRing(nextEl.polygon_ring)
           : snap.kind === "tree"
             ? (() => {
-                const r = Math.max(1, nextEl.radius_m ?? 3.5);
-                const mLat = 111320;
-                const mLng = Math.max(
-                  1,
-                  111320 * Math.cos((nextEl.center_lat * Math.PI) / 180)
-                );
-                const pts: number[][] = [];
-                for (let i = 0; i <= 12; i++) {
-                  const a = (i / 12) * Math.PI * 2;
-                  pts.push([
-                    nextEl.center_lng + (Math.cos(a) * r) / mLng,
-                    nextEl.center_lat + (Math.sin(a) * r) / mLat,
-                  ]);
-                }
-                return pts;
-              })()
+              const r = Math.max(1, nextEl.radius_m ?? 3.5);
+              const mLat = 111320;
+              const mLng = Math.max(
+                1,
+                111320 * Math.cos((nextEl.center_lat * Math.PI) / 180)
+              );
+              const pts: number[][] = [];
+              for (let i = 0; i <= 12; i++) {
+                const a = (i / 12) * Math.PI * 2;
+                pts.push([
+                  nextEl.center_lng + (Math.cos(a) * r) / mLng,
+                  nextEl.center_lat + (Math.sin(a) * r) / mLat,
+                ]);
+              }
+              return pts;
+            })()
             : snap.kind === "label"
               ? null
               : createRectBuildingRing(
-                  nextEl.center_lat,
-                  nextEl.center_lng,
-                  nextEl.width_m ?? 26,
-                  nextEl.depth_m ?? 16,
-                  nextEl.angle_deg ?? -24
-                );
+                nextEl.center_lat,
+                nextEl.center_lng,
+                nextEl.width_m ?? 26,
+                nextEl.depth_m ?? 16,
+                nextEl.angle_deg ?? -24
+              );
 
       src.setData({
         type: "FeatureCollection",
@@ -3236,6 +3438,7 @@ export default function Admin3DMapEditor({
           }
           map.dragPan.enable();
           map.dragRotate.enable();
+          suppressEmptyClickUntilRef.current = performance.now() + 180;
           if (latestPatch) {
             onBeginTransform3DRef.current?.();
             onLiveTransformElementRef.current?.(latestPatch);
@@ -3283,11 +3486,11 @@ export default function Admin3DMapEditor({
         pos: [number, number];
         cursor: string;
       }> = [
-        { key: "nw", pos: initialPos.nw, cursor: "nwse-resize" },
-        { key: "ne", pos: initialPos.ne, cursor: "nesw-resize" },
-        { key: "se", pos: initialPos.se, cursor: "nwse-resize" },
-        { key: "sw", pos: initialPos.sw, cursor: "nesw-resize" },
-      ];
+          { key: "nw", pos: initialPos.nw, cursor: "nwse-resize" },
+          { key: "ne", pos: initialPos.ne, cursor: "nesw-resize" },
+          { key: "se", pos: initialPos.se, cursor: "nwse-resize" },
+          { key: "sw", pos: initialPos.sw, cursor: "nesw-resize" },
+        ];
       for (const spec of cornerSpecs) {
         const hEl = document.createElement("div");
         hEl.title = "ลากมุมเพื่อย่อ-ขยายอิสระ (กด Shift ค้างเพื่อล็อกสัดส่วน)";
@@ -3310,11 +3513,11 @@ export default function Admin3DMapEditor({
         pos: [number, number];
         cursor: string;
       }> = [
-        { key: "n", pos: initialPos.n, cursor: "ns-resize" },
-        { key: "s", pos: initialPos.s, cursor: "ns-resize" },
-        { key: "e", pos: initialPos.e, cursor: "ew-resize" },
-        { key: "w", pos: initialPos.w, cursor: "ew-resize" },
-      ];
+          { key: "n", pos: initialPos.n, cursor: "ns-resize" },
+          { key: "s", pos: initialPos.s, cursor: "ns-resize" },
+          { key: "e", pos: initialPos.e, cursor: "ew-resize" },
+          { key: "w", pos: initialPos.w, cursor: "ew-resize" },
+        ];
       for (const spec of edgeSpecs) {
         const hEl = document.createElement("div");
         hEl.title = "ลากขอบเพื่อยืด-หดเฉพาะด้านนี้";
@@ -3371,16 +3574,51 @@ export default function Admin3DMapEditor({
       | undefined;
     if (!src) return;
 
+    const disabledBuildingIds = new Set<number>();
+    const disabledArrivalIds = new Set<number>();
+    for (const n of nodes) {
+      if (n.is_building && n.is_active === false) {
+        disabledBuildingIds.add(n.id);
+      }
+    }
+    for (const n of nodes) {
+      if (!n.is_building && n.node_type === "building_entrance") {
+        if (
+          n.is_active === false ||
+          (n.building_node_id && disabledBuildingIds.has(n.building_node_id))
+        ) {
+          disabledArrivalIds.add(n.id);
+        }
+      }
+    }
+    const activeDegree = new Map<number, number>();
+    for (const edge of edges) {
+      if (!edge.is_active) continue;
+      activeDegree.set(edge.from_node, (activeDegree.get(edge.from_node) ?? 0) + 1);
+      activeDegree.set(edge.to_node, (activeDegree.get(edge.to_node) ?? 0) + 1);
+    }
+
     const features: GeoJSON.Feature[] = [];
     for (const edge of edges) {
       const from = nodeById.get(edge.from_node);
       const to = nodeById.get(edge.to_node);
       if (!from || !to) continue;
+      // Match backend corridor-safe spur check: auto-close direct edges to closed buildings
+      // or dead-end arrival spurs (degree <= 1), while keeping mid-corridor walkways blue.
+      const autoClosed =
+        edge.is_active &&
+        (disabledBuildingIds.has(edge.from_node) ||
+          disabledBuildingIds.has(edge.to_node) ||
+          (disabledArrivalIds.has(edge.from_node) &&
+            (activeDegree.get(edge.from_node) ?? 0) <= 1) ||
+          (disabledArrivalIds.has(edge.to_node) &&
+            (activeDegree.get(edge.to_node) ?? 0) <= 1));
       features.push({
         type: "Feature",
         properties: {
           id: edge.id,
           is_active: edge.is_active,
+          auto_closed: autoClosed,
           distance_m: edge.distance_m,
         },
         geometry: {
@@ -3393,7 +3631,73 @@ export default function Admin3DMapEditor({
       });
     }
     src.setData({ type: "FeatureCollection", features });
-  }, [edges, nodeById, mapReady]);
+  }, [edges, nodes, nodeById, mapReady]);
+
+  // Sync Editor-only Orange Dashed Association Lines (Orange Arrival Point -> Green Building Center)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const src = map.getSource("adminArrivalLinks") as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (!src) return;
+
+    const hideMarkers =
+      (mode === "customize_3d" && !placingArrivalBuilding) ||
+      isPlacingBlock3D ||
+      editVertices3D;
+    if (hideMarkers) {
+      src.setData(EMPTY_FC);
+      return;
+    }
+
+    const features: GeoJSON.Feature[] = [];
+    for (const node of nodes) {
+      if (
+        node.is_building ||
+        node.node_type !== "building_entrance" ||
+        !node.building_node_id
+      ) {
+        continue;
+      }
+      const parentBuilding = nodeById.get(node.building_node_id);
+      if (!parentBuilding) continue;
+      if (
+        linkedBuildingNodeIds &&
+        !linkedBuildingNodeIds.has(parentBuilding.id)
+      ) {
+        continue;
+      }
+      const isLinkDisabled =
+        node.is_active === false || parentBuilding.is_active === false;
+      features.push({
+        type: "Feature",
+        properties: {
+          arrival_id: node.id,
+          building_id: parentBuilding.id,
+          is_disabled: isLinkDisabled,
+        },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [node.lng, node.lat],
+            [parentBuilding.lng, parentBuilding.lat],
+          ],
+        },
+      });
+    }
+    src.setData({ type: "FeatureCollection", features });
+  }, [
+    nodes,
+    nodeById,
+    linkedBuildingNodeIds,
+    mode,
+    placingArrivalBuilding,
+    isPlacingBlock3D,
+    editVertices3D,
+    mapReady,
+  ]);
 
   // Sync Survey Tracks Overlay
   useEffect(() => {
@@ -3633,58 +3937,119 @@ export default function Admin3DMapEditor({
 
     for (const m of nodeMarkersRef.current) m.remove();
     nodeMarkersRef.current = [];
+    nodeMarkerByIdRef.current.clear();
 
-    // Hide node pins during 3D placement, vertex editing, or customize_3d so placing/editing 3D models is unobstructed
-    if (mode === "customize_3d" || isPlacingBlock3D || editVertices3D) return;
+    // Hide node pins during 3D placement, vertex editing, or customize_3d (unless placing an Orange arrival dot)
+    if (
+      (mode === "customize_3d" && !placingArrivalBuilding) ||
+      isPlacingBlock3D ||
+      editVertices3D
+    ) {
+      return;
+    }
 
     const canvas = map.getCanvas();
     const canDragNodes =
       !readOnly &&
       (mode === "select" || mode === "add_node") &&
-      !isDrawingWalkway;
+      !isDrawingWalkway &&
+      !placingArrivalBuilding;
 
     for (const node of nodes) {
+      // Dynamic Green-Dot Binding Rule: render Green building-center dots ONLY for buildings linked to a placed 3D block
+      if (
+        node.is_building &&
+        linkedBuildingNodeIds &&
+        !linkedBuildingNodeIds.has(node.id)
+      ) {
+        continue;
+      }
       const isSelectedSource = selectedSourceNodeId === node.id;
-      const isIndoorNode = Boolean(node.building_node_id);
-      const size = node.is_building ? 24 : isIndoorNode ? 19 : 16;
+      const isArrivalPoint =
+        !node.is_building && node.node_type === "building_entrance";
+      const isIndoorNode =
+        !node.is_building && !isArrivalPoint && Boolean(node.building_node_id);
+      const linkedBuilding = node.building_node_id
+        ? nodeById.get(node.building_node_id)
+        : undefined;
+      const isNodeDisabled =
+        node.is_active === false ||
+        (isArrivalPoint && linkedBuilding?.is_active === false);
+      const size = node.is_building
+        ? 24
+        : isArrivalPoint
+          ? 20
+          : isIndoorNode
+            ? 18
+            : 16;
       const typeColor: Record<string, string> = {
-        building_entrance: "#D97706",
+        building_entrance: "#F97316",
         indoor_walkway: "#7C3AED",
         elevator: "#9333EA",
-        stairs: "#EA580C",
+        stairs: "#6366F1",
       };
       const bg = isSelectedSource
         ? "#F59E0B"
         : mode === "delete"
           ? "#DC2626"
           : node.is_building
-            ? "#0F766E"
-            : typeColor[node.node_type || ""] || (isIndoorNode ? "#7C3AED" : "#1D4ED8");
+            ? isNodeDisabled
+              ? "#64748B"
+              : "#0F766E"
+            : isArrivalPoint
+              ? isNodeDisabled
+                ? "#94A3B8"
+                : "#F97316"
+              : typeColor[node.node_type || ""] ||
+              (isIndoorNode ? "#7C3AED" : "#2563EB");
 
       const el = document.createElement("button");
       el.type = "button";
       const nodeTypeLabel: Record<string, string> = {
-        building_entrance: "ทางเข้า-ออกอาคาร",
+        building_entrance: "จุดถึงอาคาร (สีส้ม)",
         indoor_walkway: "ทางเดินในอาคาร",
         elevator: "ลิฟต์",
         stairs: "บันได",
       };
-      el.title = `#${node.id} ${node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน")}${node.floor ? ` · ชั้น ${node.floor}` : ""
-        }${node.building_node_id ? ` · อาคาร #${node.building_node_id}` : ""}${nodeTypeLabel[node.node_type || ""] ? ` · ${nodeTypeLabel[node.node_type || ""]}` : ""
-        }${canDragNodes ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อแก้ไข)" : ""}`;
+      // Green building center dots are strictly locked to their 3D building centroid (no direct pointer dragging)
+      const canDragThisNode = canDragNodes && !node.is_building;
+      const baseTitle = isArrivalPoint
+        ? isNodeDisabled
+          ? `ปิดใช้งานชั่วคราว (ตึกปิด): ${linkedBuilding?.name || node.name || `อาคาร #${node.building_node_id ?? node.id}`}`
+          : `จุดหมาย: ${linkedBuilding?.name || node.name || `อาคาร #${node.building_node_id ?? node.id}`}`
+        : `#${node.id} ${node.name || (node.is_building ? "จุดกึ่งกลางอาคาร" : "จุดเส้นทางเดิน")}`;
+      el.title = `${baseTitle}${isArrivalPoint ? ` (#${node.id})` : ""}${node.floor ? ` · ชั้น ${node.floor}` : ""
+        }${!isArrivalPoint && node.building_node_id
+          ? ` · ${linkedBuilding?.name || `อาคาร #${node.building_node_id}`}`
+          : ""
+        }${!isArrivalPoint && nodeTypeLabel[node.node_type || ""]
+          ? ` · ${nodeTypeLabel[node.node_type || ""]}`
+          : ""
+        }${node.is_building
+          ? isNodeDisabled
+            ? " (ปิดใช้งานชั่วคราว — ล็อกตำแหน่งตามบล็อก 3D)"
+            : " (จุดกึ่งกลางอาคาร — ล็อกตำแหน่งตามบล็อก 3D)"
+          : canDragThisNode
+            ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อเปลี่ยนบทบาทหรือแก้ไข)"
+            : ""
+        }`;
       el.style.width = `${size}px`;
       el.style.height = `${size}px`;
-      if (canDragNodes) {
+      if (canDragThisNode) {
         el.style.touchAction = "none";
       }
-      el.className = `relative flex items-center justify-center ${canDragNodes ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+      el.className = `relative flex items-center justify-center ${canDragThisNode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
         }`;
+      const dotShadow =
+        isArrivalPoint && !isNodeDisabled
+          ? "0 0 0 3px rgba(249,115,22,0.32),0 2px 8px rgba(15,23,42,0.45)"
+          : "0 2px 8px rgba(15,23,42,0.45)";
       el.innerHTML = `
         ${isSelectedSource
           ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
           : ""
         }
-        <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #FFFFFF;box-shadow:0 2px 8px rgba(15,23,42,0.45);display:block;"></span>
+        <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #FFFFFF;box-shadow:${dotShadow};display:block;"></span>
       `;
 
       const marker = new maplibregl.Marker({ element: el, anchor: "center" })
@@ -3693,7 +4058,7 @@ export default function Admin3DMapEditor({
 
       let draggedRecently = false;
 
-      if (canDragNodes) {
+      if (canDragThisNode) {
         el.addEventListener("pointerdown", (ev) => {
           if (ev.button === 2) return;
           ev.stopPropagation();
@@ -3735,6 +4100,43 @@ export default function Admin3DMapEditor({
               });
             }
             edgeSrc.setData({ type: "FeatureCollection", features });
+
+            // Also live-update orange dashed association lines while dragging an Orange arrival dot or Green building dot
+            const arrivalSrc = map.getSource("adminArrivalLinks") as
+              | maplibregl.GeoJSONSource
+              | undefined;
+            if (arrivalSrc) {
+              const linkFeatures: GeoJSON.Feature[] = [];
+              for (const n of nodesListRef.current) {
+                if (
+                  n.is_building ||
+                  n.node_type !== "building_entrance" ||
+                  !n.building_node_id
+                ) {
+                  continue;
+                }
+                const parent = nodeById.get(n.building_node_id);
+                if (!parent) continue;
+                const arrivalCoord: [number, number] =
+                  n.id === node.id ? [movingLng, movingLat] : [n.lng, n.lat];
+                const parentCoord: [number, number] =
+                  parent.id === node.id
+                    ? [movingLng, movingLat]
+                    : [parent.lng, parent.lat];
+                linkFeatures.push({
+                  type: "Feature",
+                  properties: { arrival_id: n.id, building_id: parent.id },
+                  geometry: {
+                    type: "LineString",
+                    coordinates: [arrivalCoord, parentCoord],
+                  },
+                });
+              }
+              arrivalSrc.setData({
+                type: "FeatureCollection",
+                features: linkFeatures,
+              });
+            }
           };
 
           const onMove = (me: PointerEvent) => {
@@ -3796,8 +4198,9 @@ export default function Admin3DMapEditor({
       });
 
       nodeMarkersRef.current.push(marker);
+      nodeMarkerByIdRef.current.set(node.id, marker);
     }
-  }, [nodes, nodeById, selectedSourceNodeId, mode, isDrawingWalkway, isPlacingBlock3D, editVertices3D, mapReady, readOnly]);
+  }, [nodes, nodeById, linkedBuildingNodeIds, selectedSourceNodeId, mode, isDrawingWalkway, isPlacingBlock3D, placingArrivalBuilding, editVertices3D, mapReady, readOnly]);
 
   const handleToggleTilt = useCallback(() => {
     const map = mapRef.current;
@@ -3847,6 +4250,27 @@ export default function Admin3DMapEditor({
           <span className="text-sm font-semibold">
             กำลังเปิดแผนที่จัดการข้อมูล 3D...
           </span>
+        </div>
+      )}
+
+      {/* Floating Banner while placing an Orange Building Arrival Point */}
+      {placingArrivalBuilding && !readOnly && (
+        <div className="absolute top-[70px] left-1/2 -translate-x-1/2 z-[450] pointer-events-auto max-w-[92vw] rounded-2xl bg-orange-600 text-white shadow-xl border border-orange-400/70 px-3.5 py-2 flex items-center gap-2.5 text-xs font-semibold">
+          <MapPin className="w-4 h-4 shrink-0" />
+          <span className="truncate">
+            คลิกตรงประตูทางเข้า/จุดรับส่งของ{" "}
+            <strong className="font-bold">{placingArrivalBuilding.name}</strong>{" "}
+            เพื่อวางจุดถึงอาคาร (สีส้ม)
+          </span>
+          {onCancelPlacementArrival && (
+            <button
+              type="button"
+              onClick={onCancelPlacementArrival}
+              className="ml-1 px-2 py-0.5 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[11px] font-bold shrink-0 cursor-pointer transition-colors"
+            >
+              ยกเลิก
+            </button>
+          )}
         </div>
       )}
 
@@ -4048,7 +4472,7 @@ export default function Admin3DMapEditor({
         className="absolute bottom-4 left-3 z-[400]"
       >
         {legendOpen && (
-          <div className="mb-2 w-56 rounded-2xl bg-white/98 backdrop-blur border border-slate-200 shadow-lg p-3 space-y-2 text-xs font-semibold text-slate-700">
+          <div className="mb-2 w-72 rounded-2xl bg-white/98 backdrop-blur border border-slate-200 shadow-lg p-3 space-y-2 text-xs font-semibold text-slate-700">
             <div className="flex items-center justify-between pb-1 border-b border-slate-100">
               <span className="text-[#0F172A] font-bold">คำอธิบายสีแผนที่</span>
               <button
@@ -4060,27 +4484,35 @@ export default function Admin3DMapEditor({
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
-            <div className="grid grid-cols-1 gap-1.5">
-              <span className="flex items-center gap-2">
-                <span className="w-3 h-3 rounded-full bg-[#0F766E] inline-block shrink-0" />
-                อาคาร (is_building)
+            <div className="grid grid-cols-1 gap-1.5 leading-snug">
+              <span className="flex items-start gap-2">
+                <span className="w-2.5 h-2.5 mt-0.5 rounded-full bg-[#2563EB] border border-white shadow-xs inline-block shrink-0" />
+                <span>สีฟ้า: จุดเส้นทางเดิน (คลิกเปลี่ยนเป็นจุดหมายได้)</span>
               </span>
-              <span className="flex items-center gap-2">
-                <span className="w-2.5 h-2.5 rounded-full bg-[#1D4ED8] inline-block shrink-0" />
-                จุดแยกทางเดิน
+              <span className="flex items-start gap-2">
+                <span className="w-3 h-3 mt-0.5 rounded-full bg-[#F97316] border-2 border-white ring-1 ring-orange-400 inline-block shrink-0" />
+                <span>สีส้ม: จุดหมาย / จุดถึงอาคาร</span>
+              </span>
+              <span className="flex items-start gap-2">
+                <span className="w-3 h-3 mt-0.5 rounded-full bg-[#0F766E] border border-white shadow-xs inline-block shrink-0" />
+                <span>สีเขียว: จุดกึ่งกลางตึกที่ผูกฐานข้อมูล (แสดงเฉพาะบล็อกที่ผูกข้อมูลตึก)</span>
+              </span>
+              <span className="flex items-center gap-2 pt-1 border-t border-slate-100">
+                <span className="w-4 border-t-2 border-dashed border-[#F97316] inline-block shrink-0" />
+                <span>เส้นประสีส้ม: เชื่อมจุดหมายกับอาคาร (เฉพาะหน้าแก้ไข)</span>
               </span>
               <span className="flex items-center gap-2">
                 <span className="w-4 h-1 bg-[#0EA5E9] inline-block rounded shrink-0" />
-                เส้นทางเปิด
+                <span>เส้นทางเดินเปิดใช้งาน</span>
               </span>
               <span className="flex items-center gap-2">
                 <span className="w-4 border-t-2 border-dashed border-[#DC2626] inline-block shrink-0" />
-                เส้นทางปิดซ่อมแซม
+                <span>เส้นทางปิดปรับปรุง</span>
               </span>
               {showSurveys && (
                 <span className="flex items-center gap-2">
                   <span className="w-4 h-1 bg-[#F97316] inline-block rounded shrink-0" />
-                  Survey Track
+                  <span>Survey Track</span>
                 </span>
               )}
             </div>

@@ -153,9 +153,9 @@ export function LanguageProvider({
 
     const fromLang: AppLanguage = targetLang === "en" ? "th" : "en";
 
-    // Send in chunks of 45 to stay well within /api/translate batch limit
-    for (let i = 0; i < batch.length; i += 45) {
-      const chunk = batch.slice(i, i + 45);
+    // Send in chunks of 25 to stay safely within /api/translate MAX_BATCH (30)
+    for (let i = 0; i < batch.length; i += 25) {
+      const chunk = batch.slice(i, i + 25);
       try {
         const res = await fetch("/api/translate", {
           method: "POST",

@@ -46,6 +46,7 @@ interface ActiveNavigationOverlayProps {
   tourSpeed?: 1 | 2 | 3;
   totalStepsCount?: number;
   offPathDistanceM?: number;
+  isRouteLocked?: boolean;
   isAutoRerouting: boolean;
   showWeakSignalPill?: boolean;
   showLowAccuracyStartGuard?: boolean;
@@ -169,6 +170,7 @@ function ActiveNavigationOverlay({
   tourSpeed = 1,
   totalStepsCount = 0,
   offPathDistanceM = 0,
+  isRouteLocked = false,
   isAutoRerouting,
   showWeakSignalPill = false,
   showLowAccuracyStartGuard = false,
@@ -284,7 +286,7 @@ function ActiveNavigationOverlay({
   return (
     <>
       {/* 1. Top Turn Banner — Centered horizontally on Desktop (w-[360px]); Mobile: Ultra-Slim Full-Width */}
-      <div className="fixed top-3 inset-x-3 md:top-4 md:left-1/2 md:right-auto md:-translate-x-1/2 md:w-[360px] z-[540] pointer-events-none">
+      <div className="fixed top-[calc(0.75rem+env(safe-area-inset-top))] inset-x-3 md:top-4 md:left-1/2 md:right-auto md:-translate-x-1/2 md:w-[360px] z-[540] pointer-events-none">
         {isGuidedTourMode ? (
           <div className="pointer-events-auto w-full rounded-2xl bg-[#0B5C56]/98 md:bg-[#0B5C56]/95 md:backdrop-blur-md text-white shadow-[0_10px_28px_rgba(15,23,42,0.26)] border border-white/15 overflow-hidden transition-colors duration-200">
             {isTurnBannerCollapsed ? (
@@ -503,7 +505,7 @@ function ActiveNavigationOverlay({
                       {t("กำลังคำนวณเส้นทางใหม่...", "Recalculating route...")}
                     </span>
                   </div>
-                ) : !hasArrived && !isSimulatingWalk && offPathDistanceM >= 8 ? (
+                ) : !hasArrived && !isSimulatingWalk && !isRouteLocked && offPathDistanceM >= 8 ? (
                   <div className="bg-[#094D47] px-3.5 py-1.5 text-xs font-medium text-teal-50 flex items-center gap-2 border-t border-white/10">
                     <Footprints className="w-3.5 h-3.5 text-teal-200 shrink-0" />
                     <span className="truncate">
@@ -612,7 +614,7 @@ function ActiveNavigationOverlay({
       </div>
 
       {/* 2. Bottom Stack — Centered horizontally on Desktop (w-[360px]); Mobile: Compact Inset (inset-x-3 bottom-3) */}
-      <div className="fixed bottom-3 inset-x-3 md:bottom-4 md:left-1/2 md:right-auto md:-translate-x-1/2 md:w-[360px] z-[540] flex flex-col items-end md:items-center pointer-events-none">
+      <div className="fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] inset-x-3 md:bottom-4 md:left-1/2 md:right-auto md:-translate-x-1/2 md:w-[360px] z-[540] flex flex-col items-end md:items-center pointer-events-none">
         {/* Recenter / Follow Avatar Pill: Right-aligned on Mobile (thumb-friendly), Left-aligned above dock on Desktop */}
         {!followUser && (
           <div className="mb-2 pointer-events-auto">

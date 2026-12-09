@@ -1,6 +1,9 @@
 package config
 
 import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,32 +53,54 @@ func ConnectDatabase() error {
 	return nil
 }
 
-// SeedDefaultAdmin inserts the default admin account (admin / admin1234) if it does not already exist.
+// SeedDefaultAdmin inserts the initial admin account ONLY when the admins table is empty.
+// Existing admin accounts and passwords are never overwritten on restart.
 func SeedDefaultAdmin() error {
 	if DB == nil {
 		return errors.New("database connection is not initialized")
 	}
 
-	const defaultUsername = "admin"
-	const defaultPassword = "admin1234"
-
-	var count int64
-	if err := DB.Model(&models.Admin{}).Where("username = ?", defaultUsername).Count(&count).Error; err != nil {
-		return fmt.Errorf("failed to check existing admin account: %w", err)
+	var existingCount int64
+	if err := DB.Model(&models.Admin{}).Count(&existingCount).Error; err != nil {
+		return fmt.Errorf("failed to check existing admin accounts: %w", err)
 	}
 
-	if count > 0 {
-		log.Printf("Default admin %q already exists, skipping seed", defaultUsername)
+	if existingCount > 0 {
+		log.Printf("Admin table already contains %d account(s), skipping initial admin seed", existingCount)
 		return nil
 	}
 
-	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(defaultPassword), bcrypt.DefaultCost)
+	username := strings.TrimSpace(os.Getenv("ADMIN_DEFAULT_USERNAME"))
+	if username == "" {
+		username = "admin"
+	}
+
+	password := strings.TrimSpace(os.Getenv("ADMIN_DEFAULT_PASSWORD"))
+	isProduction := strings.EqualFold(strings.TrimSpace(os.Getenv("APP_ENV")), "production") ||
+		strings.EqualFold(strings.TrimSpace(os.Getenv("GIN_MODE")), "release")
+
+	generatedOneTime := false
+	if password == "" {
+		if isProduction {
+			buf := make([]byte, 16)
+			if _, err := rand.Read(buf); err != nil {
+				return fmt.Errorf("failed to generate initial production admin password: %w", err)
+			}
+			password = hex.EncodeToString(buf)
+			generatedOneTime = true
+		} else {
+			password = "admin1234"
+			log.Println("[SECURITY WARNING] ADMIN_DEFAULT_PASSWORD is not set; using local dev fallback password. Set ADMIN_DEFAULT_PASSWORD before production deployment.")
+		}
+	}
+
+	hashedPassword, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
 		return fmt.Errorf("failed to hash default admin password: %w", err)
 	}
 
 	admin := models.Admin{
-		Username:     defaultUsername,
+		Username:     username,
 		PasswordHash: string(hashedPassword),
 	}
 
@@ -83,7 +108,16 @@ func SeedDefaultAdmin() error {
 		return fmt.Errorf("failed to seed default admin account: %w", err)
 	}
 
-	log.Printf("Seeded default admin account %q successfully", defaultUsername)
+	if generatedOneTime {
+		log.Printf("========================================================================")
+		log.Printf("[ADMIN INIT] Generated one-time production admin account:")
+		log.Printf("[ADMIN INIT]   Username: %s", username)
+		log.Printf("[ADMIN INIT]   Password: %s", password)
+		log.Printf("[ADMIN INIT] Please log in and change this password immediately via POST /api/admin/change-password")
+		log.Printf("========================================================================")
+	} else {
+		log.Printf("Seeded initial admin account %q successfully", username)
+	}
 	return nil
 }
 
@@ -520,6 +554,7 @@ func MigrateAndSeedAdminTables() error {
 		`ALTER TABLE map_nodes ALTER COLUMN service_status TYPE VARCHAR(120)`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS status_color TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS category_id INTEGER`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS is_active BOOLEAN NOT NULL DEFAULT true`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS image_urls JSONB NOT NULL DEFAULT '[]'::jsonb`,
 		`UPDATE map_nodes SET image_urls = jsonb_build_array(image_url) WHERE COALESCE(TRIM(image_url), '') <> '' AND (image_urls IS NULL OR image_urls = '[]'::jsonb)`,
 		`ALTER TABLE map_edges ADD COLUMN IF NOT EXISTS version_id INTEGER`,
@@ -530,9 +565,13 @@ func MigrateAndSeedAdminTables() error {
 		`ALTER TABLE survey_tracks ADD COLUMN IF NOT EXISTS status VARCHAR(30) NOT NULL DEFAULT 'in_progress'`,
 		`ALTER TABLE survey_tracks ADD COLUMN IF NOT EXISTS color_hex VARCHAR(20) DEFAULT ''`,
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_version_id ON map_nodes (version_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_map_nodes_version_building ON map_nodes (version_id, is_building)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_category_id ON map_nodes (category_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_building_node_id ON map_nodes (building_node_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_edges_version_id ON map_edges (version_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_map_edges_from_node ON map_edges (from_node)`,
+		`CREATE INDEX IF NOT EXISTS idx_map_edges_to_node ON map_edges (to_node)`,
+		`CREATE INDEX IF NOT EXISTS idx_map_edges_version_active ON map_edges (version_id, is_active)`,
 	}
 	for _, stmt := range alterStatements {
 		if err := DB.Exec(stmt).Error; err != nil {
@@ -597,12 +636,12 @@ func MigrateAndSeedAdminTables() error {
 		if err := DB.Exec(`UPDATE map_edges SET version_id = ? WHERE version_id IS NULL OR version_id = 0`, liveVersion.ID).Error; err != nil {
 			return fmt.Errorf("failed to backfill map_edges.version_id: %w", err)
 		}
-		// Copy legacy 3D overrides JSON into versioned file for v1 if present
-		legacy3D := "uploads/custom_3d_overrides.json"
-		versioned3D := fmt.Sprintf("uploads/custom_3d_overrides_v%d.json", liveVersion.ID)
+		// Copy legacy 3D overrides JSON into versioned file inside private data/map3d directory if present
+		legacy3D := "data/map3d/custom_3d_overrides.json"
+		versioned3D := fmt.Sprintf("data/map3d/custom_3d_overrides_v%d.json", liveVersion.ID)
 		if _, err := os.Stat(versioned3D); os.IsNotExist(err) {
 			if raw, readErr := os.ReadFile(legacy3D); readErr == nil && len(raw) > 0 {
-				_ = os.MkdirAll("uploads", 0o755)
+				_ = os.MkdirAll("data/map3d", 0o755)
 				_ = os.WriteFile(versioned3D, raw, 0o644)
 			}
 		}
@@ -1280,24 +1319,60 @@ func PruneOldAuditLogs() (int64, error) {
 	return result.RowsAffected, nil
 }
 
-// StartAuditRetentionWorker runs an initial 7-day history cleanup on startup and schedules
-// periodic pruning at the given interval in a background goroutine.
-func StartAuditRetentionWorker(interval time.Duration) {
+// PruneStaleAdminSessions deletes expired or revoked admin_sessions older than 7 days.
+func PruneStaleAdminSessions() (int64, error) {
+	if DB == nil {
+		return 0, errors.New("database connection is not initialized")
+	}
+
+	result := DB.Exec(`
+		DELETE FROM admin_sessions
+		WHERE expires_at < NOW() - INTERVAL '7 days'
+		   OR (revoked = true AND updated_at < NOW() - INTERVAL '7 days')
+	`)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to prune stale admin_sessions: %w", result.Error)
+	}
+	if result.RowsAffected > 0 {
+		log.Printf("[Retention] Cleaned up %d stale admin session(s)", result.RowsAffected)
+	}
+	return result.RowsAffected, nil
+}
+
+// StartAuditRetentionWorker runs an initial 7-day history & stale-session cleanup on startup and schedules
+// periodic pruning at the given interval in a background goroutine with panic recovery and clean shutdown.
+func StartAuditRetentionWorker(ctx context.Context, interval time.Duration) {
 	if interval <= 0 {
 		interval = 6 * time.Hour
 	}
 
+	runOnce := func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[Retention] Recovered from panic during retention cleanup: %v", r)
+			}
+		}()
+		if _, err := PruneOldAuditLogs(); err != nil {
+			log.Printf("[Retention] Warning: history cleanup failed: %v", err)
+		}
+		if _, err := PruneStaleAdminSessions(); err != nil {
+			log.Printf("[Retention] Warning: stale session cleanup failed: %v", err)
+		}
+	}
+
 	go func() {
 		log.Printf("[Retention] History retention worker started (cutoff: 7 days, preserving latest 3 per target)")
-		if _, err := PruneOldAuditLogs(); err != nil {
-			log.Printf("[Retention] Warning: initial history cleanup failed: %v", err)
-		}
+		runOnce()
 
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
-		for range ticker.C {
-			if _, err := PruneOldAuditLogs(); err != nil {
-				log.Printf("[Retention] Warning: scheduled history cleanup failed: %v", err)
+		for {
+			select {
+			case <-ctx.Done():
+				log.Println("[Retention] History retention worker stopped cleanly")
+				return
+			case <-ticker.C:
+				runOnce()
 			}
 		}
 	}()

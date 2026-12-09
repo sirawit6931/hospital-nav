@@ -89,6 +89,7 @@ export interface MapNode {
   name_en?: string;
   keywords_en?: string;
   is_building: boolean;
+  is_active?: boolean;
   node_type?: string;
   floor?: string;
   building_node_id?: number | null;
@@ -228,6 +229,10 @@ export interface RouteResponse {
   total_distance_m: number;
   estimated_walk_min: number;
   target_building: MapNode;
+  target_building_id?: number;
+  arrival_node_id?: number;
+  arrival_lat?: number;
+  arrival_lng?: number;
   start_node?: MapNode;
   is_wheelchair_friendly?: boolean;
   has_covered_walkway?: boolean;
@@ -264,6 +269,8 @@ export const api = axios.create({
   },
 });
 
+export const ADMIN_SESSION_EXPIRED_EVENT = "hospital-admin:session-expired";
+
 api.interceptors.response.use(
   (response) => response,
   (error) => {
@@ -281,21 +288,43 @@ api.interceptors.response.use(
         window.location.pathname.startsWith("/admin") &&
         !window.location.pathname.startsWith("/admin/login")
       ) {
-        window.location.href = "/admin/login";
+        const sessionEvent = new CustomEvent(ADMIN_SESSION_EXPIRED_EVENT, {
+          cancelable: true,
+        });
+        window.dispatchEvent(sessionEvent);
+        // Fall back to hard redirect ONLY if no in-page Re-Login handler intercepted the event
+        if (!sessionEvent.defaultPrevented) {
+          window.location.href = "/admin/login";
+        }
       }
     }
     return Promise.reject(error);
   }
 );
 
-export function extractApiError(err: unknown, fallback: string): string {
+export function extractApiError(
+  err: unknown,
+  fallback: string,
+  lang?: "th" | "en"
+): string {
+  const isEn =
+    lang === "en" ||
+    (lang === undefined &&
+      typeof document !== "undefined" &&
+      document.documentElement.lang.toLowerCase().startsWith("en"));
+
   if (axios.isAxiosError(err)) {
     const serverMsg = err.response?.data?.error;
     if (typeof serverMsg === "string" && serverMsg.trim().length > 0) {
       return serverMsg;
     }
     if (!err.response) {
-      return "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์ได้ กรุณาตรวจสอบว่า Backend ทำงานอยู่ที่พอร์ต 8080";
+      if (process.env.NODE_ENV !== "production") {
+        console.warn("[API] Network or timeout error:", err.message);
+      }
+      return isEn
+        ? "Unable to connect right now. Please check your internet connection and try again."
+        : "ไม่สามารถเชื่อมต่อระบบได้ชั่วคราว กรุณาตรวจสอบอินเทอร์เน็ตแล้วลองใหม่อีกครั้ง";
     }
   }
   return fallback;

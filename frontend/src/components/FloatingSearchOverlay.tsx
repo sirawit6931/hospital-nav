@@ -387,7 +387,7 @@ export default function FloatingSearchOverlay({
             aria-expanded={dropdownOpen}
             aria-autocomplete="list"
             autoComplete="off"
-            className="flex-1 min-w-0 bg-transparent text-[16px] md:text-[14.5px] font-medium text-[#0F172A] placeholder:text-slate-400 focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-[16px] sm:text-sm font-medium text-[#0F172A] placeholder:text-slate-400 focus:outline-none"
           />
 
           {value ? (
@@ -513,11 +513,18 @@ export default function FloatingSearchOverlay({
                           )}
                         </div>
                         <div className="min-w-0 flex-1">
-                          <div className="text-[13.5px] font-semibold text-[#0F172A] truncate">
-                            <HighlightMatch
-                              text={item.primaryText}
-                              query={value}
-                            />
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <span className="text-[13.5px] font-semibold text-[#0F172A] truncate">
+                              <HighlightMatch
+                                text={item.primaryText}
+                                query={value}
+                              />
+                            </span>
+                            {item.building.is_active === false && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-bold shrink-0">
+                                {t("ปิดใช้งานชั่วคราว", "Closed")}
+                              </span>
+                            )}
                           </div>
                           {item.secondaryText && (
                             <div className="text-[11.5px] text-slate-500 truncate">
@@ -529,18 +536,28 @@ export default function FloatingSearchOverlay({
 
                       <button
                         type="button"
+                        disabled={item.building.is_active === false}
                         onClick={() => {
+                          if (item.building.is_active === false) return;
                           onSelectSuggestion(item.building, item.primaryText);
                           onRouteSuggestion(item.building);
                           setDropdownOpen(false);
                           setHighlightedIndex(-1);
                         }}
-                        title={t("นำทาง", "Navigate")}
+                        title={
+                          item.building.is_active === false
+                            ? t("ปิดใช้งานชั่วคราว", "Temporarily Closed")
+                            : t("นำทาง", "Navigate")
+                        }
                         aria-label={t(
                           `นำทางไป ${item.building.name}`,
                           `Navigate to ${targetName}`
                         )}
-                        className="w-8 h-8 rounded-full bg-teal-50 hover:bg-[#0F766E] text-[#0F766E] hover:text-white flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+                        className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                          item.building.is_active === false
+                            ? "bg-slate-100 text-slate-400 cursor-not-allowed"
+                            : "bg-teal-50 hover:bg-[#0F766E] text-[#0F766E] hover:text-white cursor-pointer"
+                        }`}
                       >
                         <Navigation className="w-3.5 h-3.5" />
                       </button>
