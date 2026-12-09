@@ -367,16 +367,9 @@ func validateMap3DPayloadDimensions(payload Map3DOverridesPayload) error {
 	return nil
 }
 
-// unlinkNodeFromMap3DVersion clears any dangling linked_node_id referencing nodeID inside the
-// version's 3D override file (and legacy live file when applicable). Errors are logged non-fatally.
-func unlinkNodeFromMap3DVersion(versionID, nodeID uint) {
-	if versionID == 0 || nodeID == 0 {
-		return
-	}
-	map3DMu.Lock()
-	defer map3DMu.Unlock()
-
-	filePath := map3DVersionFilePath(versionID)
+// unlinkNodeFromMap3DFileUnlocked clears any dangling linked_node_id referencing nodeID inside a
+// single 3D override JSON file. Caller must hold map3DMu.Lock().
+func unlinkNodeFromMap3DFileUnlocked(filePath string, nodeID uint) {
 	raw, err := os.ReadFile(filePath)
 	if err != nil {
 		if !os.IsNotExist(err) {
@@ -411,12 +404,22 @@ func unlinkNodeFromMap3DVersion(versionID, nodeID uint) {
 
 	if err := writeMap3DPayloadUnlocked(filePath, payload); err != nil {
 		log.Printf("[Map3D] Warning: failed to persist unlinked node #%d in %s: %v", nodeID, filePath, err)
+	}
+}
+
+// unlinkNodeFromMap3DVersion clears any dangling linked_node_id referencing nodeID inside the
+// version's 3D override file (and legacy live file when applicable). Errors are logged non-fatally.
+func unlinkNodeFromMap3DVersion(versionID, nodeID uint) {
+	if versionID == 0 || nodeID == 0 {
 		return
 	}
+	map3DMu.Lock()
+	defer map3DMu.Unlock()
+
+	unlinkNodeFromMap3DFileUnlocked(map3DVersionFilePath(versionID), nodeID)
+
 	if liveID, liveErr := ResolveLiveVersionID(); liveErr == nil && liveID == versionID {
-		if err := writeMap3DPayloadUnlocked(map3DOverridesFile, payload); err != nil {
-			log.Printf("[Map3D] Warning: failed to sync legacy 3D file after unlinking node #%d: %v", nodeID, err)
-		}
+		unlinkNodeFromMap3DFileUnlocked(map3DOverridesFile, nodeID)
 	}
 }
 
@@ -1028,14 +1031,14 @@ func SaveMap3DOverrides(c *gin.Context) {
 		),
 		Before: nil,
 		After: gin.H{
-			"version_id":       versionID,
-			"revision":         savedRevision,
-			"overrides_count":  len(payload.Overrides),
-			"custom_parts":     len(payload.CustomParts),
-			"custom_elements":  len(payload.CustomElements),
-			"walkway_lines":    len(payload.WalkwayLines),
-			"synced_nodes":     len(changedNodes),
-			"created_nodes":    len(createdNodes),
+			"version_id":      versionID,
+			"revision":        savedRevision,
+			"overrides_count": len(payload.Overrides),
+			"custom_parts":    len(payload.CustomParts),
+			"custom_elements": len(payload.CustomElements),
+			"walkway_lines":   len(payload.WalkwayLines),
+			"synced_nodes":    len(changedNodes),
+			"created_nodes":   len(createdNodes),
 		},
 	})
 

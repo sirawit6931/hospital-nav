@@ -127,8 +127,28 @@ export const PROGRESS_NOISY_MAX_ALPHA = 0.12;
 /** Reject single-reading 1D jumps larger than this when accuracy > 45m (meters). */
 export const PROGRESS_NOISY_REJECT_JUMP_M = 18;
 
-/** Stationary deadband along the route polyline (meters). */
+/** Stationary deadband along the route polyline when standing still (meters). */
 export const PROGRESS_STATIONARY_DEADBAND_M = 2.5;
+
+/** Smaller forward deadband while already walking steadily along the route (meters). */
+export const PROGRESS_MOVING_DEADBAND_M = 0.9;
+
+/** Realistic pedestrian forward speed window for forward-fast 1D smoothing (m/s). */
+export const FORWARD_WALK_MIN_SPEED_MPS = 0.4;
+export const FORWARD_WALK_MAX_SPEED_MPS = 2.2;
+
+/** Covered-walkway poor-tier partial forward acceptance thresholds. */
+export const COVERED_WALKWAY_MIN_ACC_M = 35;
+export const COVERED_WALKWAY_MAX_ACC_M = 55;
+export const COVERED_WALKWAY_MIN_DELTA_M = 1.5;
+export const COVERED_WALKWAY_MAX_DELTA_M = 7.0;
+export const COVERED_WALKWAY_ALPHA = 0.25;
+export const COVERED_WALKWAY_MAX_STEP_M = 1.6;
+
+/** Bounded velocity lead compensation while walking steadily forward. */
+export const VELOCITY_LEAD_MIN_SPEED_MPS = 0.5;
+export const VELOCITY_LEAD_TIME_S = 0.7;
+export const VELOCITY_LEAD_MAX_M = 1.2;
 
 /** Maximum forward progression speed when ON_PATH_LOCKED (m/s). */
 export const PROGRESS_MAX_WALK_SPEED_MPS = 2.8;
@@ -195,6 +215,8 @@ export interface GpsFilterResult {
   segmentBearingDeg: number | null;
   /** True when stationary deadband or hold suppressed movement on this reading. */
   isStationary: boolean;
+  /** Filtered forward walking speed along the route polyline (m/s), 0 when stationary or OFF_PATH. */
+  estimatedSpeedMps: number;
   closestPointOnRoute: [number, number] | null;
   distanceFromRouteMeters: number;
   shouldReroute: boolean;
@@ -266,7 +288,8 @@ function computeDynamicEmaAlpha(
 }
 
 /**
- * Computes 1D progress smoothing alpha when ON_PATH_LOCKED:
+ * Computes conservative 1D progress smoothing alpha when ON_PATH_LOCKED
+ * (used for backward confirmation, noisy >45m fixes, or non-walking spikes):
  * - accuracy <= 15m: 0.75 -> 0.55
  * - 15m < accuracy <= 45m: 0.45 -> 0.15
  * - accuracy > 45m: heavily damped <= 0.12 (0.12 down to 0.06)
@@ -286,6 +309,26 @@ function compute1DProgressAlpha(accuracy: number): number {
   return Math.min(PROGRESS_NOISY_MAX_ALPHA, 0.12 - noisyRatio * 0.06);
 }
 
+/**
+ * Asymmetric forward-fast 1D smoothing alpha when ON_PATH_LOCKED and a new fix
+ * projects cleanly forward within realistic walking speed (0.4-2.2 m/s):
+ * - good (accuracy <= 15m): 0.75 -> 0.65
+ * - medium (15m < accuracy <= 40m): 0.50 -> 0.40
+ */
+function computeForwardFast1DAlpha(accuracy: number): number {
+  if (accuracy <= GOOD_ACCURACY_M) {
+    const clamped = Math.max(5, Math.min(GOOD_ACCURACY_M, accuracy));
+    const ratio = (clamped - 5) / (GOOD_ACCURACY_M - 5);
+    return 0.75 - ratio * 0.1;
+  }
+  if (accuracy <= MEDIUM_ACCURACY_M) {
+    const ratio =
+      (accuracy - GOOD_ACCURACY_M) / (MEDIUM_ACCURACY_M - GOOD_ACCURACY_M);
+    return 0.5 - ratio * 0.1;
+  }
+  return compute1DProgressAlpha(accuracy);
+}
+
 export function createHospitalGpsFilter(): HospitalGpsFilter {
   let hasFix = false;
   let isColdStartTemp = false;
@@ -298,7 +341,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
   // Layer 1 & 2: Hysteresis Route-Lock & 1D Monotonic Progress state
   let routeLockState: RouteLockState = "OFF_PATH";
+  let baseS: number | null = null;
   let currentS: number | null = null;
+  let estimatedSpeedMps = 0;
+  let steadyForwardCount = 0;
   let lastProgressTimestampMs = 0;
   let unlockConfidentCount = 0;
   let backwardConfidentCount = 0;
@@ -330,7 +376,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
   const clearRouteLockState = () => {
     routeLockState = "OFF_PATH";
+    baseS = null;
     currentS = null;
+    estimatedSpeedMps = 0;
+    steadyForwardCount = 0;
     lastProgressTimestampMs = 0;
     unlockConfidentCount = 0;
     backwardConfidentCount = 0;
@@ -371,6 +420,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     clearRerouteHysteresis();
     unlockConfidentCount = 0;
     backwardConfidentCount = 0;
+    estimatedSpeedMps = 0;
+    steadyForwardCount = 0;
   };
 
   const markRerouteTriggered = (timestamp?: number) => {
@@ -451,10 +502,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
     if (shouldLockOnFromOffPath(proj.distanceFromRouteMeters, accuracy)) {
       routeLockState = "ON_PATH_LOCKED";
-      currentS = Math.max(
+      baseS = Math.max(
         0,
         Math.min(proj.totalLengthMeters, proj.alongDistanceMeters)
       );
+      currentS = baseS;
+      estimatedSpeedMps = 0;
+      steadyForwardCount = 0;
       lastProgressTimestampMs = now;
       const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
       return {
@@ -547,6 +601,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           hasRoute && routePath ? getRouteCum(routePath)[routePath.length - 1] || 0 : 0,
         segmentBearingDeg: null,
         isStationary: true,
+        estimatedSpeedMps: 0,
         closestPointOnRoute: null,
         distanceFromRouteMeters: 0,
         shouldReroute: false,
@@ -588,6 +643,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         totalRouteLengthM: totalLen,
         segmentBearingDeg: null,
         isStationary: false,
+        estimatedSpeedMps: 0,
         closestPointOnRoute: closestPt,
         distanceFromRouteMeters: distFromRoute,
         shouldReroute: false,
@@ -616,6 +672,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           totalRouteLengthM: 0,
           segmentBearingDeg: null,
           isStationary: true,
+          estimatedSpeedMps: 0,
           closestPointOnRoute: null,
           distanceFromRouteMeters: 0,
           shouldReroute: false,
@@ -651,6 +708,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           totalRouteLengthM: totalLen,
           segmentBearingDeg: seeded.segmentBearingDeg,
           isStationary: false,
+          estimatedSpeedMps: 0,
           closestPointOnRoute: proj.point,
           distanceFromRouteMeters: proj.distanceFromRouteMeters,
           shouldReroute: false,
@@ -680,6 +738,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         totalRouteLengthM: 0,
         segmentBearingDeg: null,
         isStationary: false,
+        estimatedSpeedMps: 0,
         closestPointOnRoute: walkwaySnap.snapped ? walkwaySnap.point : null,
         distanceFromRouteMeters: walkwaySnap.distanceM,
         shouldReroute: false,
@@ -718,6 +777,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           totalRouteLengthM: totalLen,
           segmentBearingDeg: lockedPose ? lockedPose.bearingDeg : null,
           isStationary: true,
+          estimatedSpeedMps: 0,
           closestPointOnRoute: lockedPose ? lockedPose.point : null,
           distanceFromRouteMeters: 0,
           shouldReroute: false,
@@ -746,7 +806,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             routeLockState = "OFF_PATH";
             unlockConfidentCount = 0;
             backwardConfidentCount = 0;
+            baseS = null;
             currentS = null;
+            estimatedSpeedMps = 0;
+            steadyForwardCount = 0;
             lastProgressTimestampMs = 0;
             startedOffPathConfident = false;
 
@@ -788,6 +851,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
               totalRouteLengthM: totalLen,
               segmentBearingDeg: null,
               isStationary: false,
+              estimatedSpeedMps: 0,
               closestPointOnRoute: rawProj.point,
               distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
               shouldReroute,
@@ -816,6 +880,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             totalRouteLengthM: totalLen,
             segmentBearingDeg: pose.bearingDeg,
             isStationary: true,
+            estimatedSpeedMps: 0,
             closestPointOnRoute: rawProj.point,
             distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
             shouldReroute: false,
@@ -828,15 +893,35 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         unlockConfidentCount = 0;
         clearRerouteHysteresis();
 
-        const prevS = currentS ?? rawProj.alongDistanceMeters;
+        const prevBaseS = baseS ?? currentS ?? rawProj.alongDistanceMeters;
+        const prevOutputS = currentS ?? prevBaseS;
         const projectedS = rawProj.alongDistanceMeters;
-        const deltaS = projectedS - prevS;
+        const deltaS = projectedS - prevBaseS;
         const dtSec =
           lastProgressTimestampMs > 0
             ? Math.max(0.25, Math.min(10, (now - lastProgressTimestampMs) / 1000))
             : 1.0;
+        const maxForward = PROGRESS_MAX_WALK_SPEED_MPS * dtSec;
+        const impliedForwardSpeed = deltaS > 0 ? deltaS / dtSec : 0;
 
-        let nextS = prevS;
+        // Covered walkway partial forward acceptance:
+        // - Poor-tier fix (40m < acc <= 55m) projecting plausibly forward (1.5m - 7m), OR
+        // - Borderline noisy corridor fix (35m < acc <= 40m) with modest forward step (1.5m - 2.5m)
+        const isCoveredWalkwayPartialForward =
+          deltaS >= COVERED_WALKWAY_MIN_DELTA_M &&
+          deltaS <= COVERED_WALKWAY_MAX_DELTA_M &&
+          ((accuracy > MEDIUM_ACCURACY_M && accuracy <= COVERED_WALKWAY_MAX_ACC_M) ||
+            (accuracy > COVERED_WALKWAY_MIN_ACC_M &&
+              accuracy <= MEDIUM_ACCURACY_M &&
+              deltaS < PROGRESS_STATIONARY_DEADBAND_M));
+
+        const effectiveDeadbandM =
+          estimatedSpeedMps >= FORWARD_WALK_MIN_SPEED_MPS && deltaS > 0
+            ? PROGRESS_MOVING_DEADBAND_M
+            : PROGRESS_STATIONARY_DEADBAND_M;
+
+        let nextBaseS = prevBaseS;
+        let nextS = prevOutputS;
         let isStationary = false;
         let isHeld = false;
 
@@ -846,51 +931,125 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           Math.abs(deltaS) > PROGRESS_NOISY_REJECT_JUMP_M
         ) {
           backwardConfidentCount = 0;
+          steadyForwardCount = 0;
+          estimatedSpeedMps = Math.max(
+            0,
+            estimatedSpeedMps * Math.exp(-dtSec / 2.5)
+          );
+          if (estimatedSpeedMps < 0.15) estimatedSpeedMps = 0;
           isStationary = true;
           isHeld = true;
         }
-        // 2) Stationary Deadband (|deltaS| < 2.5m)
-        else if (Math.abs(deltaS) < PROGRESS_STATIONARY_DEADBAND_M) {
+        // 2) Covered Walkway Partial Forward Acceptance (poor-tier 35-55m within 1.5-7m forward)
+        else if (isCoveredWalkwayPartialForward) {
           backwardConfidentCount = 0;
+          const step = Math.min(
+            deltaS * COVERED_WALKWAY_ALPHA,
+            COVERED_WALKWAY_MAX_STEP_M,
+            maxForward
+          );
+          nextBaseS = Math.min(totalLen, prevBaseS + step);
+          lastProgressTimestampMs = now;
+          isStationary = step < 0.05;
+          if (step >= 0.25) {
+            const instantSpeed = Math.min(FORWARD_WALK_MAX_SPEED_MPS, step / dtSec);
+            estimatedSpeedMps =
+              estimatedSpeedMps === 0
+                ? instantSpeed
+                : estimatedSpeedMps * 0.65 + instantSpeed * 0.35;
+          }
+          // Conservative monotonic advance without adding lead on poor-tier fixes
+          nextS = Math.min(totalLen, Math.max(prevOutputS, nextBaseS));
+        }
+        // 3) Stationary Deadband (|deltaS| < 2.5m when still, or < 0.9m while walking forward)
+        else if (Math.abs(deltaS) < effectiveDeadbandM) {
+          backwardConfidentCount = 0;
+          steadyForwardCount = 0;
+          estimatedSpeedMps *= 0.35;
+          if (estimatedSpeedMps < 0.15) estimatedSpeedMps = 0;
           lastProgressTimestampMs = now;
           isStationary = true;
+          // Hold prevOutputS so stopping never snaps backward due to lead decay
+          nextS = prevOutputS;
         }
-        // 3) Anti-Backward Hysteresis (deltaS < 0)
+        // 4) Anti-Backward Hysteresis (deltaS < 0) - strictly preserved
         else if (deltaS < 0) {
           if (
             accuracy <= PROGRESS_BACKWARD_MAX_ACC_M &&
-            projectedS < prevS - PROGRESS_BACKWARD_MIN_DELTA_M
+            projectedS < prevBaseS - PROGRESS_BACKWARD_MIN_DELTA_M
           ) {
             backwardConfidentCount += 1;
             if (backwardConfidentCount >= PROGRESS_BACKWARD_CONFIRM_COUNT) {
               const alpha = compute1DProgressAlpha(accuracy);
               const maxBackward = PROGRESS_MAX_WALK_SPEED_MPS * dtSec;
               const step = Math.min(Math.abs(deltaS) * alpha, maxBackward);
-              nextS = Math.max(0, prevS - step);
+              nextBaseS = Math.max(0, prevBaseS - step);
+              nextS = nextBaseS;
               backwardConfidentCount = 0;
+              steadyForwardCount = 0;
+              estimatedSpeedMps = 0;
               lastProgressTimestampMs = now;
               isStationary = step < 0.05;
             } else {
+              steadyForwardCount = 0;
+              estimatedSpeedMps *= 0.35;
+              if (estimatedSpeedMps < 0.15) estimatedSpeedMps = 0;
               isStationary = true;
               isHeld = true;
             }
           } else {
             backwardConfidentCount = 0;
+            steadyForwardCount = 0;
+            estimatedSpeedMps *= 0.35;
+            if (estimatedSpeedMps < 0.15) estimatedSpeedMps = 0;
             isStationary = true;
             isHeld = true;
           }
         }
-        // 4) Walking-Speed Forward Clamp (deltaS >= 2.5m)
+        // 5) Asymmetric Forward-Fast Smoothing + Walking-Speed Clamp + Bounded Velocity Lead
         else {
           backwardConfidentCount = 0;
-          const alpha = compute1DProgressAlpha(accuracy);
-          const maxForward = PROGRESS_MAX_WALK_SPEED_MPS * dtSec;
+          const isRealisticWalkForward =
+            accuracy <= MEDIUM_ACCURACY_M &&
+            impliedForwardSpeed >= FORWARD_WALK_MIN_SPEED_MPS &&
+            impliedForwardSpeed <= FORWARD_WALK_MAX_SPEED_MPS;
+          const alpha = isRealisticWalkForward
+            ? computeForwardFast1DAlpha(accuracy)
+            : compute1DProgressAlpha(accuracy);
           const step = Math.min(deltaS * alpha, maxForward);
-          nextS = Math.min(totalLen, prevS + step);
+          nextBaseS = Math.min(totalLen, prevBaseS + step);
           lastProgressTimestampMs = now;
           isStationary = step < 0.05;
+
+          if (accuracy <= MEDIUM_ACCURACY_M && step >= 0.25) {
+            const instantSpeed = Math.min(FORWARD_WALK_MAX_SPEED_MPS, step / dtSec);
+            estimatedSpeedMps =
+              estimatedSpeedMps === 0
+                ? instantSpeed
+                : estimatedSpeedMps * 0.55 + instantSpeed * 0.45;
+            if (isRealisticWalkForward) {
+              steadyForwardCount += 1;
+            } else {
+              steadyForwardCount = 0;
+            }
+          } else {
+            steadyForwardCount = 0;
+          }
+
+          const leadM =
+            accuracy <= MEDIUM_ACCURACY_M &&
+            steadyForwardCount >= 2 &&
+            estimatedSpeedMps >= VELOCITY_LEAD_MIN_SPEED_MPS
+              ? Math.min(VELOCITY_LEAD_MAX_M, estimatedSpeedMps * VELOCITY_LEAD_TIME_S)
+              : 0;
+          const targetWithLead = Math.min(totalLen, nextBaseS + leadM);
+          nextS = Math.min(
+            totalLen,
+            Math.max(prevOutputS, Math.min(targetWithLead, prevOutputS + maxForward))
+          );
         }
 
+        baseS = nextBaseS;
         currentS = nextS;
         const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
 
@@ -929,10 +1088,11 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           totalRouteLengthM: totalLen,
           segmentBearingDeg: pose.bearingDeg,
           isStationary,
+          estimatedSpeedMps,
           closestPointOnRoute: rawProj.point,
           distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
           shouldReroute: false,
-          jumpMeters: Math.abs(currentS - prevS),
+          jumpMeters: Math.abs(currentS - prevOutputS),
           timestamp: now,
         };
       }
@@ -955,10 +1115,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         backwardConfidentCount = 0;
         clearRerouteHysteresis();
 
-        currentS = Math.max(
+        baseS = Math.max(
           0,
           Math.min(totalLen, rawProj.alongDistanceMeters)
         );
+        currentS = baseS;
+        estimatedSpeedMps = 0;
+        steadyForwardCount = 0;
         lastProgressTimestampMs = now;
         const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
 
@@ -985,6 +1148,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           totalRouteLengthM: totalLen,
           segmentBearingDeg: pose.bearingDeg,
           isStationary: false,
+          estimatedSpeedMps: 0,
           closestPointOnRoute: rawProj.point,
           distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
           shouldReroute: false,
@@ -1027,6 +1191,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         totalRouteLengthM: totalLen,
         segmentBearingDeg: null,
         isStationary: true,
+        estimatedSpeedMps: 0,
         closestPointOnRoute: closestPt,
         distanceFromRouteMeters: distFromRoute,
         shouldReroute: false,
@@ -1107,6 +1272,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             totalRouteLengthM: totalLen,
             segmentBearingDeg: null,
             isStationary: true,
+            estimatedSpeedMps: 0,
             closestPointOnRoute: closestPt,
             distanceFromRouteMeters: distFromRoute,
             shouldReroute: false,
@@ -1213,6 +1379,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       totalRouteLengthM,
       segmentBearingDeg: null,
       isStationary: smoothedJumpMeters < 0.5,
+      estimatedSpeedMps: 0,
       closestPointOnRoute,
       distanceFromRouteMeters,
       shouldReroute,

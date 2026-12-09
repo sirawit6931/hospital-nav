@@ -988,7 +988,7 @@ export function translateHours(
     if (hasThai(raw)) return raw;
     const exactTh = EXACT_EN_TO_TH.get(normalizeDictKey(raw));
     if (exactTh) return exactTh;
-    let out = raw
+    const out = raw
       .replace(/\bopen\s*24\s*hours?\b/gi, "ตลอด 24 ชั่วโมง")
       .replace(/\b24\s*hours?\b/gi, "24 ชั่วโมง")
       .replace(/\b24h\b/gi, "24 ชม.")

@@ -31,7 +31,12 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
-import type { Category, MapNode, RouteResponse } from "@/lib/api";
+import type {
+  Category,
+  MapNode,
+  PublicWalkwayEdge,
+  RouteResponse,
+} from "@/lib/api";
 import {
   ESRI_SATELLITE_ATTRIBUTION,
   ESRI_SATELLITE_URL,
@@ -61,6 +66,7 @@ interface PublicNavigationMapProps {
   mapViewMode: MapViewMode;
   onChangeMapViewMode: (mode: MapViewMode) => void;
   buildings: MapNode[];
+  walkwayEdges?: PublicWalkwayEdge[];
   categories?: Category[];
   displayOriginCoords: [number, number];
   rawOriginCoords: [number, number];
@@ -72,6 +78,7 @@ interface PublicNavigationMapProps {
   locateTrigger: number;
   isSnappedToPath: boolean;
   isAutoRerouting: boolean;
+  autoRerouteError?: string | null;
   distanceToTargetMeters: number | null;
   focusedNode: MapNode | null;
   targetBuilding: MapNode | null;
@@ -265,6 +272,7 @@ export default function PublicNavigationMap({
   mapViewMode,
   onChangeMapViewMode,
   buildings,
+  walkwayEdges = [],
   categories = [],
   displayOriginCoords,
   rawOriginCoords,
@@ -276,6 +284,7 @@ export default function PublicNavigationMap({
   locateTrigger,
   isSnappedToPath,
   isAutoRerouting,
+  autoRerouteError = null,
   distanceToTargetMeters,
   focusedNode,
   targetBuilding,
@@ -462,6 +471,22 @@ export default function PublicNavigationMap({
               }}
             />
           )}
+
+          {/* Ground-Level Hospital Walkway / Road Network */}
+          {walkwayEdges.map((edge) => (
+            <Polyline
+              key={`wn-2d-${edge.id}`}
+              positions={[edge.from, edge.to]}
+              interactive={false}
+              pathOptions={{
+                color: isStreet ? "#CBD5E1" : "#E2E8F0",
+                weight: 4,
+                opacity: isStreet ? 0.78 : 0.42,
+                lineCap: "round",
+                lineJoin: "round",
+              }}
+            />
+          ))}
 
           {/* Covered Walkway Overlay Lines */}
           {coveredWalkwayLinesLatLng.map((line, idx) => (
@@ -669,6 +694,7 @@ export default function PublicNavigationMap({
           targetName={routeData?.target_building?.name || targetBuilding.name}
           navProgress={navProgress}
           isAutoRerouting={isAutoRerouting}
+          autoRerouteError={autoRerouteError}
           followUser={followUser}
           voiceEnabled={voiceEnabled}
           isSimulatingWalk={isSimulatingWalk}

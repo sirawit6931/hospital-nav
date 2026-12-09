@@ -200,8 +200,15 @@ func SearchBuildings(c *gin.Context) {
 }
 
 // GetPublicNodeByID returns any map node (building or walkway junction) by ID,
+// scoped to the active Live map version (or ?preview_version_id=ID for authenticated admins),
 // used for QR Code start_node deep-linking and service-point navigation.
 func GetPublicNodeByID(c *gin.Context) {
+	versionID, err := ResolveRequestedVersionID(c, "preview_version_id", "version_id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil || id == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "Invalid node ID"})
@@ -211,7 +218,7 @@ func GetPublicNodeByID(c *gin.Context) {
 	var node models.MapNode
 	if err := config.DB.Preload("Departments", func(db *gorm.DB) *gorm.DB {
 		return db.Order("floor ASC, name ASC, id ASC")
-	}).First(&node, uint(id)).Error; err != nil {
+	}).Where("id = ? AND version_id = ?", uint(id), versionID).First(&node).Error; err != nil {
 		if err == gorm.ErrRecordNotFound {
 			c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบจุดพิกัดที่ระบุในระบบ"})
 			return
@@ -802,6 +809,76 @@ func ToggleNodeActive(c *gin.Context) {
 	})
 }
 
+// cleanupNodeReferencesTx cleans up all dependent edges, departments, child/arrival links,
+// service points, announcements, and quick-menu references for a node inside an active DB transaction.
+func cleanupNodeReferencesTx(tx *gorm.DB, nodeID uint) error {
+	// 1. Remove connected edges
+	if err := tx.Where("from_node = ? OR to_node = ?", nodeID, nodeID).Delete(&models.MapEdge{}).Error; err != nil {
+		return err
+	}
+	// 2. Remove departments belonging to this building node
+	if err := tx.Where("node_id = ?", nodeID).Delete(&models.Department{}).Error; err != nil {
+		return err
+	}
+	// 2.5 Unlink any child/arrival nodes (e.g. Orange building_entrance dots) referencing this building
+	if err := tx.Model(&models.MapNode{}).Where("building_node_id = ?", nodeID).Update("building_node_id", nil).Error; err != nil {
+		return err
+	}
+	// 3. Detach service_points safely (node_id is nullable)
+	if err := tx.Model(&models.ServicePoint{}).Where("node_id = ?", nodeID).Update("node_id", nil).Error; err != nil {
+		return err
+	}
+	// 4. Clear stale announcement target_building_id links pointing to this deleted building
+	if tx.Migrator().HasColumn(&models.Announcement{}, "target_building_id") {
+		if err := tx.Model(&models.Announcement{}).
+			Where("target_building_id = ?", strconv.FormatUint(uint64(nodeID), 10)).
+			Update("target_building_id", "").Error; err != nil {
+			return err
+		}
+	}
+	// 5. Remove deleted node ID from quick_menu_buttons.building_ids JSONB arrays (if table exists)
+	if tx.Migrator().HasTable(&models.QuickMenuButton{}) {
+		var menus []models.QuickMenuButton
+		if err := tx.Select("id, building_ids").Find(&menus).Error; err == nil {
+			for _, m := range menus {
+				trimmed := strings.TrimSpace(string(m.BuildingIDs))
+				if trimmed == "" || trimmed == "null" || trimmed == "[]" {
+					continue
+				}
+				var ids []uint
+				if unmarshalErr := json.Unmarshal(m.BuildingIDs, &ids); unmarshalErr != nil || len(ids) == 0 {
+					continue
+				}
+				filtered := make([]uint, 0, len(ids))
+				changed := false
+				for _, bid := range ids {
+					if bid == nodeID {
+						changed = true
+						continue
+					}
+					filtered = append(filtered, bid)
+				}
+				if changed {
+					if updErr := tx.Model(&models.QuickMenuButton{}).
+						Where("id = ?", m.ID).
+						Update("building_ids", normalizeBuildingIDsJSON(filtered)).Error; updErr != nil {
+						return updErr
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// cleanupNodePostDelete removes unreferenced uploaded images and unlinks dangling 3D override references
+// after a node has been committed as deleted.
+func cleanupNodePostDelete(node models.MapNode) {
+	deletedImageCandidates := append(parseNodeImageURLs(node.ImageURLs), node.ImageURL)
+	cleanupUnreferencedUploadImages(deletedImageCandidates)
+	unlinkNodeFromMap3DVersion(node.VersionID, node.ID)
+}
+
 // DeleteNode safely deletes a node, its connected edges, linked departments, and detaches service points inside a transaction.
 func DeleteNode(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
@@ -830,62 +907,8 @@ func DeleteNode(c *gin.Context) {
 	}
 
 	err = config.DB.Transaction(func(tx *gorm.DB) error {
-		// 1. Remove connected edges
-		if err := tx.Where("from_node = ? OR to_node = ?", id, id).Delete(&models.MapEdge{}).Error; err != nil {
+		if err := cleanupNodeReferencesTx(tx, uint(id)); err != nil {
 			return err
-		}
-		// 2. Remove departments belonging to this building node
-		if err := tx.Where("node_id = ?", id).Delete(&models.Department{}).Error; err != nil {
-			return err
-		}
-		// 2.5 Unlink any child/arrival nodes (e.g. Orange building_entrance dots) referencing this building
-		if err := tx.Model(&models.MapNode{}).Where("building_node_id = ?", id).Update("building_node_id", nil).Error; err != nil {
-			return err
-		}
-		// 3. Detach service_points safely (node_id is nullable)
-		if err := tx.Model(&models.ServicePoint{}).Where("node_id = ?", id).Update("node_id", nil).Error; err != nil {
-			return err
-		}
-		// 4. Clear stale announcement target_building_id links pointing to this deleted building
-		if tx.Migrator().HasColumn(&models.Announcement{}, "target_building_id") {
-			if err := tx.Model(&models.Announcement{}).
-				Where("target_building_id = ?", strconv.FormatUint(id, 10)).
-				Update("target_building_id", "").Error; err != nil {
-				return err
-			}
-		}
-		// 5. Remove deleted node ID from quick_menu_buttons.building_ids JSONB arrays (if table exists)
-		if tx.Migrator().HasTable(&models.QuickMenuButton{}) {
-			var menus []models.QuickMenuButton
-			if err := tx.Select("id, building_ids").Find(&menus).Error; err == nil {
-				targetID := uint(id)
-				for _, m := range menus {
-					trimmed := strings.TrimSpace(string(m.BuildingIDs))
-					if trimmed == "" || trimmed == "null" || trimmed == "[]" {
-						continue
-					}
-					var ids []uint
-					if unmarshalErr := json.Unmarshal(m.BuildingIDs, &ids); unmarshalErr != nil || len(ids) == 0 {
-						continue
-					}
-					filtered := make([]uint, 0, len(ids))
-					changed := false
-					for _, bid := range ids {
-						if bid == targetID {
-							changed = true
-							continue
-						}
-						filtered = append(filtered, bid)
-					}
-					if changed {
-						if updErr := tx.Model(&models.QuickMenuButton{}).
-							Where("id = ?", m.ID).
-							Update("building_ids", normalizeBuildingIDsJSON(filtered)).Error; updErr != nil {
-							return updErr
-						}
-					}
-				}
-			}
 		}
 
 		result := tx.Delete(&models.MapNode{}, id)
@@ -910,12 +933,7 @@ func DeleteNode(c *gin.Context) {
 		return
 	}
 
-	// Safely remove any uploaded building photos no longer referenced by other nodes or announcements
-	deletedImageCandidates := append(parseNodeImageURLs(before.ImageURLs), before.ImageURL)
-	cleanupUnreferencedUploadImages(deletedImageCandidates)
-
-	// Unlink any dangling linked_node_id in the version's 3D override JSON file (non-fatal)
-	unlinkNodeFromMap3DVersion(before.VersionID, before.ID)
+	cleanupNodePostDelete(before)
 
 	title := before.Name
 	if title == "" {

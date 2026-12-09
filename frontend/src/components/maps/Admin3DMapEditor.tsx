@@ -4204,16 +4204,14 @@ export default function Admin3DMapEditor({
 
   const handleToggleTilt = useCallback(() => {
     const map = mapRef.current;
-    setIsTilted3D((prev) => {
-      const next = !prev;
-      map?.easeTo({
-        pitch: next ? DEFAULT_3D_PITCH : 0,
-        bearing: next ? DEFAULT_3D_BEARING : 0,
-        duration: 450,
-      });
-      return next;
+    const next = !isTilted3D;
+    setIsTilted3D(next);
+    map?.easeTo({
+      pitch: next ? DEFAULT_3D_PITCH : 0,
+      bearing: next ? DEFAULT_3D_BEARING : 0,
+      duration: 450,
     });
-  }, []);
+  }, [isTilted3D]);
 
   const handleResetView = useCallback(() => {
     const map = mapRef.current;

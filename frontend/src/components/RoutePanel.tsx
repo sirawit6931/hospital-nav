@@ -303,8 +303,12 @@ export default function RoutePanel({
     };
   }, []);
 
+  const activeOriginBuildings = buildings.filter((b) => b.is_active !== false);
+
   const showQrNodeOption =
-    qrOriginNode && !buildings.some((b) => b.id === qrOriginNode.id);
+    qrOriginNode &&
+    qrOriginNode.is_active !== false &&
+    !activeOriginBuildings.some((b) => b.id === qrOriginNode.id);
 
   const originDestinationCard = (
     <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.05)]">
@@ -355,7 +359,7 @@ export default function RoutePanel({
                       : t(`จุด #${qrOriginNode.id}`, `Point #${qrOriginNode.id}`)}
                   </option>
                 )}
-                {buildings.map((b) => (
+                {activeOriginBuildings.map((b) => (
                   <option key={`origin-${b.id}`} value={String(b.id)}>
                     {t("จาก", "From")}: {getBuildingName(b, lang)}
                   </option>

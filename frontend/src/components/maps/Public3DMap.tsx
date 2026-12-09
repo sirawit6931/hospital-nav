@@ -31,7 +31,12 @@ import {
   RotateCw,
   X,
 } from "lucide-react";
-import type { Category, MapNode, RouteResponse } from "@/lib/api";
+import type {
+  Category,
+  MapNode,
+  PublicWalkwayEdge,
+  RouteResponse,
+} from "@/lib/api";
 import {
   build3DWalkingPersonMarkerHTML,
   buildDirectionalUserMarkerHTML,
@@ -94,6 +99,7 @@ export interface LiveLockedRoutePose {
   displayCoords: [number, number];
   compassHeadingDeg: number | null;
   isStationary: boolean;
+  estimatedSpeedMps?: number;
   followCamera?: boolean;
   accuracyMeters?: number | null;
   signalTier?: GpsSignalTier;
@@ -123,6 +129,7 @@ interface Public3DMapProps {
   mapViewMode: MapViewMode;
   onChangeMapViewMode: (mode: MapViewMode) => void;
   buildings: MapNode[];
+  walkwayEdges?: PublicWalkwayEdge[];
   categories?: Category[];
   previewVersionId?: number | null;
   liveControllerRef?: MutableRefObject<Public3DMapLiveController | null>;
@@ -146,6 +153,7 @@ interface Public3DMapProps {
   offPathDistanceM?: number;
   onLiveDisplaySChange?: (displayS: number) => void;
   isAutoRerouting: boolean;
+  autoRerouteError?: string | null;
   distanceToTargetMeters: number | null;
   focusedNode: MapNode | null;
   highlightedBuildingIds?: number[] | null;
@@ -199,6 +207,15 @@ const CHASE_POS_DAMPING_SPEED = 9.0;
 const CHASE_BEARING_DAMPING_SPEED = 4.2;
 const CHASE_PITCH_DAMPING_SPEED = 5.0;
 const CHASE_ZOOM_DAMPING_SPEED = 7.0;
+const LIVE_GLIDE_CATCHUP_RATE = 9.0; // ~0.33s to 95% convergence (snappier catch-up)
+const COAST_MIN_SPEED_MPS = 0.45;
+const COAST_TRIGGER_SILENCE_MS = 900;
+const COAST_MAX_DURATION_S = 4.5;
+const COAST_MAX_DISTANCE_M = 4.5;
+const COAST_DECEL_TAU_S = 2.2;
+const COAST_INITIAL_SPEED_CAP_MPS = 1.6;
+const COAST_TURN_ANGLE_DEG = 35;
+const COAST_TURN_BUFFER_M = 1.5;
 const AVATAR_WORLD_SCALE_REF_ZOOM = 20.4;
 const XRAY_CAMERA_PROXIMITY_M = 12;
 const XRAY_LOOKAHEAD_M = 10;
@@ -656,6 +673,7 @@ function Public3DMap({
   mapViewMode,
   onChangeMapViewMode,
   buildings,
+  walkwayEdges = [],
   categories = [],
   previewVersionId = null,
   liveControllerRef,
@@ -679,6 +697,7 @@ function Public3DMap({
   offPathDistanceM = 0,
   onLiveDisplaySChange,
   isAutoRerouting,
+  autoRerouteError = null,
   distanceToTargetMeters,
   focusedNode,
   highlightedBuildingIds = null,
@@ -749,6 +768,53 @@ function Public3DMap({
   const [forceTranslucent, setForceTranslucent] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
+
+  // Memoize Admin-created routing network edges into a single static GeoJSON FeatureCollection (zero per-frame allocations)
+  const walkwayNetworkGeoJson = useMemo<GeoJSON.FeatureCollection>(() => {
+    if (!walkwayEdges || walkwayEdges.length === 0) return EMPTY_FC;
+    const features: GeoJSON.Feature<GeoJSON.LineString>[] = [];
+    for (const edge of walkwayEdges) {
+      if (
+        !edge ||
+        !Array.isArray(edge.from) ||
+        !Array.isArray(edge.to) ||
+        edge.from.length < 2 ||
+        edge.to.length < 2
+      ) {
+        continue;
+      }
+      const [fromLat, fromLng] = edge.from;
+      const [toLat, toLng] = edge.to;
+      if (
+        !Number.isFinite(fromLat) ||
+        !Number.isFinite(fromLng) ||
+        !Number.isFinite(toLat) ||
+        !Number.isFinite(toLng)
+      ) {
+        continue;
+      }
+      features.push({
+        type: "Feature",
+        properties: { id: edge.id },
+        geometry: {
+          type: "LineString",
+          coordinates: [
+            [fromLng, fromLat],
+            [toLng, toLat],
+          ],
+        },
+      });
+    }
+    return {
+      type: "FeatureCollection",
+      features,
+    };
+  }, [walkwayEdges]);
+
+  const walkwayNetworkGeoJsonRef = useRef<GeoJSON.FeatureCollection>(
+    walkwayNetworkGeoJson
+  );
+  walkwayNetworkGeoJsonRef.current = walkwayNetworkGeoJson;
 
   useEffect(() => {
     if (openLegendTrigger > 0) {
@@ -1122,13 +1188,38 @@ function Public3DMap({
   const activeRouteGeom = useMemo(() => {
     const path = routeData?.path ?? null;
     if (!path || path.length < 2) {
-      return { path: null as [number, number][] | null, cum: [] as number[] };
+      return {
+        path: null as [number, number][] | null,
+        cum: [] as number[],
+        turnDistancesM: [] as number[],
+      };
     }
-    return { path, cum: computeCumulativeDistances(path) };
+    const cum = computeCumulativeDistances(path);
+    const turnDistancesM: number[] = [];
+    let prevBearing: number | null = null;
+    for (let i = 0; i < path.length - 1; i++) {
+      const segLen = cum[i + 1] - cum[i];
+      if (segLen < 1.5) continue;
+      const bearing = calculateBearing(
+        path[i][0],
+        path[i][1],
+        path[i + 1][0],
+        path[i + 1][1]
+      );
+      if (prevBearing !== null) {
+        const turnDiff = Math.abs(((bearing - prevBearing + 540) % 360) - 180);
+        if (turnDiff >= COAST_TURN_ANGLE_DEG) {
+          turnDistancesM.push(cum[i]);
+        }
+      }
+      prevBearing = bearing;
+    }
+    return { path, cum, turnDistancesM };
   }, [routeData?.path]);
 
   const routePathRef = useRef<[number, number][] | null>(activeRouteGeom.path);
   const routeCumRef = useRef<number[]>(activeRouteGeom.cum);
+  const routeTurnDistancesRef = useRef<number[]>(activeRouteGeom.turnDistancesM);
 
   const liveGlideRef = useRef<{
     active: boolean;
@@ -1141,11 +1232,19 @@ function Public3DMap({
     isTurning: boolean;
     compassHeadingDeg: number | null;
     isStationary: boolean;
+    estimatedSpeedMps: number;
     followCamera: boolean;
     accuracyMeters: number | null;
     signalTier: GpsSignalTier;
     lastFrameAt: number;
     lastTargetUpdateAt: number;
+    lastProgressAdvanceAt: number;
+    coastingActive: boolean;
+    coastStartAt: number;
+    coastAnchorS: number;
+    coastedDistanceM: number;
+    coastInitialSpeedMps: number;
+    coastMaxS: number;
     lastUiReportAt: number;
     lastReportedDisplayS: number;
     lastHaloS: number;
@@ -1161,11 +1260,19 @@ function Public3DMap({
     isTurning: false,
     compassHeadingDeg: null,
     isStationary: false,
+    estimatedSpeedMps: 0,
     followCamera: false,
     accuracyMeters: null,
     signalTier: "good",
     lastFrameAt: 0,
     lastTargetUpdateAt: 0,
+    lastProgressAdvanceAt: 0,
+    coastingActive: false,
+    coastStartAt: 0,
+    coastAnchorS: 0,
+    coastedDistanceM: 0,
+    coastInitialSpeedMps: 0,
+    coastMaxS: 0,
     lastUiReportAt: 0,
     lastReportedDisplayS: -999,
     lastHaloS: -999,
@@ -1184,6 +1291,14 @@ function Public3DMap({
       g.initialized = false;
       g.bearingInitialized = false;
       g.isTurning = false;
+      g.estimatedSpeedMps = 0;
+      g.lastProgressAdvanceAt = 0;
+      g.coastingActive = false;
+      g.coastStartAt = 0;
+      g.coastAnchorS = 0;
+      g.coastedDistanceM = 0;
+      g.coastInitialSpeedMps = 0;
+      g.coastMaxS = 0;
       g.lastReportedDisplayS = -999;
       g.lastHaloS = -999;
     }
@@ -1192,6 +1307,7 @@ function Public3DMap({
   useEffect(() => {
     routePathRef.current = activeRouteGeom.path;
     routeCumRef.current = activeRouteGeom.cum;
+    routeTurnDistancesRef.current = activeRouteGeom.turnDistancesM;
     stopLiveGlideLoop(true);
   }, [activeRouteGeom, stopLiveGlideLoop]);
 
@@ -1352,14 +1468,86 @@ function Public3DMap({
             : 1 / 60;
         state.lastFrameAt = now;
 
-        // 1. Exponentially damp displayS -> targetS along the Admin route polyline
-        const sDiff = state.targetS - state.displayS;
-        if (Math.abs(sDiff) < 0.02) {
-          state.displayS = state.targetS;
-        } else {
-          const sAlpha = 1 - Math.exp(-5.5 * dt);
-          state.displayS += sDiff * sAlpha;
+        const totalLen = cum[cum.length - 1] || 0;
+        const silenceMs =
+          state.lastProgressAdvanceAt > 0
+            ? now - state.lastProgressAdvanceAt
+            : 0;
+
+        // 1. Snappier catch-up glide + Bounded Dead-Reckoning Coasting under covered walkways
+        const canTriggerCoast =
+          !state.isStationary &&
+          state.estimatedSpeedMps >= COAST_MIN_SPEED_MPS &&
+          state.lastProgressAdvanceAt > 0 &&
+          silenceMs > COAST_TRIGGER_SILENCE_MS &&
+          state.displayS < totalLen - 0.5;
+
+        if (!state.coastingActive && canTriggerCoast) {
+          const anchorS = Math.max(state.targetS, state.displayS);
+          let nextTurnCapS = totalLen;
+          const turnDistances = routeTurnDistancesRef.current;
+          for (let i = 0; i < turnDistances.length; i++) {
+            if (turnDistances[i] > anchorS + 0.5) {
+              nextTurnCapS = Math.max(
+                anchorS,
+                turnDistances[i] - COAST_TURN_BUFFER_M
+              );
+              break;
+            }
+          }
+          const maxCoastS = Math.min(
+            totalLen,
+            anchorS + COAST_MAX_DISTANCE_M,
+            nextTurnCapS
+          );
+          if (maxCoastS > state.displayS + 0.05) {
+            state.coastingActive = true;
+            state.coastStartAt = now;
+            state.coastAnchorS = anchorS;
+            state.coastedDistanceM = 0;
+            state.coastInitialSpeedMps = Math.min(
+              COAST_INITIAL_SPEED_CAP_MPS,
+              state.estimatedSpeedMps
+            );
+            state.coastMaxS = maxCoastS;
+          } else {
+            state.estimatedSpeedMps = 0;
+          }
         }
+
+        if (state.coastingActive) {
+          const coastElapsedS = (now - state.coastStartAt) / 1000;
+          const remainingDistM = Math.min(
+            COAST_MAX_DISTANCE_M - state.coastedDistanceM,
+            state.coastMaxS - state.displayS
+          );
+          if (coastElapsedS < COAST_MAX_DURATION_S && remainingDistM > 0.01) {
+            const coastSpeed =
+              state.coastInitialSpeedMps *
+              Math.exp(-coastElapsedS / COAST_DECEL_TAU_S);
+            const coastStep = Math.min(coastSpeed * dt, remainingDistM);
+            if (coastStep > 0.0005) {
+              state.displayS = Math.min(totalLen, state.displayS + coastStep);
+              state.coastedDistanceM += coastStep;
+            } else {
+              state.coastingActive = false;
+              state.estimatedSpeedMps = 0;
+            }
+          } else {
+            state.coastingActive = false;
+            state.estimatedSpeedMps = 0;
+          }
+        } else {
+          const sDiff = state.targetS - state.displayS;
+          if (Math.abs(sDiff) < 0.02) {
+            state.displayS = state.targetS;
+          } else {
+            const sAlpha = 1 - Math.exp(-LIVE_GLIDE_CATCHUP_RATE * dt);
+            state.displayS += sDiff * sAlpha;
+          }
+        }
+
+        const remainingTargetDiff = state.targetS - state.displayS;
 
         // 2. Sample exact [lat, lng] & tangent bearing on the Admin route polyline (zero lateral wobble)
         const sampled = samplePointAndBearingAtDistance(path, cum, state.displayS);
@@ -1376,7 +1564,10 @@ function Public3DMap({
             currentBearingDeg: state.currentBearingDeg,
             segmentBearingDeg: sampled.bearingDeg,
             compassHeadingDeg: state.compassHeadingDeg,
-            isStationary: state.isStationary && Math.abs(sDiff) < 0.15,
+            isStationary:
+              state.isStationary &&
+              !state.coastingActive &&
+              Math.abs(remainingTargetDiff) < 0.15,
             dtSec: dt,
             isTurning: state.isTurning,
           });
@@ -1474,7 +1665,8 @@ function Public3DMap({
         }
 
         // 8. Throttled displayS sync to React HUD (remaining distance & turn step banner)
-        const sSettled = Math.abs(state.targetS - state.displayS) < 0.02;
+        const sSettled =
+          !state.coastingActive && Math.abs(state.targetS - state.displayS) < 0.02;
         if (
           (sSettled && Math.abs(state.displayS - state.lastReportedDisplayS) >= 0.05) ||
           (now - state.lastUiReportAt >= 250 &&
@@ -1485,9 +1677,22 @@ function Public3DMap({
           onLiveDisplaySChangeRef.current?.(state.displayS);
         }
 
-        // 9. Auto-sleep rAF when position, heading, and camera have settled (zero idle drain)
-        const cameraSettled = now - state.lastTargetUpdateAt > 650;
-        if (!sSettled || !headingSettled || !cameraSettled) {
+        // 9. Auto-sleep rAF when position, heading, coasting, and camera have settled (zero idle drain)
+        const coastPending =
+          !state.isStationary &&
+          state.estimatedSpeedMps >= COAST_MIN_SPEED_MPS &&
+          state.lastProgressAdvanceAt > 0 &&
+          silenceMs <= COAST_TRIGGER_SILENCE_MS + 100 &&
+          state.displayS < totalLen - 0.5;
+        const cameraSettled =
+          now - state.lastTargetUpdateAt > 650 && !state.coastingActive;
+        if (
+          !sSettled ||
+          !headingSettled ||
+          !cameraSettled ||
+          state.coastingActive ||
+          coastPending
+        ) {
           state.rafId = window.requestAnimationFrame(tick);
         } else {
           state.lastFrameAt = 0;
@@ -1716,21 +1921,65 @@ function Public3DMap({
         }
 
         const g = liveGlideRef.current;
+        const nowPerf = performance.now();
         const targetS = pose.targetS as number;
+        const prevTargetS = g.targetS;
+        const prevDisplayS = g.displayS;
+        const wasInitialized = g.initialized;
+
         g.active = true;
-        g.targetS = targetS;
-        if (!g.initialized) {
+        g.coastingActive = false;
+        g.coastedDistanceM = 0;
+
+        if (!wasInitialized) {
+          g.targetS = targetS;
           g.displayS = targetS;
           g.initialized = true;
           g.lastReportedDisplayS = targetS;
+          g.lastProgressAdvanceAt = nowPerf;
           onLiveDisplaySChangeRef.current?.(targetS);
+        } else if (
+          targetS < prevDisplayS &&
+          prevDisplayS - targetS <= COAST_MAX_DISTANCE_M + 1.0
+        ) {
+          // Fresh GPS arrived slightly behind a coasted displayS: hold smoothly without snapping backward
+          g.targetS = prevDisplayS;
+        } else {
+          g.targetS = targetS;
         }
+
+        if (
+          typeof pose.estimatedSpeedMps === "number" &&
+          Number.isFinite(pose.estimatedSpeedMps)
+        ) {
+          g.estimatedSpeedMps = Math.max(0, pose.estimatedSpeedMps);
+        } else if (
+          wasInitialized &&
+          targetS > prevTargetS + 0.15 &&
+          g.lastProgressAdvanceAt > 0
+        ) {
+          const dtSec = Math.max(0.25, (nowPerf - g.lastProgressAdvanceAt) / 1000);
+          g.estimatedSpeedMps = Math.min(2.2, (targetS - prevTargetS) / dtSec);
+        } else if (pose.isStationary) {
+          g.estimatedSpeedMps = 0;
+        }
+
+        if (pose.isStationary) {
+          g.estimatedSpeedMps = 0;
+        } else if (
+          !wasInitialized ||
+          targetS > prevTargetS + 0.15 ||
+          g.estimatedSpeedMps >= COAST_MIN_SPEED_MPS
+        ) {
+          g.lastProgressAdvanceAt = nowPerf;
+        }
+
         g.compassHeadingDeg = pose.compassHeadingDeg;
         g.isStationary = pose.isStationary;
         g.followCamera = Boolean(pose.followCamera);
         g.accuracyMeters = pose.accuracyMeters ?? null;
         g.signalTier = pose.signalTier ?? gpsSignalTierLocalRef.current;
-        g.lastTargetUpdateAt = performance.now();
+        g.lastTargetUpdateAt = nowPerf;
 
         ensureLiveGlideRunning();
       },
@@ -1985,6 +2234,10 @@ function Public3DMap({
             type: "geojson",
             data: dataset.roads as unknown as GeoJSON.FeatureCollection,
           },
+          walkwayNetwork: {
+            type: "geojson",
+            data: walkwayNetworkGeoJsonRef.current,
+          },
           walkways: {
             type: "geojson",
             data: dataset.walkways as unknown as GeoJSON.FeatureCollection,
@@ -2183,6 +2436,53 @@ function Public3DMap({
             paint: {
               "line-color": "#FFFFFF",
               "line-width": 6,
+            },
+          },
+          // Admin-created Ground-Level Walkway / Hospital Road Network (subtle light-gray footpaths below 3D buildings & active route)
+          {
+            id: "walkway-network-casing",
+            type: "line",
+            source: "walkwayNetwork",
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#CBD5E1",
+              "line-opacity": 0.85,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                2.8,
+                17,
+                4.8,
+                19,
+                7.6,
+                21,
+                10.5,
+              ],
+            },
+          },
+          {
+            id: "walkway-network-fill",
+            type: "line",
+            source: "walkwayNetwork",
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#E2E8F0",
+              "line-opacity": 0.94,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                1.6,
+                17,
+                3.0,
+                19,
+                5.2,
+                21,
+                7.5,
+              ],
             },
           },
           // Covered Walkway Network (ทางเชื่อมอาคารมีหลังคา — warm amber-orange & sky glow)
@@ -3116,6 +3416,30 @@ function Public3DMap({
         is3D ? 2.2 : 2.6
       );
     }
+    if (map.getLayer("walkway-network-casing")) {
+      map.setPaintProperty(
+        "walkway-network-casing",
+        "line-color",
+        isSat ? "#94A3B8" : "#CBD5E1"
+      );
+      map.setPaintProperty(
+        "walkway-network-casing",
+        "line-opacity",
+        isSat ? 0.34 : isStreet ? 0.72 : 0.85
+      );
+    }
+    if (map.getLayer("walkway-network-fill")) {
+      map.setPaintProperty(
+        "walkway-network-fill",
+        "line-color",
+        isSat ? "#E2E8F0" : isStreet ? "#DCE3EC" : "#E2E8F0"
+      );
+      map.setPaintProperty(
+        "walkway-network-fill",
+        "line-opacity",
+        isSat ? 0.42 : isStreet ? 0.82 : 0.94
+      );
+    }
 
     // 4. Smoothly animate pitch ONLY (preserving current center, zoom, and bearing)
     if (!isNavigating) {
@@ -3302,6 +3626,16 @@ function Public3DMap({
       : effectiveDataset.entrances;
     syncSource("entrances", localizedEntrances);
   }, [effectiveDataset, lang, mapReady, translationVersion]);
+
+  // Sync static ground-level walkway network GeoJSON whenever walkwayEdges or mapReady updates
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const src = map.getSource("walkwayNetwork") as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    src?.setData(walkwayNetworkGeoJson);
+  }, [walkwayNetworkGeoJson, mapReady]);
 
   // 1. Sync Active Route Polyline Data (throttled during Active Navigation so route setData doesn't spam GPU)
   const lastRouteSyncRef = useRef<{
@@ -4539,6 +4873,7 @@ function Public3DMap({
           mapViewMode={mapViewMode === "3d" ? "street" : mapViewMode}
           onChangeMapViewMode={onChangeMapViewMode}
           buildings={buildings}
+          walkwayEdges={walkwayEdges}
           categories={categories}
           displayOriginCoords={displayOriginCoords}
           rawOriginCoords={rawOriginCoords}
@@ -4550,6 +4885,7 @@ function Public3DMap({
           locateTrigger={locateTrigger}
           isSnappedToPath={isSnappedToPath}
           isAutoRerouting={isAutoRerouting}
+          autoRerouteError={autoRerouteError}
           distanceToTargetMeters={distanceToTargetMeters}
           focusedNode={focusedNode}
           targetBuilding={targetBuilding}
@@ -4743,6 +5079,7 @@ function Public3DMap({
           offPathDistanceM={offPathDistanceM}
           isRouteLocked={routeLockState === "ON_PATH_LOCKED"}
           isAutoRerouting={isAutoRerouting}
+          autoRerouteError={autoRerouteError}
           showWeakSignalPill={showWeakSignalPill}
           showLowAccuracyStartGuard={showLowAccuracyStartGuard}
           gpsAccuracyMeters={gpsAccuracyMeters}

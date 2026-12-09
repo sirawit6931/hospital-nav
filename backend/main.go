@@ -198,6 +198,7 @@ func main() {
 		api.GET("/health", healthCheckHandler)
 		api.GET("/buildings", handlers.SearchBuildings)
 		api.GET("/nodes/:id", handlers.GetPublicNodeByID)
+		api.GET("/walkways", handlers.GetPublicWalkways)
 		api.GET("/route", handlers.GetRoute)
 		api.GET("/map-3d-overrides", handlers.GetMap3DOverrides)
 		api.GET("/categories", handlers.GetPublicCategories)

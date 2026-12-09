@@ -396,11 +396,10 @@ export default function BuildingCard({
               onClick={() => {
                 if (!isBuildingClosed) onSelectRoute(building);
               }}
-              className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${
-                isBuildingClosed
+              className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${isBuildingClosed
                   ? "bg-slate-200 text-slate-500 cursor-not-allowed"
                   : "bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white shadow-sm cursor-pointer"
-              }`}
+                }`}
             >
               <Navigation className="w-3.5 h-3.5 shrink-0" />
               <span>
@@ -605,14 +604,23 @@ export default function BuildingCard({
               </div>
               <button
                 type="button"
+                disabled={isBuildingClosed}
                 onClick={() => {
+                  if (isBuildingClosed) return;
                   setDetailModalOpen(false);
                   onSelectRoute(building);
                 }}
-                className="min-h-[44px] px-5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold inline-flex items-center gap-2 shadow-sm cursor-pointer whitespace-nowrap shrink-0"
+                className={`min-h-[44px] px-5 rounded-xl text-sm font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${isBuildingClosed
+                    ? "bg-slate-200 text-slate-500 cursor-not-allowed"
+                    : "bg-[#0F766E] hover:bg-[#115E59] text-white shadow-sm cursor-pointer"
+                  }`}
               >
                 <Navigation className="w-4 h-4 shrink-0" />
-                <span>{t("ดูเส้นทาง", "Directions")}</span>
+                <span>
+                  {isBuildingClosed
+                    ? t("ปิดใช้งานชั่วคราว", "Closed")
+                    : t("ดูเส้นทาง", "Directions")}
+                </span>
               </button>
             </div>
           </div>

@@ -502,10 +502,15 @@ export default function AnnouncementDetailModal({
               >
                 <MapPin size={16} className="shrink-0" />
                 <span className="truncate">
-                  {t(
-                    `ดูตำแหน่ง / นำทางไปที่ ${getBuildingName(linkedBuilding, "th")}`,
-                    `Locate / Navigate to ${getBuildingName(linkedBuilding, "en")}`
-                  )}
+                  {linkedBuilding.is_active === false
+                    ? t(
+                        `ดูตำแหน่ง ${getBuildingName(linkedBuilding, "th")} (ปิดใช้งานชั่วคราว)`,
+                        `Locate ${getBuildingName(linkedBuilding, "en")} (Temporarily Closed)`
+                      )
+                    : t(
+                        `ดูตำแหน่ง / นำทางไปที่ ${getBuildingName(linkedBuilding, "th")}`,
+                        `Locate / Navigate to ${getBuildingName(linkedBuilding, "en")}`
+                      )}
                 </span>
               </button>
             </div>

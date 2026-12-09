@@ -1,6 +1,7 @@
 "use client";
 
 import dynamic from "next/dynamic";
+import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Building2,
@@ -17,9 +18,11 @@ import {
 import {
   api,
   extractApiError,
+  fetchPublicWalkways,
   type Announcement,
   type Category,
   type MapNode,
+  type PublicWalkwayEdge,
   type QuickMenuButton,
   type RouteResponse,
   type ServicePoint,
@@ -147,6 +150,7 @@ function HomePageContent() {
 
   const [buildings, setBuildings] = useState<MapNode[]>([]);
   const [allBuildings, setAllBuildings] = useState<MapNode[]>([]);
+  const [walkwayEdges, setWalkwayEdges] = useState<PublicWalkwayEdge[]>([]);
   const [isLoadingBuildings, setIsLoadingBuildings] = useState(true);
   const [buildingsError, setBuildingsError] = useState<string | null>(null);
 
@@ -161,6 +165,7 @@ function HomePageContent() {
   const [activeQuickMenu, setActiveQuickMenu] =
     useState<QuickMenuButton | null>(null);
   const [qrOriginNode, setQrOriginNode] = useState<MapNode | null>(null);
+  const [closedQrOriginNotice, setClosedQrOriginNotice] = useState<MapNode | null>(null);
   const [qrBannerDismissed, setQrBannerDismissed] = useState(false);
   const [previewVersionId, setPreviewVersionId] = useState<number | null>(null);
   const hasQrStartNodeRef = useRef<boolean>(false);
@@ -194,13 +199,13 @@ function HomePageContent() {
     progressS: number | null;
     offPathM: number;
     reason:
-      | GpsFilterStatusReason
-      | "fallback_hospital_center"
-      | "out_of_bounds"
-      | "permission_denied"
-      | "unavailable"
-      | "qr_anchor_locked"
-      | "mock_active";
+    | GpsFilterStatusReason
+    | "fallback_hospital_center"
+    | "out_of_bounds"
+    | "permission_denied"
+    | "unavailable"
+    | "qr_anchor_locked"
+    | "mock_active";
   }>({
     rawCoords: null,
     rawAccuracy: null,
@@ -242,6 +247,10 @@ function HomePageContent() {
   const lastWatchPositionAtRef = useRef<number>(0);
   const navStartedAtRef = useRef<number>(0);
   const qrAnchorCoordsRef = useRef<[number, number] | null>(null);
+  const qrAnchorMediumConfirmCountRef = useRef<number>(0);
+  const skipNextOriginRouteFetchRef = useRef<boolean>(false);
+  const isAutoReroutingRef = useRef<boolean>(false);
+  const autoRerouteErrorTimerRef = useRef<number | null>(null);
   const prevMovementCoordsRef = useRef<[number, number]>(HOSPITAL_CENTER);
 
   const [originMode, setOriginMode] = useState<"gps" | "building">("gps");
@@ -252,6 +261,7 @@ function HomePageContent() {
   const [routeData, setRouteData] = useState<RouteResponse | null>(null);
   const [isLoadingRoute, setIsLoadingRoute] = useState(false);
   const [isAutoRerouting, setIsAutoRerouting] = useState(false);
+  const [autoRerouteError, setAutoRerouteError] = useState<string | null>(null);
   const [routeError, setRouteError] = useState<string | null>(null);
 
   // Mock GPS & Walk Simulator state
@@ -363,6 +373,26 @@ function HomePageContent() {
       setRouteLockState(seeded.routeLockState);
       setLiveLockedDisplayS(seeded.lockedProgressS);
       setLiveOffPathDistanceM(seeded.distanceFromRouteMeters);
+      if (
+        seeded.routeLockState === "ON_PATH_LOCKED" &&
+        seeded.lockedProgressS !== null
+      ) {
+        const hasFreshCompass =
+          hasAbsoluteCompassRef.current &&
+          Date.now() - lastCompassAtRef.current < 4000;
+        mapControllerRef.current?.updateLockedRouteTarget({
+          routeLockState: "ON_PATH_LOCKED",
+          targetS: seeded.lockedProgressS,
+          rawCoords: liveCoordsRef.current,
+          displayCoords: seeded.displayCoords,
+          compassHeadingDeg: hasFreshCompass ? liveHeadingRef.current : null,
+          isStationary: true,
+          estimatedSpeedMps: 0,
+          followCamera: followUserRef.current,
+          accuracyMeters: lastGpsAccuracyRef.current,
+          signalTier: gpsSignalTierRef.current,
+        });
+      }
       return;
     }
 
@@ -584,7 +614,7 @@ function HomePageContent() {
     const isRouteForTarget =
       routeData &&
       (routeData.target_building_id ?? routeData.target_building?.id) ===
-        targetBuilding.id;
+      targetBuilding.id;
     if (isRouteForTarget) {
       if (
         typeof routeData.arrival_lat === "number" &&
@@ -691,10 +721,10 @@ function HomePageContent() {
 
   const fetchRouteRef = useRef<
     | ((
-        origin: [number, number],
-        target: MapNode,
-        options?: { isAutoReroute?: boolean; startNodeId?: number | null }
-      ) => Promise<void>)
+      origin: [number, number],
+      target: MapNode,
+      options?: { isAutoReroute?: boolean; startNodeId?: number | null }
+    ) => Promise<void>)
     | null
   >(null);
 
@@ -791,8 +821,11 @@ function HomePageContent() {
 
       setIsOutsideHospital(false);
 
-      // QR-code fixed starting point protection: keep scanned QR anchor intact until
-      // reliable outdoor "good" GPS movement (<= 15m) confirms the patient walked away.
+      // QR-code fixed starting point protection:
+      // - Outside navigation: hold until good outdoor GPS (<= 15m) confirms walking >= 12m away.
+      // - During active navigation under covered walkways: also allow release on 2 consecutive
+      //   medium-tier fixes (<= 35m) clearly past max(12m, accuracy * 0.85) so the arrow never
+      //   stays permanently frozen at the QR stand under roofed corridors.
       const activeQrAnchor = qrAnchorCoordsRef.current;
       if (activeQrAnchor && !fromLocateTap) {
         const distFromQr = calculateDistanceMeters(
@@ -801,7 +834,26 @@ function HomePageContent() {
           rawLat,
           rawLng
         );
-        if (accuracy > GOOD_ACCURACY_M || distFromQr < QR_ANCHOR_RELEASE_MOVE_M) {
+        const goodRelease =
+          accuracy <= GOOD_ACCURACY_M && distFromQr >= QR_ANCHOR_RELEASE_MOVE_M;
+        const coveredWalkwayCandidate =
+          isNavigatingRef.current &&
+          accuracy <= 35 &&
+          distFromQr >= Math.max(QR_ANCHOR_RELEASE_MOVE_M, accuracy * 0.85);
+
+        let shouldReleaseQrAnchor = goodRelease;
+        if (!shouldReleaseQrAnchor) {
+          if (coveredWalkwayCandidate) {
+            qrAnchorMediumConfirmCountRef.current += 1;
+            if (qrAnchorMediumConfirmCountRef.current >= 2) {
+              shouldReleaseQrAnchor = true;
+            }
+          } else {
+            qrAnchorMediumConfirmCountRef.current = 0;
+          }
+        }
+
+        if (!shouldReleaseQrAnchor) {
           const anchorTier: GpsSignalTier =
             accuracy <= GOOD_ACCURACY_M
               ? "good"
@@ -839,7 +891,8 @@ function HomePageContent() {
           return true;
         }
 
-        // Reliable "good" GPS confirmed walking away from QR anchor -> release anchor cleanly
+        // Confirmed walking away from QR anchor -> release anchor cleanly
+        qrAnchorMediumConfirmCountRef.current = 0;
         qrAnchorCoordsRef.current = null;
         gpsFilterRef.current?.reset(null);
       }
@@ -946,6 +999,7 @@ function HomePageContent() {
       // Hysteresis Auto-Reroute Guard (strictly requires accuracy <= 20m & sustained off-route)
       if (
         result.shouldReroute &&
+        !isAutoReroutingRef.current &&
         isNavigatingRef.current &&
         originModeRef.current === "gps" &&
         !mockGpsEnabledRef.current &&
@@ -972,6 +1026,14 @@ function HomePageContent() {
           routeLockStateRef.current = result.routeLockState;
           setRouteLockState(result.routeLockState);
         }
+        if (result.routeLockState === "ON_PATH_LOCKED") {
+          setRouteError(null);
+          setAutoRerouteError(null);
+          if (autoRerouteErrorTimerRef.current !== null) {
+            window.clearTimeout(autoRerouteErrorTimerRef.current);
+            autoRerouteErrorTimerRef.current = null;
+          }
+        }
         setLiveOffPathDistanceM(result.distanceFromRouteMeters);
 
         // Drive 60 FPS locked route glide (or OFF_PATH fallback) imperatively with zero per-frame React overhead
@@ -982,6 +1044,7 @@ function HomePageContent() {
           displayCoords: nextDisplayCoords,
           compassHeadingDeg: hasFreshCompass ? liveHeadingRef.current : null,
           isStationary: result.isStationary,
+          estimatedSpeedMps: result.estimatedSpeedMps,
           followCamera:
             followUserRef.current &&
             (!result.isHeld || result.routeLockState === "ON_PATH_LOCKED"),
@@ -1177,6 +1240,9 @@ function HomePageContent() {
 
     fetchBuildings("");
     fetchPublicMetadata();
+    fetchPublicWalkways(previewVersionIdRef.current).then((edges) => {
+      setWalkwayEdges(edges);
+    });
     acquireGpsLocation(false);
 
     if (qrNodeId !== null) {
@@ -1185,11 +1251,25 @@ function HomePageContent() {
         .then((res) => {
           const node = res.data;
           if (node && node.id) {
+            if (node.is_active === false) {
+              hasQrStartNodeRef.current = false;
+              setClosedQrOriginNotice(node);
+              setFocusedNode(node);
+              setOriginMode("gps");
+              setOriginBuildingId(null);
+              if (!hasInitialGpsFixRef.current) {
+                liveCoordsRef.current = [node.lat, node.lng];
+                setUserGpsCoords([node.lat, node.lng]);
+              }
+              return;
+            }
+            setClosedQrOriginNotice(null);
             setQrOriginNode(node);
             setQrBannerDismissed(false);
             setOriginMode("building");
             setOriginBuildingId(node.id);
             setFocusedNode(node);
+            qrAnchorMediumConfirmCountRef.current = 0;
             qrAnchorCoordsRef.current = [node.lat, node.lng];
             liveCoordsRef.current = [node.lat, node.lng];
             gpsFilterRef.current?.reset([node.lat, node.lng]);
@@ -1506,6 +1586,10 @@ function HomePageContent() {
         );
         return;
       }
+      // Prevent overlapping Auto-Reroute calls from aborting an in-flight request on slow 3G/4G
+      if (options?.isAutoReroute && isAutoReroutingRef.current) {
+        return;
+      }
       // Cancel any in-flight /api/route request immediately so rapid building clicks never race
       if (routeAbortControllerRef.current) {
         routeAbortControllerRef.current.abort();
@@ -1514,11 +1598,17 @@ function HomePageContent() {
       routeAbortControllerRef.current = controller;
 
       if (options?.isAutoReroute) {
+        isAutoReroutingRef.current = true;
         setIsAutoRerouting(true);
+        setAutoRerouteError(null);
+        if (autoRerouteErrorTimerRef.current !== null) {
+          window.clearTimeout(autoRerouteErrorTimerRef.current);
+          autoRerouteErrorTimerRef.current = null;
+        }
       } else {
         setIsLoadingRoute(true);
+        setRouteError(null);
       }
-      setRouteError(null);
 
       try {
         const params: Record<string, number> = {
@@ -1535,9 +1625,12 @@ function HomePageContent() {
         const res = await api.get<RouteResponse>("/api/route", {
           params,
           signal: controller.signal,
+          ...(options?.isAutoReroute ? { timeout: 7500 } : {}),
         });
         if (controller.signal.aborted) return;
         setRouteData(res.data);
+        setRouteError(null);
+        setAutoRerouteError(null);
       } catch (err: unknown) {
         const maybeErr = err as { code?: string; name?: string };
         if (
@@ -1548,20 +1641,34 @@ function HomePageContent() {
         ) {
           return;
         }
-        if (!options?.isAutoReroute) {
-          setRouteData(null);
-        }
-        setRouteError(
-          extractApiError(
-            err,
+        if (options?.isAutoReroute) {
+          const msg =
             langRef.current === "en"
-              ? "Unable to find a walking route to the destination building at this time"
-              : "ไม่สามารถค้นหาเส้นทางเดินไปยังอาคารปลายทางได้ในขณะนี้"
-          )
-        );
+              ? "Unable to recalculate route — keeping current path"
+              : "คำนวณเส้นทางใหม่ไม่สำเร็จ กำลังใช้เส้นทางเดิมต่อ";
+          setAutoRerouteError(msg);
+          if (autoRerouteErrorTimerRef.current !== null) {
+            window.clearTimeout(autoRerouteErrorTimerRef.current);
+          }
+          autoRerouteErrorTimerRef.current = window.setTimeout(() => {
+            setAutoRerouteError(null);
+            autoRerouteErrorTimerRef.current = null;
+          }, 4500);
+        } else {
+          setRouteData(null);
+          setRouteError(
+            extractApiError(
+              err,
+              langRef.current === "en"
+                ? "Unable to find a walking route to the destination building at this time"
+                : "ไม่สามารถค้นหาเส้นทางเดินไปยังอาคารปลายทางได้ในขณะนี้"
+            )
+          );
+        }
       } finally {
         if (routeAbortControllerRef.current === controller) {
           routeAbortControllerRef.current = null;
+          isAutoReroutingRef.current = false;
           setIsLoadingRoute(false);
           setIsAutoRerouting(false);
         }
@@ -1577,6 +1684,10 @@ function HomePageContent() {
   // Trigger initial route calculation when target or building-origin selection changes
   useEffect(() => {
     if (!targetBuilding) return;
+    if (skipNextOriginRouteFetchRef.current) {
+      skipNextOriginRouteFetchRef.current = false;
+      return;
+    }
     lastRerouteAtRef.current = Date.now();
     lastRerouteOriginRef.current = rawOriginCoords;
     fetchRoute(rawOriginCoords, targetBuilding, {
@@ -1710,12 +1821,12 @@ function HomePageContent() {
     for (let i = 1; i < smoothedPath.length; i++) {
       smoothCumDists.push(
         smoothCumDists[i - 1] +
-          calculateDistanceMeters(
-            smoothedPath[i - 1][0],
-            smoothedPath[i - 1][1],
-            smoothedPath[i][0],
-            smoothedPath[i][1]
-          )
+        calculateDistanceMeters(
+          smoothedPath[i - 1][0],
+          smoothedPath[i - 1][1],
+          smoothedPath[i][0],
+          smoothedPath[i][1]
+        )
       );
     }
     const smoothTotalDistM = Math.max(
@@ -1737,9 +1848,9 @@ function HomePageContent() {
           const frac = span > 1e-6 ? (distM - d0) / span : 0;
           return [
             smoothedPath[i][0] +
-              (smoothedPath[i + 1][0] - smoothedPath[i][0]) * frac,
+            (smoothedPath[i + 1][0] - smoothedPath[i][0]) * frac,
             smoothedPath[i][1] +
-              (smoothedPath[i + 1][1] - smoothedPath[i][1]) * frac,
+            (smoothedPath[i + 1][1] - smoothedPath[i][1]) * frac,
           ];
         }
       }
@@ -1929,10 +2040,14 @@ function HomePageContent() {
     }
   }, [isNavigating, isGuidedTourMode, tourSpeed, voiceEnabled, navProgress, routeData, lang]);
 
-  // Cleanup voice synthesis on unmount
+  // Cleanup voice synthesis and auto-reroute error timer on unmount
   useEffect(() => {
     return () => {
       stopThaiNavigationSpeech();
+      if (autoRerouteErrorTimerRef.current !== null) {
+        window.clearTimeout(autoRerouteErrorTimerRef.current);
+        autoRerouteErrorTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -1988,6 +2103,7 @@ function HomePageContent() {
       const seedStart: [number, number] = isStartingFromQr && qrOriginNode
         ? [qrOriginNode.lat, qrOriginNode.lng]
         : routeData.path[0];
+      qrAnchorMediumConfirmCountRef.current = 0;
       qrAnchorCoordsRef.current = isStartingFromQr ? seedStart : null;
       gpsFilterRef.current?.reset(seedStart);
       const seeded = gpsFilterRef.current?.seedNavigationStart(
@@ -2000,11 +2116,14 @@ function HomePageContent() {
       setLiveLockedDisplayS(seeded?.lockedProgressS ?? null);
       setLiveOffPathDistanceM(seeded?.distanceFromRouteMeters ?? 0);
       setShowLowAccuracyStartGuard(false);
+      // Keep the already-calculated QR/building route intact instead of firing a duplicate fetchRoute
+      skipNextOriginRouteFetchRef.current = true;
       setOriginMode("gps");
       setOriginBuildingId(null);
       liveCoordsRef.current = seedStart;
       setUserGpsCoords(seedStart);
     } else {
+      qrAnchorMediumConfirmCountRef.current = 0;
       qrAnchorCoordsRef.current = null;
       gpsFilterRef.current?.reset(
         hasInitialGpsFixRef.current ? liveCoordsRef.current : null
@@ -2250,8 +2369,14 @@ function HomePageContent() {
       liveCoordsRef.current = restored;
       setUserGpsCoords(restored);
     }
+    qrAnchorMediumConfirmCountRef.current = 0;
     qrAnchorCoordsRef.current = null;
     weakSignalSinceRef.current = null;
+    setAutoRerouteError(null);
+    if (autoRerouteErrorTimerRef.current !== null) {
+      window.clearTimeout(autoRerouteErrorTimerRef.current);
+      autoRerouteErrorTimerRef.current = null;
+    }
     gpsFilterRef.current?.reset(
       hasInitialGpsFixRef.current ? liveCoordsRef.current : null
     );
@@ -2708,6 +2833,37 @@ function HomePageContent() {
           </button>
         </div>
       </div>
+    ) : closedQrOriginNotice ? (
+      <div className="mb-3 rounded-2xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
+        <div className="flex items-start gap-2.5 min-w-0">
+          <div className="w-8 h-8 rounded-lg bg-amber-600 text-white flex items-center justify-center shrink-0">
+            <QrCode className="w-4 h-4" />
+          </div>
+          <div className="min-w-0">
+            <p className="text-xs font-bold text-amber-900">
+              {t(
+                "อาคารจาก QR ปิดใช้งานชั่วคราว",
+                "QR building is temporarily closed"
+              )}
+            </p>
+            <p className="text-xs text-amber-800 truncate">
+              {getBuildingName(closedQrOriginNotice, lang)} •{" "}
+              {t(
+                "เปลี่ยนไปใช้ตำแหน่ง GPS ปัจจุบันแทนแล้ว",
+                "Switched starting point to current GPS"
+              )}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onClick={() => setClosedQrOriginNotice(null)}
+          aria-label={t("ปิดแจ้งเตือน QR", "Close QR notice")}
+          className="w-7 h-7 rounded-lg hover:bg-amber-100 text-amber-700 flex items-center justify-center shrink-0 cursor-pointer"
+        >
+          <X className="w-3.5 h-3.5" />
+        </button>
+      </div>
     ) : null;
 
   // Category Filter Tabs (pinned in Fixed Sub-Header so scrolling building cards never eats tabs)
@@ -2794,7 +2950,7 @@ function HomePageContent() {
               "Try clearing your search or view all buildings"
             )}
           </p>
-          {(searchInput.trim() || appliedQuery || activeFilter !== "all") && (
+          {(searchInput.trim() || appliedQuery || activeFilter !== "all" || Boolean(activeQuickMenu)) && (
             <button
               type="button"
               onClick={() => {
@@ -2903,6 +3059,7 @@ function HomePageContent() {
     mapViewMode,
     onChangeMapViewMode: setMapViewMode,
     buildings: mapBuildings,
+    walkwayEdges,
     categories,
     previewVersionId,
     liveControllerRef: mapControllerRef,
@@ -2929,11 +3086,15 @@ function HomePageContent() {
         : 0,
     onLiveDisplaySChange: handleLiveDisplaySChange,
     isAutoRerouting,
+    autoRerouteError,
     distanceToTargetMeters,
     focusedNode,
     highlightedBuildingIds:
       panelView === "buildings" && activeQuickMenu
-        ? activeQuickMenu.building_ids
+        ? activeQuickMenu.building_ids.filter((id) => {
+          const matched = mapBuildings.find((b) => b.id === id);
+          return matched ? matched.is_active !== false : true;
+        })
         : null,
     targetBuilding,
     routeData,
@@ -2979,7 +3140,7 @@ function HomePageContent() {
   const activeQuickMenuLabel = activeQuickMenu
     ? lang === "en"
       ? activeQuickMenu.label_en?.trim() ||
-        translateText(activeQuickMenu.label, "en")
+      translateText(activeQuickMenu.label, "en")
       : translateText(activeQuickMenu.label, "th") || activeQuickMenu.label
     : "";
 
@@ -2992,15 +3153,15 @@ function HomePageContent() {
         ? t("จุดบริการ", "Service Points")
         : searchInput.trim()
           ? t(
-              `ผลการค้นหา "${searchInput.trim()}"`,
-              `Results for "${searchInput.trim()}"`
-            )
+            `ผลการค้นหา "${searchInput.trim()}"`,
+            `Results for "${searchInput.trim()}"`
+          )
           : activeQuickMenu
             ? `${activeQuickMenuLabel} (${filteredBuildings.length})`
             : t(
-                `อาคารทั้งหมด (${filteredBuildings.length})`,
-                `All Buildings (${filteredBuildings.length})`
-              );
+              `อาคารทั้งหมด (${filteredBuildings.length})`,
+              `All Buildings (${filteredBuildings.length})`
+            );
 
   const activePanelBody = (
     <>
@@ -3051,11 +3212,23 @@ function HomePageContent() {
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => handleSelectRoute(detailBuilding)}
-              className="h-9 px-3.5 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer whitespace-nowrap"
+              disabled={detailBuilding.is_active === false}
+              onClick={() => {
+                if (detailBuilding.is_active !== false) {
+                  handleSelectRoute(detailBuilding);
+                }
+              }}
+              className={`h-9 px-3.5 rounded-full text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap ${detailBuilding.is_active === false
+                  ? "bg-slate-200 text-slate-500 cursor-not-allowed"
+                  : "bg-[#0F766E] hover:bg-[#115E59] text-white shadow-sm cursor-pointer"
+                }`}
             >
               <Navigation className="w-3.5 h-3.5" />
-              <span>{t("ดูเส้นทาง", "Directions")}</span>
+              <span>
+                {detailBuilding.is_active === false
+                  ? t("ปิดใช้งานชั่วคราว", "Closed")
+                  : t("ดูเส้นทาง", "Directions")}
+              </span>
             </button>
             <button
               type="button"
@@ -3082,9 +3255,9 @@ function HomePageContent() {
               ? t("กำลังคำนวณเส้นทาง...", "Calculating route...")
               : routeData
                 ? `${formatMinutes(routeData.estimated_walk_min, lang)} · ${formatDistance(
-                    routeData.total_distance_m,
-                    lang
-                  )}`
+                  routeData.total_distance_m,
+                  lang
+                )}`
                 : routeError
                   ? t("ไม่สามารถคำนวณเส้นทางได้", "Unable to calculate route")
                   : t("เลือกเส้นทาง", "Select route")}
@@ -3186,12 +3359,12 @@ function HomePageContent() {
                   `Draft Map Preview (#${previewVersionId})`
                 )}
               </span>
-              <a
+              <Link
                 href="/"
                 className="shrink-0 px-2.5 py-1 rounded-lg bg-white/20 hover:bg-white/30 text-white text-[11px]"
               >
                 {t("หน้าจริง", "Live Map")}
-              </a>
+              </Link>
             </div>
           )}
 

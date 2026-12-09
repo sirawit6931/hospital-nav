@@ -148,9 +148,8 @@ export default function AnnouncementBanner({
         className="pointer-events-auto relative h-9 px-3.5 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_10px_rgba(15,23,42,0.10)] text-xs font-bold text-[#0F172A] hover:text-[#0F766E] inline-flex items-center gap-2 transition-colors cursor-pointer"
       >
         <Megaphone
-          className={`w-3.5 h-3.5 shrink-0 ${
-            hasUnread ? "text-[#BE123C]" : "text-[#0F766E]"
-          }`}
+          className={`w-3.5 h-3.5 shrink-0 ${hasUnread ? "text-[#BE123C]" : "text-[#0F766E]"
+            }`}
         />
         <span>{t("ประกาศ", "Notices")}</span>
         {hasUnread && (
@@ -172,21 +171,21 @@ export default function AnnouncementBanner({
   const palette =
     level === "urgent" || level === "danger" || level === "error"
       ? {
-          wrap: "bg-[#FFE4E6] border-rose-200 text-[#9F1239]",
-          iconColor: "text-red-600",
-          badge: "bg-white/80 text-[#BE123C] border-rose-200",
-          btn: "hover:bg-rose-200/70 text-[#9F1239]",
-          Icon: AlertTriangle,
-        }
+        wrap: "bg-[#FFE4E6] border-rose-200 text-[#9F1239]",
+        iconColor: "text-red-600",
+        badge: "bg-white/80 text-[#BE123C] border-rose-200",
+        btn: "hover:bg-rose-200/70 text-[#9F1239]",
+        Icon: AlertTriangle,
+      }
       : level === "warning"
-      ? {
+        ? {
           wrap: "bg-amber-50 border-amber-200 text-amber-950",
           iconColor: "text-amber-500",
           badge: "bg-white/80 text-amber-800 border-amber-200",
           btn: "hover:bg-amber-200/60 text-amber-900",
           Icon: Megaphone,
         }
-      : {
+        : {
           wrap: "bg-teal-50 border-teal-200 text-[#0F172A]",
           iconColor: "text-teal-600",
           badge: "bg-white/80 text-[#0F766E] border-teal-200",
@@ -327,12 +326,18 @@ export default function AnnouncementBanner({
             <button
               type="button"
               onClick={() => onNavigateToBuilding(linkedBuilding)}
-              title={getBuildingName(linkedBuilding, lang)}
+              title={`${getBuildingName(linkedBuilding, lang)}${linkedBuilding.is_active === false
+                  ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
+                  : ""
+                }`}
               className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-white border border-slate-200/80 hover:border-teal-300 hover:text-teal-700 text-xs font-medium text-slate-700 max-w-full transition-colors cursor-pointer"
             >
               <MapPin size={13} className="text-teal-700 shrink-0" />
               <span className="truncate">
                 {getBuildingName(linkedBuilding, lang)}
+                {linkedBuilding.is_active === false
+                  ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
+                  : ""}
               </span>
             </button>
           </div>
@@ -345,9 +350,8 @@ export default function AnnouncementBanner({
     <div
       role="status"
       aria-live="polite"
-      className={`shrink-0 border-b ${palette.wrap} ${
-        compact ? "px-3 py-2" : "px-4 py-2.5"
-      }`}
+      className={`shrink-0 border-b ${palette.wrap} ${compact ? "px-3 py-2" : "px-4 py-2.5"
+        }`}
     >
       <div className="flex items-start gap-2">
         <LevelIcon

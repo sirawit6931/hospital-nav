@@ -467,6 +467,8 @@ export default function AdminMapPage() {
   const [selected3DIsWing, setSelected3DIsWing] = useState(false);
   const [isSaving3D, setIsSaving3D] = useState(false);
   const [hasUnsaved3D, setHasUnsaved3D] = useState(false);
+  const [isSavingAllPending, setIsSavingAllPending] = useState(false);
+  const isSavingAllPendingRef = useRef(false);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const saveSeqRef = useRef(0);
   const lastSavedOverrides3DRef = useRef<Map3DOverridesPayload>(
@@ -657,8 +659,19 @@ export default function AdminMapPage() {
     return () => window.removeEventListener("admin-sidebar-state", onState);
   }, []);
 
-  // Guard browser refresh/close and Admin Sidebar navigation when 3D model has unsaved edits (Draft only)
-  const is3DSavePendingOrActive = !isReadOnly && (hasUnsaved3D || isSaving3D);
+  const isSingleNewDraftPoint =
+    draftPathPoints.length === 1 &&
+    !(draftPathPoints[0].nodeId && draftPathPoints[0].nodeId > 0);
+  const canSaveDraftPath =
+    draftPathPoints.length >= 2 || isSingleNewDraftPoint;
+  const hasAnyPendingSave = !isReadOnly && (hasUnsaved3D || canSaveDraftPath);
+  const isSavingAnyPending =
+    isSavingAllPending || isSaving3D || isSavingDraftPath;
+
+  // Guard browser refresh/close and Admin Sidebar navigation when 3D model or drawn path has unsaved edits (Draft only)
+  const hasUnsavedWorkForGuard =
+    !isReadOnly &&
+    (hasUnsaved3D || draftPathPoints.length > 0 || isSavingAnyPending);
 
   // Immediately clear any in-progress drawing, vertex handles, modals, or editing modes when switching to a LIVE (Read-Only) version
   useEffect(() => {
@@ -682,16 +695,16 @@ export default function AdminMapPage() {
   }, [isReadOnly]);
 
   useUnsavedGuard("admin-map-3d", {
-    isDirty: is3DSavePendingOrActive,
-    title: "ยังไม่ได้บันทึกการแก้ไขแผนที่ 3D",
+    isDirty: hasUnsavedWorkForGuard,
+    title: "ยังไม่ได้บันทึกการแก้ไขที่ค้างไว้",
     description:
-      "มีการปรับแต่งแผนที่ 3D ที่ยังไม่ได้บันทึก หากออกจากหน้านี้การแก้ไขที่ยังไม่บันทึกจะหายไป",
+      "มีการปรับแต่งแผนที่ 3D หรือเส้นทางที่กำลังวาดค้างไว้และยังไม่ได้บันทึก หากออกจากหน้านี้การแก้ไขที่ยังไม่บันทึกจะหายไป",
     confirmLabel: "ออกโดยไม่บันทึก",
     cancelLabel: "อยู่ต่อเพื่อบันทึก",
   });
 
   useEffect(() => {
-    if (!is3DSavePendingOrActive) return;
+    if (!hasUnsavedWorkForGuard) return;
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
       e.preventDefault();
       e.returnValue = "";
@@ -700,7 +713,7 @@ export default function AdminMapPage() {
     return () => {
       window.removeEventListener("beforeunload", handleBeforeUnload);
     };
-  }, [is3DSavePendingOrActive]);
+  }, [hasUnsavedWorkForGuard]);
 
   const handleToggleFullscreen = () => {
     window.dispatchEvent(new Event("admin-sidebar-toggle"));
@@ -846,20 +859,24 @@ export default function AdminMapPage() {
     });
   }, []);
 
-  const isSingleNewDraftPoint =
-    draftPathPoints.length === 1 &&
-    !(draftPathPoints[0].nodeId && draftPathPoints[0].nodeId > 0);
-  const canSaveDraftPath =
-    draftPathPoints.length >= 2 || isSingleNewDraftPoint;
-
-  const handleSaveDraftPath = async () => {
+  const handleSaveDraftPath = async (options?: {
+    suppressSuccessToast?: boolean;
+    suppressErrorToast?: boolean;
+  }): Promise<{
+    ok: boolean;
+    kind?: "point" | "path";
+    edgeCount?: number;
+    errorMessage?: string;
+  }> => {
     if (!canSaveDraftPath) {
-      if (draftPathPoints.length === 1) {
-        showToast("error", "จุดนี้มีอยู่แล้ว กรุณาคลิกจุดที่ 2 เพื่อเชื่อมเส้นทาง");
-      } else {
-        showToast("error", "คลิกวางอย่างน้อย 1 จุดใหม่ หรือ 2 จุดเพื่อสร้างเส้นทาง");
+      const msg =
+        draftPathPoints.length === 1
+          ? "จุดนี้มีอยู่แล้ว กรุณาคลิกจุดที่ 2 เพื่อเชื่อมเส้นทาง"
+          : "คลิกวางอย่างน้อย 1 จุดใหม่ หรือ 2 จุดเพื่อสร้างเส้นทาง";
+      if (!options?.suppressErrorToast) {
+        showToast("error", msg);
       }
-      return;
+      return { ok: false, errorMessage: msg };
     }
     setIsSavingDraftPath(true);
     try {
@@ -900,8 +917,10 @@ export default function AdminMapPage() {
         if (activeVersionId) {
           await loadVersionData(activeVersionId);
         }
-        showToast("success", "บันทึกจุดใหม่แล้ว (1 จุด)");
-        return;
+        if (!options?.suppressSuccessToast) {
+          showToast("success", "บันทึกจุดใหม่แล้ว (1 จุด)");
+        }
+        return { ok: true, kind: "point", edgeCount: 0 };
       }
       const resolvedNodeIds: number[] = [];
       const createdNodeIds: number[] = [];
@@ -974,9 +993,16 @@ export default function AdminMapPage() {
       if (activeVersionId) {
         await loadVersionData(activeVersionId);
       }
-      showToast("success", `บันทึกเส้นทางแล้ว (${createdEdgeIds.length} ช่วง)`);
+      if (!options?.suppressSuccessToast) {
+        showToast("success", `บันทึกเส้นทางแล้ว (${createdEdgeIds.length} ช่วง)`);
+      }
+      return { ok: true, kind: "path", edgeCount: createdEdgeIds.length };
     } catch (err) {
-      showToast("error", extractApiError(err, "บันทึกเส้นทางไม่สำเร็จ"));
+      const errorMessage = extractApiError(err, "บันทึกเส้นทางไม่สำเร็จ");
+      if (!options?.suppressErrorToast) {
+        showToast("error", errorMessage);
+      }
+      return { ok: false, errorMessage };
     } finally {
       setIsSavingDraftPath(false);
     }
@@ -2023,9 +2049,15 @@ export default function AdminMapPage() {
   }, [selected3D, selected3DIsCustom, pushUndoSnapshot, showToast, confirm]);
 
   const handleSave3DOverrides = useCallback(
-    async (options?: { silent?: boolean }) => {
-      if (isReadOnly) return;
+    async (options?: {
+      silent?: boolean;
+      suppressSuccessToast?: boolean;
+      suppressErrorToast?: boolean;
+    }): Promise<{ ok: boolean; errorMessage?: string }> => {
+      if (isReadOnly) return { ok: false };
       const silent = Boolean(options?.silent);
+      const suppressSuccessToast = Boolean(options?.suppressSuccessToast);
+      const suppressErrorToast = Boolean(options?.suppressErrorToast);
       const seq = ++saveSeqRef.current;
       const payload = overrides3DRef.current;
       setIsSaving3D(true);
@@ -2101,20 +2133,25 @@ export default function AdminMapPage() {
             ]);
             setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
             setEdges(Array.isArray(edgesRes.data) ? edgesRes.data : []);
-            showToast(
-              "success",
-              "บันทึกโมเดล 3D และข้อมูลอาคารเรียบร้อยแล้ว"
-            );
+            if (!suppressSuccessToast) {
+              showToast(
+                "success",
+                "บันทึกโมเดล 3D และข้อมูลอาคารเรียบร้อยแล้ว"
+              );
+            }
           } catch (refreshErr) {
-            showToast(
-              "error",
-              `บันทึกโมเดล 3D แล้ว แต่โหลดข้อมูลอาคารล่าสุดไม่สำเร็จ: ${extractApiError(
-                refreshErr,
-                "กรุณารีเฟรชหน้าเพื่อดูข้อมูลล่าสุด"
-              )}`
-            );
+            if (!suppressErrorToast) {
+              showToast(
+                "error",
+                `บันทึกโมเดล 3D แล้ว แต่โหลดข้อมูลอาคารล่าสุดไม่สำเร็จ: ${extractApiError(
+                  refreshErr,
+                  "กรุณารีเฟรชหน้าเพื่อดูข้อมูลล่าสุด"
+                )}`
+              );
+            }
           }
         }
+        return { ok: true };
       } catch (err) {
         const status = (err as { response?: { status?: number } })?.response
           ?.status;
@@ -2122,7 +2159,10 @@ export default function AdminMapPage() {
         if (status === 409) {
           setMap3DConflictMessage(message);
         }
-        showToast("error", message);
+        if (!suppressErrorToast) {
+          showToast("error", message);
+        }
+        return { ok: false, errorMessage: message };
       } finally {
         if (seq === saveSeqRef.current) {
           setIsSaving3D(false);
@@ -2131,6 +2171,96 @@ export default function AdminMapPage() {
     },
     [activeVersionId, isReadOnly, showToast]
   );
+
+  const handleSaveAllPending = async () => {
+    if (
+      isReadOnly ||
+      isSavingAllPendingRef.current ||
+      isSaving3D ||
+      isSavingDraftPath
+    ) {
+      return;
+    }
+
+    const shouldSave3D = hasUnsaved3D;
+    const shouldSavePath = canSaveDraftPath;
+    if (!shouldSave3D && !shouldSavePath) return;
+
+    isSavingAllPendingRef.current = true;
+    setIsSavingAllPending(true);
+    try {
+      if (shouldSave3D && shouldSavePath) {
+        const res3D = await handleSave3DOverrides({
+          silent: false,
+          suppressSuccessToast: true,
+          suppressErrorToast: true,
+        });
+        const pathRes = await handleSaveDraftPath({
+          suppressSuccessToast: true,
+          suppressErrorToast: true,
+        });
+
+        if (res3D.ok && pathRes.ok) {
+          showToast(
+            "success",
+            pathRes.kind === "point"
+              ? "บันทึกงาน 3D และจุดใหม่แล้ว"
+              : "บันทึกงาน 3D และเส้นทางแล้ว"
+          );
+        } else if (res3D.ok && !pathRes.ok) {
+          showToast(
+            "error",
+            `บันทึกงาน 3D แล้ว แต่บันทึกเส้นทางไม่สำเร็จ: ${pathRes.errorMessage || "กรุณาลองใหม่อีกครั้ง"}`
+          );
+        } else if (!res3D.ok && pathRes.ok) {
+          showToast(
+            "error",
+            `บันทึกเส้นทางแล้ว แต่บันทึกงาน 3D ไม่สำเร็จ: ${res3D.errorMessage || "กรุณาลองใหม่อีกครั้ง"}`
+          );
+        } else {
+          showToast(
+            "error",
+            `บันทึกงาน 3D และเส้นทางไม่สำเร็จ: ${res3D.errorMessage || pathRes.errorMessage || "กรุณาลองใหม่อีกครั้ง"}`
+          );
+        }
+        return;
+      }
+
+      if (shouldSave3D) {
+        const res3D = await handleSave3DOverrides({
+          silent: false,
+          suppressSuccessToast: true,
+          suppressErrorToast: true,
+        });
+        if (res3D.ok) {
+          showToast("success", "บันทึกงาน 3D แล้ว");
+        } else {
+          showToast("error", res3D.errorMessage || "ไม่สามารถบันทึกโมเดล 3D ได้");
+        }
+        return;
+      }
+
+      if (shouldSavePath) {
+        const pathRes = await handleSaveDraftPath({
+          suppressSuccessToast: true,
+          suppressErrorToast: true,
+        });
+        if (pathRes.ok) {
+          showToast(
+            "success",
+            pathRes.kind === "point"
+              ? "บันทึกจุดใหม่แล้ว (1 จุด)"
+              : "บันทึกเส้นทางแล้ว"
+          );
+        } else {
+          showToast("error", pathRes.errorMessage || "บันทึกเส้นทางไม่สำเร็จ");
+        }
+      }
+    } finally {
+      isSavingAllPendingRef.current = false;
+      setIsSavingAllPending(false);
+    }
+  };
 
   // Revert all unsaved 3D edits back to the last server-saved snapshot
   const handleRevert3DToLastSaved = useCallback(async () => {
@@ -3160,6 +3290,9 @@ export default function AdminMapPage() {
     handleDeleteSelectedWalkway,
     requestDeleteTarget,
     handleSave3DOverrides,
+    handleSaveAllPending,
+    hasAnyPendingSave,
+    isSavingAnyPending,
     handleGlobalUndo,
     handleRedo3D,
     handleDuplicateSelected3D,
@@ -3201,6 +3334,9 @@ export default function AdminMapPage() {
     handleDeleteSelectedWalkway,
     requestDeleteTarget,
     handleSave3DOverrides,
+    handleSaveAllPending,
+    hasAnyPendingSave,
+    isSavingAnyPending,
     handleGlobalUndo,
     handleRedo3D,
     handleDuplicateSelected3D,
@@ -3237,8 +3373,8 @@ export default function AdminMapPage() {
       // Ctrl/Cmd + S (e.code === 'KeyS') works in Thai & English even inside inputs! (Draft only)
       if (hasCtrl && e.code === "KeyS") {
         e.preventDefault();
-        if (!s.isReadOnly) {
-          void s.handleSave3DOverrides({ silent: false });
+        if (!s.isReadOnly && s.hasAnyPendingSave && !s.isSavingAnyPending) {
+          void s.handleSaveAllPending();
         }
         return;
       }
@@ -3380,7 +3516,8 @@ export default function AdminMapPage() {
           !s.nodeModal &&
           !s.edgeModal &&
           s.canSaveDraftPath &&
-          !s.isSavingDraftPath
+          !s.isSavingDraftPath &&
+          !s.isSavingAnyPending
         ) {
           e.preventDefault();
           void s.handleSaveDraftPath();
@@ -3998,6 +4135,8 @@ export default function AdminMapPage() {
             graphHealthIssueCount={graphHealthIssueCount}
             hasUnsaved3D={hasUnsaved3D}
             isSaving3D={isSaving3D}
+            hasAnyPendingSave={hasAnyPendingSave}
+            isSavingAnyPending={isSavingAnyPending}
             onSwitchVersion={(id) => void handleSwitchVersion(id)}
             onOpenCloneModal={handleOpenCloneModal}
             onOpenEditVersionModal={() => {
@@ -4011,7 +4150,7 @@ export default function AdminMapPage() {
             }}
             onOpenGraphHealth={() => setGraphHealthOpen(true)}
             onPublishVersion={(v) => void handlePublishVersion(v)}
-            onSave3D={() => void handleSave3DOverrides({ silent: false })}
+            onSaveAllPending={() => void handleSaveAllPending()}
             onRevert3D={handleRevert3DToLastSaved}
             mode={mode}
             isDrawingWalkway={isDrawingWalkway}
@@ -7084,7 +7223,7 @@ export default function AdminMapPage() {
                     จัดการงาน
                   </p>
                   {[
-                    ["Ctrl + S", "บันทึก 3D ทันที"],
+                    ["Ctrl + S", "บันทึกงาน 3D และเส้นที่วาดค้างไว้"],
                     ["Ctrl + Z", "เลิกทำ (Undo)"],
                     ["Ctrl + Y", "ทำซ้ำ (Redo)"],
                     ["Ctrl + D", "คัดลอกบล็อก 3D ที่เลือก"],

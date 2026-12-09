@@ -708,14 +708,12 @@ export default function SurveyLive3DMap({
 
   const handleToggleTilt = () => {
     const map = mapRef.current;
-    setIsTilted((prev) => {
-      const next = !prev;
-      map?.easeTo({
-        pitch: next ? DEFAULT_3D_PITCH : 0,
-        bearing: next ? DEFAULT_3D_BEARING : 0,
-        duration: 400,
-      });
-      return next;
+    const next = !isTilted;
+    setIsTilted(next);
+    map?.easeTo({
+      pitch: next ? DEFAULT_3D_PITCH : 0,
+      bearing: next ? DEFAULT_3D_BEARING : 0,
+      duration: 400,
     });
   };
 

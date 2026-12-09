@@ -540,7 +540,7 @@ func GetRoute(c *gin.Context) {
 			var nearestResult *gorm.DB
 			if len(connectedNodeIDs) > 0 {
 				nearestResult = config.DB.Raw(`
-					SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
+					SELECT id, version_id, name, is_building, is_active, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
 					FROM map_nodes
 					WHERE version_id = ? AND id IN ?
 					ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
@@ -548,7 +548,7 @@ func GetRoute(c *gin.Context) {
 				`, versionID, connectedNodeIDs, lng, lat).Scan(&startNode)
 			} else {
 				nearestResult = config.DB.Raw(`
-					SELECT id, version_id, name, is_building, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
+					SELECT id, version_id, name, is_building, is_active, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
 					FROM map_nodes
 					WHERE version_id = ?
 					ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)

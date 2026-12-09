@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -13,6 +14,96 @@ import (
 	"hospital-nav-backend/config"
 	"hospital-nav-backend/models"
 )
+
+// PublicWalkwayEdge is a lightweight read-only representation of an active routing edge
+// for rendering the ground-level hospital walkway/road network on the public map.
+type PublicWalkwayEdge struct {
+	ID   uint       `json:"id"`
+	From [2]float64 `json:"from"`
+	To   [2]float64 `json:"to"`
+}
+
+func isValidWalkwayCoord(lat, lng float64) bool {
+	if math.IsNaN(lat) || math.IsInf(lat, 0) || math.IsNaN(lng) || math.IsInf(lng, 0) {
+		return false
+	}
+	if lat < -90 || lat > 90 || lng < -180 || lng > 180 {
+		return false
+	}
+	if lat == 0 && lng == 0 {
+		return false
+	}
+	return true
+}
+
+// buildPublicWalkwayEdges filters map_edges to valid, active routing edges connecting
+// existing nodes within the same version (excluding deleted/orphaned edges and disabled
+// buildings/dead-end spurs, without synthesizing any virtual building-center connectors).
+func buildPublicWalkwayEdges(allEdges []models.MapEdge, allNodes []models.MapNode) []PublicWalkwayEdge {
+	nodeByID := make(map[uint]models.MapNode, len(allNodes))
+	for _, n := range allNodes {
+		nodeByID[n.ID] = n
+	}
+
+	effectiveEdges, _ := filterEffectiveActiveEdges(allEdges, allNodes)
+	result := make([]PublicWalkwayEdge, 0, len(effectiveEdges))
+	for _, e := range effectiveEdges {
+		if e.FromNode == e.ToNode {
+			continue
+		}
+		fromNode, okFrom := nodeByID[e.FromNode]
+		toNode, okTo := nodeByID[e.ToNode]
+		if !okFrom || !okTo {
+			continue
+		}
+		if !isValidWalkwayCoord(fromNode.Lat, fromNode.Lng) || !isValidWalkwayCoord(toNode.Lat, toNode.Lng) {
+			continue
+		}
+		result = append(result, PublicWalkwayEdge{
+			ID:   e.ID,
+			From: [2]float64{fromNode.Lat, fromNode.Lng},
+			To:   [2]float64{toNode.Lat, toNode.Lng},
+		})
+	}
+	return result
+}
+
+// GetPublicWalkways returns lightweight active walkway/road routing edges for the public map.
+// Scoped to the Live version for public callers, or the previewed version for authenticated admins.
+func GetPublicWalkways(c *gin.Context) {
+	versionID, err := ResolveRequestedVersionID(c, "preview_version_id", "version_id")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	var allNodes []models.MapNode
+	if err := config.DB.
+		Select("id, version_id, is_building, is_active, node_type, building_node_id, lat, lng").
+		Where("version_id = ?", versionID).
+		Find(&allNodes).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "Failed to fetch walkway nodes",
+		})
+		return
+	}
+
+	var allEdges []models.MapEdge
+	if err := config.DB.
+		Select("id, version_id, from_node, to_node, is_active").
+		Where("version_id = ? AND is_active = ?", versionID, true).
+		Order("id ASC").
+		Find(&allEdges).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "Failed to fetch walkway edges",
+		})
+		return
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"edges": buildPublicWalkwayEdges(allEdges, allNodes),
+	})
+}
 
 type createEdgeRequest struct {
 	FromNode             uint   `json:"from_node" binding:"required"`

@@ -48,6 +48,7 @@ interface ActiveNavigationOverlayProps {
   offPathDistanceM?: number;
   isRouteLocked?: boolean;
   isAutoRerouting: boolean;
+  autoRerouteError?: string | null;
   showWeakSignalPill?: boolean;
   showLowAccuracyStartGuard?: boolean;
   gpsAccuracyMeters?: number | null;
@@ -172,6 +173,7 @@ function ActiveNavigationOverlay({
   offPathDistanceM = 0,
   isRouteLocked = false,
   isAutoRerouting,
+  autoRerouteError = null,
   showWeakSignalPill = false,
   showLowAccuracyStartGuard = false,
   gpsAccuracyMeters = null,
@@ -504,6 +506,15 @@ function ActiveNavigationOverlay({
                     <span className="truncate">
                       {t("กำลังคำนวณเส้นทางใหม่...", "Recalculating route...")}
                     </span>
+                  </div>
+                ) : autoRerouteError ? (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="bg-amber-950/90 px-3.5 py-1.5 text-xs font-medium text-amber-100 flex items-center gap-2 border-t border-amber-400/25"
+                  >
+                    <WifiOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                    <span className="truncate">{autoRerouteError}</span>
                   </div>
                 ) : !hasArrived && !isSimulatingWalk && !isRouteLocked && offPathDistanceM >= 8 ? (
                   <div className="bg-[#094D47] px-3.5 py-1.5 text-xs font-medium text-teal-50 flex items-center gap-2 border-t border-white/10">

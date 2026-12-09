@@ -49,12 +49,14 @@ export interface MapEditorToolbarProps {
   graphHealthIssueCount: number;
   hasUnsaved3D: boolean;
   isSaving3D: boolean;
+  hasAnyPendingSave: boolean;
+  isSavingAnyPending: boolean;
   onSwitchVersion: (versionId: number) => void;
   onOpenCloneModal: () => void;
   onOpenEditVersionModal: () => void;
   onOpenGraphHealth: () => void;
   onPublishVersion: (version: MapVersion) => void;
-  onSave3D: () => void;
+  onSaveAllPending: () => void;
   onRevert3D: () => void;
 
   // Mode & tool states
@@ -158,12 +160,14 @@ export default function MapEditorToolbar({
   graphHealthIssueCount,
   hasUnsaved3D,
   isSaving3D,
+  hasAnyPendingSave,
+  isSavingAnyPending,
   onSwitchVersion,
   onOpenCloneModal,
   onOpenEditVersionModal,
   onOpenGraphHealth,
   onPublishVersion,
-  onSave3D,
+  onSaveAllPending,
   onRevert3D,
   mode,
   isDrawingWalkway,
@@ -230,6 +234,25 @@ export default function MapEditorToolbar({
     () => nodes.filter((n) => n.is_building),
     [nodes]
   );
+
+  const isSavingTop = isSavingAnyPending || isSaving3D;
+
+  const saveButtonTooltip = (() => {
+    if (!hasAnyPendingSave) {
+      return "ตึกและเส้นทางที่แก้ไขจะบันทึกลงฉบับร่างอัตโนมัติ • กด Ctrl+S เพื่อบันทึกงาน 3D และเส้นที่กำลังวาดค้างไว้";
+    }
+    if (hasUnsaved3D && canSaveDraftPath) {
+      return isSingleNewDraftPoint
+        ? "บันทึกงาน 3D และจุดที่วางค้างไว้ (Ctrl+S)"
+        : "บันทึกงาน 3D และเส้นทางที่วาดค้างไว้ (Ctrl+S)";
+    }
+    if (hasUnsaved3D) {
+      return "บันทึกงาน 3D ที่แก้ไขค้างไว้ (Ctrl+S)";
+    }
+    return isSingleNewDraftPoint
+      ? "บันทึกจุดที่วางค้างไว้ (Ctrl+S)"
+      : "บันทึกเส้นทางที่วาดค้างไว้ (Ctrl+S)";
+  })();
 
   const handleSelectPrimaryMode = (next: PrimaryEditorMode) => {
     if (next === "place_building") {
@@ -383,28 +406,24 @@ export default function MapEditorToolbar({
               <>
                 <button
                   type="button"
-                  onClick={onSave3D}
-                  disabled={isSaving3D || !hasUnsaved3D}
-                  title={
-                    hasUnsaved3D
-                      ? "มีการแก้ไขที่ยังไม่บันทึก — คลิกเพื่อบันทึกทันที (Ctrl+S)"
-                      : "บันทึกข้อมูลล่าสุดเรียบร้อยแล้ว"
-                  }
-                  aria-label="บันทึกแผนที่ 3D"
+                  onClick={onSaveAllPending}
+                  disabled={isSavingTop || !hasAnyPendingSave}
+                  title={saveButtonTooltip}
+                  aria-label="บันทึกการแก้ไขที่ค้างไว้"
                   className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all ${
-                    isSaving3D
+                    isSavingTop
                       ? "bg-sky-600 border-sky-600 text-white shadow-xs cursor-wait"
-                      : hasUnsaved3D
-                        ? "bg-teal-600 hover:bg-teal-700 border-teal-700 text-white shadow-sm ring-2 ring-teal-500/25 cursor-pointer"
+                      : hasAnyPendingSave
+                        ? "bg-emerald-600 hover:bg-emerald-700 border-emerald-700 text-white shadow-sm ring-2 ring-emerald-500/25 cursor-pointer"
                         : "bg-slate-50 border-slate-200 text-slate-400 cursor-default"
                   }`}
                 >
-                  {isSaving3D ? (
+                  {isSavingTop ? (
                     <>
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                       <span className="hidden sm:inline">บันทึก...</span>
                     </>
-                  ) : hasUnsaved3D ? (
+                  ) : hasAnyPendingSave ? (
                     <>
                       <span className="w-2 h-2 rounded-full bg-amber-300 shrink-0" />
                       <Save className="w-3.5 h-3.5 shrink-0" />
@@ -420,7 +439,7 @@ export default function MapEditorToolbar({
                   )}
                 </button>
 
-                {hasUnsaved3D && !isSaving3D && (
+                {hasUnsaved3D && !isSavingTop && (
                   <button
                     type="button"
                     onClick={onRevert3D}
@@ -835,7 +854,7 @@ export default function MapEditorToolbar({
                 </button>
                 <button
                   type="button"
-                  disabled={!canSaveDraftPath || isSavingDraftPath}
+                  disabled={!canSaveDraftPath || isSavingDraftPath || isSavingTop}
                   onClick={onSaveDraftPath}
                   className="h-8 px-3 rounded-lg bg-blue-600 hover:bg-blue-700 disabled:opacity-45 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >

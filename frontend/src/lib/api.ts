@@ -174,6 +174,16 @@ export interface MapEdge {
   closure_reason?: string;
 }
 
+export interface PublicWalkwayEdge {
+  id: number;
+  from: [number, number]; // [lat, lng]
+  to: [number, number]; // [lat, lng]
+}
+
+export interface PublicWalkwaysResponse {
+  edges: PublicWalkwayEdge[];
+}
+
 export interface SurveyTrack {
   id: number;
   name: string;
@@ -328,4 +338,25 @@ export function extractApiError(
     }
   }
   return fallback;
+}
+
+export async function fetchPublicWalkways(
+  previewVersionId?: number | null
+): Promise<PublicWalkwayEdge[]> {
+  try {
+    const params: Record<string, number> = {};
+    if (
+      typeof previewVersionId === "number" &&
+      Number.isInteger(previewVersionId) &&
+      previewVersionId > 0
+    ) {
+      params.preview_version_id = previewVersionId;
+    }
+    const res = await api.get<PublicWalkwaysResponse>("/api/walkways", {
+      params: Object.keys(params).length > 0 ? params : undefined,
+    });
+    return Array.isArray(res.data?.edges) ? res.data.edges : [];
+  } catch {
+    return [];
+  }
 }

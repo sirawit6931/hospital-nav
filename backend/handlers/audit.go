@@ -224,18 +224,18 @@ func RollbackAuditLog(c *gin.Context) {
 
 	isCreate := strings.HasSuffix(logRow.ActionType, "_create")
 	isDelete := strings.HasSuffix(logRow.ActionType, "_delete")
+	var deletedNodeForPostCleanup *models.MapNode
 
 	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
 		switch logRow.EntityType {
 		case "node":
 			if isCreate {
-				if err := tx.Where("from_node = ? OR to_node = ?", logRow.EntityID, logRow.EntityID).Delete(&models.MapEdge{}).Error; err != nil {
-					return err
+				var existingNode models.MapNode
+				if err := tx.First(&existingNode, logRow.EntityID).Error; err == nil {
+					nodeCopy := existingNode
+					deletedNodeForPostCleanup = &nodeCopy
 				}
-				if err := tx.Where("node_id = ?", logRow.EntityID).Delete(&models.Department{}).Error; err != nil {
-					return err
-				}
-				if err := tx.Model(&models.ServicePoint{}).Where("node_id = ?", logRow.EntityID).Update("node_id", nil).Error; err != nil {
+				if err := cleanupNodeReferencesTx(tx, logRow.EntityID); err != nil {
 					return err
 				}
 				if err := tx.Delete(&models.MapNode{}, logRow.EntityID).Error; err != nil {
@@ -513,6 +513,10 @@ func RollbackAuditLog(c *gin.Context) {
 	if txErr != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": txErr.Error()})
 		return
+	}
+
+	if deletedNodeForPostCleanup != nil {
+		cleanupNodePostDelete(*deletedNodeForPostCleanup)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
