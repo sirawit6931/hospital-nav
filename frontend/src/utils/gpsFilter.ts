@@ -1,4 +1,4 @@
-import { calculateDistanceMeters } from "../lib/hospital";
+import { calculateBearing, calculateDistanceMeters } from "../lib/hospital";
 import {
   computeCumulativeDistances,
   projectPointOntoPolyline,
@@ -162,6 +162,25 @@ export const PROGRESS_BACKWARD_MIN_DELTA_M = 12;
 /** Consecutive reliable backward fixes required before allowing s to decrease. */
 export const PROGRESS_BACKWARD_CONFIRM_COUNT = 3;
 
+// =============================================================================
+// Assisted 1D PDR (Pedestrian Dead Reckoning) Fusion Guardrails
+// =============================================================================
+
+/** Default 1D route advance per confirmed PDR step (meters). */
+export const PDR_STEP_LENGTH_M = 0.65;
+
+/** Hard cap on unverified cumulative PDR advance without a fresh plausible GPS update (meters). */
+export const PDR_MAX_UNVERIFIED_ADVANCE_M = 15.0;
+
+/** Sharp turn angle threshold (deg) that PDR must never step past blindly. */
+export const PDR_TURN_ANGLE_DEG = 35;
+
+/** Safety stop buffer before an upcoming sharp turn (meters). */
+export const PDR_TURN_BUFFER_M = 1.5;
+
+/** Soft re-anchor blend factor when good outdoor GPS returns after PDR steps. */
+export const PDR_REANCHOR_ALPHA = 0.35;
+
 export type GpsSignalTier = "good" | "medium" | "weak";
 
 export type RouteLockState = "OFF_PATH" | "ON_PATH_LOCKED";
@@ -224,11 +243,27 @@ export interface GpsFilterResult {
   timestamp: number;
 }
 
+export interface PdrStepResult {
+  accepted: boolean;
+  lockedProgressS: number;
+  displayCoords: [number, number];
+  segmentBearingDeg: number;
+  estimatedSpeedMps: number;
+  pdrUnverifiedAdvanceM: number;
+  pdrOffsetM: number;
+  cappedByTurn: boolean;
+  cappedByMaxDistance: boolean;
+}
+
 export interface HospitalGpsFilter {
   process: (
     reading: GpsReadingInput,
     options?: GpsFilterProcessOptions
   ) => GpsFilterResult;
+  /** Advances 1D progress along the locked route polyline by one confirmed PDR step (strictly assistive). */
+  applyPdrStep: (stepLengthM?: number, timestamp?: number) => PdrStepResult | null;
+  /** Returns current PDR unverified advance and offset diagnostics for ?debugGps=1. */
+  getPdrDiagnostics: () => { unverifiedAdvanceM: number; offsetM: number };
   /** Resets EMA, anti-teleport, route-lock progress, and hysteresis state. */
   reset: (seedCoord?: [number, number] | null) => void;
   /** Clears route-specific lock, progress s, & reroute hysteresis when a new route is loaded. */
@@ -351,9 +386,15 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   let hasEvaluatedRouteStart = false;
   let startedOffPathConfident = false;
 
-  // Cached cumulative distances for the active route polyline reference
+  // Cached cumulative distances & sharp turn positions for the active route polyline reference
   let cachedRouteRef: [number, number][] | null = null;
   let cachedRouteCum: number[] = [];
+  let cachedTurnDistancesM: number[] = [];
+
+  // Assisted 1D PDR fusion state (strictly assistive; 0 when no PDR steps applied)
+  let pdrUnverifiedAdvanceM = 0;
+  let pdrOffsetM = 0;
+  let lastPdrStepAtMs = 0;
 
   // Auto-reroute hysteresis state
   let offRouteCount = 0;
@@ -366,6 +407,26 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     }
     cachedRouteRef = routePath;
     cachedRouteCum = computeCumulativeDistances(routePath);
+    const turns: number[] = [];
+    let prevBearing: number | null = null;
+    for (let i = 0; i < routePath.length - 1; i++) {
+      const segLen = cachedRouteCum[i + 1] - cachedRouteCum[i];
+      if (segLen < 1.5) continue;
+      const bearing = calculateBearing(
+        routePath[i][0],
+        routePath[i][1],
+        routePath[i + 1][0],
+        routePath[i + 1][1]
+      );
+      if (prevBearing !== null) {
+        const turnDiff = Math.abs(((bearing - prevBearing + 540) % 360) - 180);
+        if (turnDiff >= PDR_TURN_ANGLE_DEG) {
+          turns.push(cachedRouteCum[i]);
+        }
+      }
+      prevBearing = bearing;
+    }
+    cachedTurnDistancesM = turns;
     return cachedRouteCum;
   };
 
@@ -385,6 +446,9 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     backwardConfidentCount = 0;
     hasEvaluatedRouteStart = false;
     startedOffPathConfident = false;
+    pdrUnverifiedAdvanceM = 0;
+    pdrOffsetM = 0;
+    lastPdrStepAtMs = 0;
   };
 
   const reset = (seedCoord?: [number, number] | null) => {
@@ -414,6 +478,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     clearRerouteHysteresis();
     cachedRouteRef = null;
     cachedRouteCum = [];
+    cachedTurnDistancesM = [];
   };
 
   const markSignalStale = () => {
@@ -437,6 +502,109 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   };
 
   const getRouteLockState = (): RouteLockState => routeLockState;
+
+  const getPdrDiagnostics = () => ({
+    unverifiedAdvanceM: pdrUnverifiedAdvanceM,
+    offsetM: pdrOffsetM,
+  });
+
+  const applyPdrStep = (
+    stepLengthM = PDR_STEP_LENGTH_M,
+    timestamp?: number
+  ): PdrStepResult | null => {
+    if (
+      routeLockState !== "ON_PATH_LOCKED" ||
+      currentS === null ||
+      !cachedRouteRef ||
+      cachedRouteRef.length < 2
+    ) {
+      return null;
+    }
+
+    const now =
+      typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0
+        ? timestamp
+        : Date.now();
+    const cum = getRouteCum(cachedRouteRef);
+    const totalLen = cum[cum.length - 1] || 0;
+
+    // Never advance past the next sharp turn (>= 35 deg) or route destination
+    let nextTurnCapS = totalLen;
+    let hasUpcomingTurn = false;
+    for (let i = 0; i < cachedTurnDistancesM.length; i++) {
+      if (cachedTurnDistancesM[i] > currentS + 0.25) {
+        nextTurnCapS = Math.max(
+          currentS,
+          cachedTurnDistancesM[i] - PDR_TURN_BUFFER_M
+        );
+        hasUpcomingTurn = true;
+        break;
+      }
+    }
+
+    const remainingBudgetM = Math.max(
+      0,
+      PDR_MAX_UNVERIFIED_ADVANCE_M - pdrUnverifiedAdvanceM
+    );
+    const requestedStep = Math.max(
+      0,
+      Math.min(1.2, Number.isFinite(stepLengthM) ? stepLengthM : PDR_STEP_LENGTH_M)
+    );
+    const maxAllowedS = Math.min(
+      totalLen,
+      nextTurnCapS,
+      currentS + remainingBudgetM
+    );
+    const effectiveStep = Math.max(
+      0,
+      Math.min(requestedStep, maxAllowedS - currentS)
+    );
+
+    const cappedByMaxDistance =
+      remainingBudgetM <= 0.001 ||
+      (currentS + remainingBudgetM <= Math.min(totalLen, nextTurnCapS) &&
+        effectiveStep < requestedStep - 1e-4);
+    const cappedByTurn =
+      hasUpcomingTurn &&
+      nextTurnCapS < Math.min(totalLen, currentS + remainingBudgetM) &&
+      effectiveStep < requestedStep - 1e-4;
+
+    if (effectiveStep > 0.001) {
+      currentS = Math.min(totalLen, currentS + effectiveStep);
+      pdrUnverifiedAdvanceM += effectiveStep;
+      if (baseS === null) {
+        baseS = Math.max(0, currentS - effectiveStep);
+      }
+      pdrOffsetM = Math.max(0, currentS - baseS);
+
+      const dtSec =
+        lastPdrStepAtMs > 0
+          ? Math.max(0.32, Math.min(1.5, (now - lastPdrStepAtMs) / 1000))
+          : 0.6;
+      const instantSpeed = Math.max(
+        0.5,
+        Math.min(1.8, effectiveStep / dtSec)
+      );
+      estimatedSpeedMps =
+        estimatedSpeedMps === 0
+          ? instantSpeed
+          : estimatedSpeedMps * 0.6 + instantSpeed * 0.4;
+      lastPdrStepAtMs = now;
+    }
+
+    const pose = samplePointAndBearingAtDistance(cachedRouteRef, cum, currentS);
+    return {
+      accepted: effectiveStep > 0.001,
+      lockedProgressS: currentS,
+      displayCoords: pose.point,
+      segmentBearingDeg: pose.bearingDeg,
+      estimatedSpeedMps,
+      pdrUnverifiedAdvanceM,
+      pdrOffsetM,
+      cappedByTurn,
+      cappedByMaxDistance,
+    };
+  };
 
   const shouldLockOnFromOffPath = (
     distToRouteM: number,
@@ -925,8 +1093,45 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         let isStationary = false;
         let isHeld = false;
 
-        // 1) Accuracy-Weighted Outlier Rejection (accuracy > 45m & sudden jump > 18m)
+        // 0) Soft Re-Anchor on Good GPS Recovery after Covered-Walkway PDR Steps
+        // Preserves monotonic hold for small forward overshoots so the arrow never snaps backward,
+        // while smoothly reconciling baseS back toward true outdoor GPS.
         if (
+          pdrOffsetM > 0.01 &&
+          accuracy <= GOOD_ACCURACY_M &&
+          prevOutputS - projectedS <= PDR_MAX_UNVERIFIED_ADVANCE_M
+        ) {
+          pdrUnverifiedAdvanceM = 0;
+          backwardConfidentCount = 0;
+          if (projectedS >= prevOutputS - 0.5) {
+            const catchupDelta = projectedS - prevBaseS;
+            const alpha = computeForwardFast1DAlpha(accuracy);
+            const catchupStep = Math.min(
+              Math.max(0, catchupDelta * alpha),
+              pdrOffsetM + maxForward
+            );
+            nextBaseS = Math.min(totalLen, prevBaseS + catchupStep);
+            nextS = Math.min(totalLen, Math.max(prevOutputS, nextBaseS));
+            pdrOffsetM = Math.max(0, nextS - nextBaseS);
+            isStationary = nextS - prevOutputS < 0.05;
+          } else {
+            // True good GPS is slightly behind PDR-advanced currentS: hold currentS monotonically
+            // and gently re-anchor baseS toward projectedS so continued walking reconnects cleanly.
+            nextBaseS = Math.max(
+              0,
+              Math.min(
+                prevOutputS,
+                prevBaseS + (projectedS - prevBaseS) * PDR_REANCHOR_ALPHA
+              )
+            );
+            nextS = prevOutputS;
+            pdrOffsetM = Math.max(0, nextS - nextBaseS);
+            isStationary = true;
+          }
+          lastProgressTimestampMs = now;
+        }
+        // 1) Accuracy-Weighted Outlier Rejection (accuracy > 45m & sudden jump > 18m)
+        else if (
           accuracy > PROGRESS_NOISY_ACC_M &&
           Math.abs(deltaS) > PROGRESS_NOISY_REJECT_JUMP_M
         ) {
@@ -1051,6 +1256,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
         baseS = nextBaseS;
         currentS = nextS;
+        if (!isHeld && accuracy <= MEDIUM_ACCURACY_M) {
+          pdrUnverifiedAdvanceM = 0;
+          pdrOffsetM = Math.max(0, currentS - baseS);
+        }
         const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
 
         // Keep smoothedCoords gently updated when signal is good/medium (for non-locked transitions)
@@ -1390,6 +1599,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
   return {
     process,
+    applyPdrStep,
+    getPdrDiagnostics,
     reset,
     notifyRouteChanged,
     markSignalStale,
