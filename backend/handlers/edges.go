@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 
 	"hospital-nav-backend/config"
 	"hospital-nav-backend/models"
@@ -505,4 +506,237 @@ func DeleteEdge(c *gin.Context) {
 		"message": "Edge deleted successfully",
 		"id":      id,
 	})
+}
+
+type splitEdgeRequest struct {
+	Lat *float64 `json:"lat" binding:"required"`
+	Lng *float64 `json:"lng" binding:"required"`
+}
+
+type splitEdgeResponse struct {
+	DeletedEdgeID uint             `json:"deleted_edge_id"`
+	Node          models.MapNode   `json:"node"`
+	Edges         []models.MapEdge `json:"edges"`
+}
+
+type splitEdgeMetadata struct {
+	VersionID            uint
+	Instruction          string
+	IsWheelchairFriendly bool
+	IsActive             bool
+	IsCovered            bool
+	IsIndoorPassthrough  bool
+	ClosureReason        string
+}
+
+func copySplitEdgeMetadata(src models.MapEdge) splitEdgeMetadata {
+	return splitEdgeMetadata{
+		VersionID:            src.VersionID,
+		Instruction:          strings.TrimSpace(src.Instruction),
+		IsWheelchairFriendly: src.IsWheelchairFriendly,
+		IsActive:             src.IsActive,
+		IsCovered:            src.IsCovered,
+		IsIndoorPassthrough:  src.IsIndoorPassthrough,
+		ClosureReason:        strings.TrimSpace(src.ClosureReason),
+	}
+}
+
+// projectPointOntoSegment projects (lat, lng) onto the line segment A(aLat, aLng) -> B(bLat, bLng),
+// clamping the interpolation parameter t to [0.02, 0.98] so the split node never collapses onto an endpoint.
+func projectPointOntoSegment(lat, lng, aLat, aLng, bLat, bLng float64) (float64, float64) {
+	midLat := (aLat + bLat) / 2.0
+	cosLat := math.Cos(midLat * math.Pi / 180.0)
+	if math.Abs(cosLat) < 1e-6 {
+		cosLat = 1.0
+	}
+
+	dx := (bLng - aLng) * cosLat
+	dy := bLat - aLat
+	lenSq := dx*dx + dy*dy
+	if lenSq <= 1e-18 {
+		return midLat, (aLng + bLng) / 2.0
+	}
+
+	px := (lng - aLng) * cosLat
+	py := lat - aLat
+	t := (px*dx + py*dy) / lenSq
+	if t < 0.02 {
+		t = 0.02
+	} else if t > 0.98 {
+		t = 0.98
+	}
+
+	projLat := aLat + t*(bLat-aLat)
+	projLng := aLng + t*(bLng-aLng)
+	return math.Round(projLat*1e7) / 1e7, math.Round(projLng*1e7) / 1e7
+}
+
+// SplitEdge atomically inserts a new blue waypoint node (junction) projected onto an existing edge
+// and splits edge A -- B into A -- NewNode and NewNode -- B within a single transaction,
+// preserving edge metadata and recalculating segment distances & PostGIS LineString geometries.
+func SplitEdge(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "รหัสเส้นทางไม่ถูกต้อง"})
+		return
+	}
+
+	var req splitEdgeRequest
+	if err := c.ShouldBindJSON(&req); err != nil || req.Lat == nil || req.Lng == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "กรุณาระบุพิกัด lat และ lng ที่ต้องการแบ่งเส้นทาง"})
+		return
+	}
+	if !isValidWalkwayCoord(*req.Lat, *req.Lng) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "พิกัดสำหรับแบ่งเส้นทางไม่อยู่ในช่วงที่ถูกต้อง"})
+		return
+	}
+
+	var existing models.MapEdge
+	if err := config.DB.First(&existing, id).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบเส้นทางที่ต้องการแบ่ง"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถโหลดข้อมูลเส้นทางได้"})
+		return
+	}
+	if rejectIfVersionLive(c, existing.VersionID) {
+		return
+	}
+
+	var fromNode, toNode models.MapNode
+	if err := config.DB.Select("id, version_id, lat, lng").
+		Where("id = ? AND version_id = ?", existing.FromNode, existing.VersionID).
+		First(&fromNode).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบจุดเริ่มต้นของเส้นทางนี้ในเวอร์ชันปัจจุบัน"})
+		return
+	}
+	if err := config.DB.Select("id, version_id, lat, lng").
+		Where("id = ? AND version_id = ?", existing.ToNode, existing.VersionID).
+		First(&toNode).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบจุดปลายทางของเส้นทางนี้ในเวอร์ชันปัจจุบัน"})
+		return
+	}
+
+	projLat, projLng := projectPointOntoSegment(*req.Lat, *req.Lng, fromNode.Lat, fromNode.Lng, toNode.Lat, toNode.Lng)
+	meta := copySplitEdgeMetadata(existing)
+
+	var createdNode models.MapNode
+	var edge1, edge2 models.MapEdge
+
+	err = config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Raw(`
+			INSERT INTO map_nodes (
+				version_id, name, name_en, is_building, is_active, node_type, floor,
+				building_node_id, badge_label, floor_range, service_status, status_color,
+				category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom
+			)
+			VALUES (
+				?, '', '', false, true, 'junction', '',
+				NULL, '', '', 'open', '',
+				NULL, '', '', '', '[]'::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326)
+			)
+			RETURNING id, version_id, name, name_en, is_building, is_active, node_type, floor,
+			          building_node_id, badge_label, floor_range, service_status, status_color,
+			          category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+		`,
+			meta.VersionID,
+			projLat,
+			projLng,
+			projLng,
+			projLat,
+		).Scan(&createdNode).Error; err != nil {
+			return err
+		}
+		if createdNode.ID == 0 {
+			return errors.New("failed to insert split waypoint node")
+		}
+
+		insertSplitEdge := func(fromID, toID uint, out *models.MapEdge) error {
+			res := tx.Raw(`
+				INSERT INTO map_edges (
+					version_id, from_node, to_node, distance_m, instruction,
+					is_wheelchair_friendly, is_active, is_covered, is_indoor_passthrough, closure_reason, geom
+				)
+				SELECT
+					a.version_id,
+					a.id,
+					b.id,
+					ST_Distance(a.geom::geography, b.geom::geography),
+					?,
+					?,
+					?,
+					?,
+					?,
+					?,
+					ST_MakeLine(a.geom, b.geom)
+				FROM map_nodes AS a, map_nodes AS b
+				WHERE a.id = ? AND b.id = ? AND a.version_id = b.version_id AND a.version_id = ?
+				RETURNING id, version_id, from_node, to_node, distance_m, instruction,
+				          is_wheelchair_friendly, is_active, is_covered, is_indoor_passthrough, closure_reason
+			`,
+				meta.Instruction,
+				meta.IsWheelchairFriendly,
+				meta.IsActive,
+				meta.IsCovered,
+				meta.IsIndoorPassthrough,
+				meta.ClosureReason,
+				fromID,
+				toID,
+				meta.VersionID,
+			).Scan(out)
+			if res.Error != nil {
+				return res.Error
+			}
+			if res.RowsAffected == 0 {
+				return errors.New("failed to insert split edge segment")
+			}
+			return nil
+		}
+
+		if err := insertSplitEdge(existing.FromNode, createdNode.ID, &edge1); err != nil {
+			return err
+		}
+		if err := insertSplitEdge(createdNode.ID, existing.ToNode, &edge2); err != nil {
+			return err
+		}
+
+		delRes := tx.Where("id = ? AND version_id = ?", existing.ID, meta.VersionID).Delete(&models.MapEdge{})
+		if delRes.Error != nil {
+			return delRes.Error
+		}
+		if delRes.RowsAffected == 0 {
+			return gorm.ErrRecordNotFound
+		}
+
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบเส้นทางที่ต้องการแบ่ง"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถแบ่งเส้นทางได้"})
+		return
+	}
+
+	resp := splitEdgeResponse{
+		DeletedEdgeID: existing.ID,
+		Node:          createdNode,
+		Edges:         []models.MapEdge{edge1, edge2},
+	}
+
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "edge_split",
+		ActionLabel: "อัปเดตแผนที่ 3D",
+		EntityType:  "edge",
+		EntityID:    existing.ID,
+		BadgeText:   "MAP 3D",
+		TargetTitle: fmt.Sprintf("แบ่งเส้นทาง #%d (จุด #%d → #%d)", existing.ID, existing.FromNode, existing.ToNode),
+		Summary:     fmt.Sprintf("แทรกจุดทางเดิน #%d และแบ่งเป็น 2 เส้นทาง (%.0f ม. + %.0f ม.)", createdNode.ID, edge1.DistanceM, edge2.DistanceM),
+		Before:      existing,
+		After:       resp,
+	})
+
+	c.JSON(http.StatusCreated, resp)
 }

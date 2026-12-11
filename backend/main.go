@@ -237,6 +237,7 @@ func main() {
 			// Map Edges
 			admin.GET("/edges", handlers.GetAllEdges)
 			admin.POST("/edges", handlers.CreateEdge)
+			admin.POST("/edges/:id/split", handlers.SplitEdge)
 			admin.PUT("/edges/:id", handlers.UpdateEdge)
 			admin.PATCH("/edges/:id", handlers.ToggleEdgeActive)
 			admin.DELETE("/edges/:id", handlers.DeleteEdge)
