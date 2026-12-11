@@ -18,6 +18,7 @@ import {
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  Settings,
   ShieldAlert,
   X,
 } from "lucide-react";
@@ -75,6 +76,12 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
     label: "ประวัติการแก้ไข",
     shortLabel: "ประวัติ",
     icon: History,
+  },
+  {
+    href: "/admin/system",
+    label: "ตั้งค่าระบบ",
+    shortLabel: "ตั้งค่าระบบ",
+    icon: Settings,
   },
 ];
 

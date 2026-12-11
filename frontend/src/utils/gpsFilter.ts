@@ -3,6 +3,7 @@ import {
   computeCumulativeDistances,
   projectPointOntoPolyline,
   samplePointAndBearingAtDistance,
+  shortestAngleDeltaDeg,
 } from "../lib/navigation";
 
 // =============================================================================
@@ -48,17 +49,17 @@ export function isWithinHospitalBounds(lat: number, lng: number): boolean {
 /** Show gentle manual-start helper chip if starting navigation above this accuracy. */
 export const START_GUARD_ACCURACY_M = 25;
 
-/** Maximum GPS accuracy allowed to evaluate Auto-Reroute (never reroute on noisy signals). */
-export const REROUTE_MAX_ACCURACY_M = 20;
+/** Maximum GPS accuracy allowed to evaluate Auto-Reroute (never reroute on noisy >30m signals). */
+export const REROUTE_MAX_ACCURACY_M = 30;
 
-/** Distance off the active route polyline required before Auto-Reroute hysteresis starts. */
-export const REROUTE_DISTANCE_M = 22;
+/** Distance off the active route polyline required for immediate Auto-Reroute once OFF_PATH. */
+export const REROUTE_DISTANCE_M = 16;
 
 /** Number of consecutive valid off-route readings needed to confirm Auto-Reroute. */
 export const REROUTE_CONFIRM_COUNT = 3;
 
-/** Alternative continuous duration (ms) of valid off-route readings to confirm Auto-Reroute. */
-export const REROUTE_CONFIRM_DURATION_MS = 4000;
+/** Sustained continuous duration (ms) of valid OFF_PATH readings to confirm Auto-Reroute. */
+export const REROUTE_CONFIRM_DURATION_MS = 4500;
 
 /** Minimum cooldown (ms) between consecutive Auto-Reroutes. */
 export const REROUTE_COOLDOWN_MS = 8000;
@@ -109,14 +110,43 @@ export const ROUTE_LOCK_NOISY_ACC_M = 20;
 /** Maximum noisy-corridor lock-on radius: Math.min(28, accuracy * 0.7) (meters). */
 export const ROUTE_LOCK_NOISY_MAX_M = 28;
 
-/** Maximum accuracy allowed to count toward unlocking from ON_PATH_LOCKED -> OFF_PATH (meters). */
+/** Good GPS accuracy ceiling for fast sustained unlock (meters). */
+export const ROUTE_UNLOCK_GOOD_ACC_M = 15;
+
+/** Cross-track distance threshold for good GPS unlock (meters). */
+export const ROUTE_UNLOCK_GOOD_DIST_M = 13;
+
+/** Sustained duration (ms) required for good GPS unlock. */
+export const ROUTE_UNLOCK_GOOD_DURATION_MS = 3000;
+
+/** Minimum readings required for good GPS unlock. */
+export const ROUTE_UNLOCK_GOOD_MIN_READINGS = 3;
+
+/** Moderate GPS accuracy ceiling for sustained same-side unlock (meters). */
+export const ROUTE_UNLOCK_MODERATE_MAX_ACC_M = 30;
+
+/** Minimum cross-track distance threshold for moderate GPS unlock: Math.max(18, accuracy * 0.75). */
+export const ROUTE_UNLOCK_MODERATE_MIN_DIST_M = 18;
+
+/** Accuracy multiplier for moderate GPS unlock threshold. */
+export const ROUTE_UNLOCK_MODERATE_ACC_FACTOR = 0.75;
+
+/** Sustained duration (ms) required for moderate GPS same-side unlock. */
+export const ROUTE_UNLOCK_MODERATE_DURATION_MS = 4500;
+
+/** Minimum readings required for moderate GPS unlock. */
+export const ROUTE_UNLOCK_MODERATE_MIN_READINGS = 3;
+
+/** Distance to route required to re-lock cleanly after unlocking to OFF_PATH (meters). */
+export const ROUTE_RELOCK_DIST_M = 9;
+
+/** Consecutive readings within ROUTE_RELOCK_DIST_M required to re-lock to ON_PATH_LOCKED. */
+export const ROUTE_RELOCK_CONFIRM_COUNT = 2;
+
+/** Legacy alias kept for anti-teleport threshold compatibility. */
 export const ROUTE_UNLOCK_MAX_ACC_M = 18;
-
-/** Perpendicular distance from route required to count toward unlocking (meters). */
-export const ROUTE_UNLOCK_DIST_M = 22;
-
-/** Consecutive confident off-path fixes required to unlock ON_PATH_LOCKED -> OFF_PATH. */
-export const ROUTE_UNLOCK_CONFIRM_COUNT = 3;
+export const ROUTE_UNLOCK_DIST_M = ROUTE_UNLOCK_GOOD_DIST_M;
+export const ROUTE_UNLOCK_CONFIRM_COUNT = ROUTE_UNLOCK_GOOD_MIN_READINGS;
 
 /** Accuracy threshold above which heavy 1D damping & jump rejection activate (meters). */
 export const PROGRESS_NOISY_ACC_M = 45;
@@ -181,6 +211,12 @@ export const PDR_TURN_BUFFER_M = 1.5;
 /** Soft re-anchor blend factor when good outdoor GPS returns after PDR steps. */
 export const PDR_REANCHOR_ALPHA = 0.35;
 
+/** Compass-vs-route angular mismatch (deg) above which 1D PDR pauses forward advancement. */
+export const PDR_HEADING_GATE_ANGLE_DEG = 65;
+
+/** Consecutive misaligned steps required before pausing 1D PDR forward advancement. */
+export const PDR_HEADING_GATE_CONSECUTIVE_STEPS = 2;
+
 export type GpsSignalTier = "good" | "medium" | "weak";
 
 export type RouteLockState = "OFF_PATH" | "ON_PATH_LOCKED";
@@ -208,6 +244,8 @@ export interface GpsFilterProcessOptions {
   isMockGps?: boolean;
   /** Optional nearby Admin walkway edge polylines for non-navigating OFF_PATH gentle snapping. */
   nearbyWalkwaySegments?: [number, number][][] | null;
+  /** Optional live smoothed compass heading (0-360 deg true North) for heading-gated 1D PDR. */
+  compassHeadingDeg?: number | null;
 }
 
 export interface GpsFilterResult {
@@ -239,6 +277,8 @@ export interface GpsFilterResult {
   closestPointOnRoute: [number, number] | null;
   distanceFromRouteMeters: number;
   shouldReroute: boolean;
+  /** True when 1D PDR is currently paused because user is facing > 65 deg off the active route segment. */
+  pdrGatedByHeading: boolean;
   jumpMeters: number;
   timestamp: number;
 }
@@ -253,6 +293,7 @@ export interface PdrStepResult {
   pdrOffsetM: number;
   cappedByTurn: boolean;
   cappedByMaxDistance: boolean;
+  gatedByHeading: boolean;
 }
 
 export interface HospitalGpsFilter {
@@ -261,9 +302,17 @@ export interface HospitalGpsFilter {
     options?: GpsFilterProcessOptions
   ) => GpsFilterResult;
   /** Advances 1D progress along the locked route polyline by one confirmed PDR step (strictly assistive). */
-  applyPdrStep: (stepLengthM?: number, timestamp?: number) => PdrStepResult | null;
-  /** Returns current PDR unverified advance and offset diagnostics for ?debugGps=1. */
-  getPdrDiagnostics: () => { unverifiedAdvanceM: number; offsetM: number };
+  applyPdrStep: (
+    stepLengthM?: number,
+    timestamp?: number,
+    compassHeadingDeg?: number | null
+  ) => PdrStepResult | null;
+  /** Returns current PDR unverified advance, offset, and heading-gate diagnostics for ?debugGps=1. */
+  getPdrDiagnostics: () => {
+    unverifiedAdvanceM: number;
+    offsetM: number;
+    gatedByHeading: boolean;
+  };
   /** Resets EMA, anti-teleport, route-lock progress, and hysteresis state. */
   reset: (seedCoord?: [number, number] | null) => void;
   /** Clears route-specific lock, progress s, & reroute hysteresis when a new route is loaded. */
@@ -381,7 +430,12 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   let estimatedSpeedMps = 0;
   let steadyForwardCount = 0;
   let lastProgressTimestampMs = 0;
-  let unlockConfidentCount = 0;
+  let unlockStreakCount = 0;
+  let unlockSinceMs: number | null = null;
+  let unlockOffSide: -1 | 0 | 1 = 0;
+  let unlockHadModerate = false;
+  let unlockedFromPath = false;
+  let relockConfirmCount = 0;
   let backwardConfidentCount = 0;
   let hasEvaluatedRouteStart = false;
   let startedOffPathConfident = false;
@@ -395,6 +449,9 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   let pdrUnverifiedAdvanceM = 0;
   let pdrOffsetM = 0;
   let lastPdrStepAtMs = 0;
+  let pdrMisalignedSteps = 0;
+  let pdrGatedByHeading = false;
+  let lastKnownCompassHeadingDeg: number | null = null;
 
   // Auto-reroute hysteresis state
   let offRouteCount = 0;
@@ -435,6 +492,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     offRouteSinceMs = null;
   };
 
+  const clearUnlockStreak = () => {
+    unlockStreakCount = 0;
+    unlockSinceMs = null;
+    unlockOffSide = 0;
+    unlockHadModerate = false;
+  };
+
   const clearRouteLockState = () => {
     routeLockState = "OFF_PATH";
     baseS = null;
@@ -442,13 +506,17 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     estimatedSpeedMps = 0;
     steadyForwardCount = 0;
     lastProgressTimestampMs = 0;
-    unlockConfidentCount = 0;
+    clearUnlockStreak();
+    unlockedFromPath = false;
+    relockConfirmCount = 0;
     backwardConfidentCount = 0;
     hasEvaluatedRouteStart = false;
     startedOffPathConfident = false;
     pdrUnverifiedAdvanceM = 0;
     pdrOffsetM = 0;
     lastPdrStepAtMs = 0;
+    pdrMisalignedSteps = 0;
+    pdrGatedByHeading = false;
   };
 
   const reset = (seedCoord?: [number, number] | null) => {
@@ -483,7 +551,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
   const markSignalStale = () => {
     clearRerouteHysteresis();
-    unlockConfidentCount = 0;
+    clearUnlockStreak();
+    relockConfirmCount = 0;
     backwardConfidentCount = 0;
     estimatedSpeedMps = 0;
     steadyForwardCount = 0;
@@ -506,11 +575,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   const getPdrDiagnostics = () => ({
     unverifiedAdvanceM: pdrUnverifiedAdvanceM,
     offsetM: pdrOffsetM,
+    gatedByHeading: pdrGatedByHeading,
   });
 
   const applyPdrStep = (
     stepLengthM = PDR_STEP_LENGTH_M,
-    timestamp?: number
+    timestamp?: number,
+    compassHeadingDeg?: number | null
   ): PdrStepResult | null => {
     if (
       routeLockState !== "ON_PATH_LOCKED" ||
@@ -521,12 +592,61 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       return null;
     }
 
+    if (compassHeadingDeg !== undefined) {
+      lastKnownCompassHeadingDeg =
+        typeof compassHeadingDeg === "number" && Number.isFinite(compassHeadingDeg)
+          ? ((compassHeadingDeg % 360) + 360) % 360
+          : null;
+    }
+
     const now =
       typeof timestamp === "number" && Number.isFinite(timestamp) && timestamp > 0
         ? timestamp
         : Date.now();
     const cum = getRouteCum(cachedRouteRef);
     const totalLen = cum[cum.length - 1] || 0;
+
+    // Heading-Gated 1D PDR: if live compass shows user facing > 65 deg away from
+    // active route segment for consecutive steps, pause 1D PDR forward advancement.
+    const currentPose = samplePointAndBearingAtDistance(
+      cachedRouteRef,
+      cum,
+      currentS
+    );
+    const effectiveCompass =
+      compassHeadingDeg !== undefined
+        ? lastKnownCompassHeadingDeg
+        : lastKnownCompassHeadingDeg;
+    if (effectiveCompass !== null && Number.isFinite(effectiveCompass)) {
+      const headingDiffDeg = Math.abs(
+        shortestAngleDeltaDeg(currentPose.bearingDeg, effectiveCompass)
+      );
+      if (headingDiffDeg > PDR_HEADING_GATE_ANGLE_DEG) {
+        pdrMisalignedSteps += 1;
+        if (pdrMisalignedSteps >= PDR_HEADING_GATE_CONSECUTIVE_STEPS) {
+          pdrGatedByHeading = true;
+          estimatedSpeedMps = 0;
+          return {
+            accepted: false,
+            lockedProgressS: currentS,
+            displayCoords: currentPose.point,
+            segmentBearingDeg: currentPose.bearingDeg,
+            estimatedSpeedMps: 0,
+            pdrUnverifiedAdvanceM,
+            pdrOffsetM,
+            cappedByTurn: false,
+            cappedByMaxDistance: false,
+            gatedByHeading: true,
+          };
+        }
+      } else {
+        pdrMisalignedSteps = 0;
+        pdrGatedByHeading = false;
+      }
+    } else {
+      pdrMisalignedSteps = 0;
+      pdrGatedByHeading = false;
+    }
 
     // Never advance past the next sharp turn (>= 35 deg) or route destination
     let nextTurnCapS = totalLen;
@@ -603,6 +723,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       pdrOffsetM,
       cappedByTurn,
       cappedByMaxDistance,
+      gatedByHeading: false,
     };
   };
 
@@ -748,6 +869,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     const hasRoute = Boolean(routePath && routePath.length >= 2);
     const isNavigating = Boolean(options?.isNavigating);
     const isMockGps = Boolean(options?.isMockGps);
+    if (options?.compassHeadingDeg !== undefined) {
+      lastKnownCompassHeadingDeg =
+        typeof options.compassHeadingDeg === "number" &&
+        Number.isFinite(options.compassHeadingDeg)
+          ? ((options.compassHeadingDeg % 360) + 360) % 360
+          : null;
+    }
 
     if (!Number.isFinite(rawLat) || !Number.isFinite(rawLng)) {
       const fallback = smoothedCoords ?? [0, 0];
@@ -773,6 +901,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         closestPointOnRoute: null,
         distanceFromRouteMeters: 0,
         shouldReroute: false,
+        pdrGatedByHeading,
         jumpMeters: 0,
         timestamp: now,
       };
@@ -815,6 +944,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         closestPointOnRoute: closestPt,
         distanceFromRouteMeters: distFromRoute,
         shouldReroute: false,
+        pdrGatedByHeading: false,
         jumpMeters: 0,
         timestamp: now,
       };
@@ -844,6 +974,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           closestPointOnRoute: null,
           distanceFromRouteMeters: 0,
           shouldReroute: false,
+          pdrGatedByHeading: false,
           jumpMeters: 0,
           timestamp: now,
         };
@@ -880,6 +1011,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           closestPointOnRoute: proj.point,
           distanceFromRouteMeters: proj.distanceFromRouteMeters,
           shouldReroute: false,
+          pdrGatedByHeading,
           jumpMeters: 999,
           timestamp: now,
         };
@@ -910,6 +1042,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         closestPointOnRoute: walkwaySnap.snapped ? walkwaySnap.point : null,
         distanceFromRouteMeters: walkwaySnap.distanceM,
         shouldReroute: false,
+        pdrGatedByHeading: false,
         jumpMeters: 999,
         timestamp: now,
       };
@@ -923,7 +1056,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       // Reject absurdly coarse readings (> 120m, e.g. IP geolocation) while holding current lock
       if (accuracy > COLD_START_MAX_ACCURACY_M) {
         clearRerouteHysteresis();
-        unlockConfidentCount = 0;
+        clearUnlockStreak();
         const lockedPose =
           routeLockState === "ON_PATH_LOCKED" && currentS !== null
             ? samplePointAndBearingAtDistance(routePath, cum, currentS)
@@ -949,6 +1082,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           closestPointOnRoute: lockedPose ? lockedPose.point : null,
           distanceFromRouteMeters: 0,
           shouldReroute: false,
+          pdrGatedByHeading,
           jumpMeters: 0,
           timestamp: now,
         };
@@ -958,21 +1092,69 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
       // 2A. Currently ON_PATH_LOCKED
       if (routeLockState === "ON_PATH_LOCKED") {
-        // Check Lock-Off: ONLY 3 consecutive confident fixes (accuracy <= 18m) > 22m off-path
+        // Sustained Consistent-Divergence Off-Route Unlock:
+        // - Good GPS (<= 15m): crossTrackDist > 13m sustained >= 3.0s (at least 3 readings) on same side
+        // - Moderate GPS (15-30m): crossTrackDist > Math.max(18, accuracy * 0.75) sustained >= 4.5s on same side
+        // - Noisy GPS (> 30m, e.g., covered walkway roof): NEVER unlock
+        const isGoodTier = accuracy <= ROUTE_UNLOCK_GOOD_ACC_M;
+        const isModerateTier =
+          accuracy > ROUTE_UNLOCK_GOOD_ACC_M &&
+          accuracy <= ROUTE_UNLOCK_MODERATE_MAX_ACC_M;
+        const unlockDistThresholdM = isGoodTier
+          ? ROUTE_UNLOCK_GOOD_DIST_M
+          : Math.max(
+              ROUTE_UNLOCK_MODERATE_MIN_DIST_M,
+              accuracy * ROUTE_UNLOCK_MODERATE_ACC_FACTOR
+            );
+
         if (
-          accuracy <= ROUTE_UNLOCK_MAX_ACC_M &&
-          rawProj.distanceFromRouteMeters > ROUTE_UNLOCK_DIST_M
+          (isGoodTier || isModerateTier) &&
+          rawProj.distanceFromRouteMeters > unlockDistThresholdM
         ) {
-          unlockConfidentCount += 1;
-          offRouteCount += 1;
-          if (offRouteSinceMs === null) {
-            offRouteSinceMs = now;
+          const currentSide = rawProj.crossTrackSide;
+          if (
+            unlockOffSide !== 0 &&
+            currentSide !== 0 &&
+            unlockOffSide !== currentSide
+          ) {
+            // Side flipped across the route (oscillating jitter) -> restart streak on new side
+            unlockStreakCount = 1;
+            unlockSinceMs = now;
+            unlockOffSide = currentSide;
+            unlockHadModerate = isModerateTier;
+          } else {
+            if (unlockStreakCount === 0) {
+              unlockSinceMs = now;
+              unlockHadModerate = isModerateTier;
+            } else if (isModerateTier) {
+              unlockHadModerate = true;
+            }
+            if (currentSide !== 0) {
+              unlockOffSide = currentSide;
+            }
+            unlockStreakCount += 1;
           }
 
-          if (unlockConfidentCount >= ROUTE_UNLOCK_CONFIRM_COUNT) {
+          const requiredMinReadings = unlockHadModerate
+            ? ROUTE_UNLOCK_MODERATE_MIN_READINGS
+            : ROUTE_UNLOCK_GOOD_MIN_READINGS;
+          const requiredDurationMs = unlockHadModerate
+            ? ROUTE_UNLOCK_MODERATE_DURATION_MS
+            : ROUTE_UNLOCK_GOOD_DURATION_MS;
+          const unlockElapsedMs =
+            unlockSinceMs !== null ? Math.max(0, now - unlockSinceMs) : 0;
+
+          if (
+            unlockStreakCount >= requiredMinReadings &&
+            unlockElapsedMs >= requiredDurationMs
+          ) {
             // Transition ON_PATH_LOCKED -> OFF_PATH
+            const persistedSinceMs = unlockSinceMs ?? now;
+            const persistedCount = unlockStreakCount;
             routeLockState = "OFF_PATH";
-            unlockConfidentCount = 0;
+            clearUnlockStreak();
+            unlockedFromPath = true;
+            relockConfirmCount = 0;
             backwardConfidentCount = 0;
             baseS = null;
             currentS = null;
@@ -980,6 +1162,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             steadyForwardCount = 0;
             lastProgressTimestampMs = 0;
             startedOffPathConfident = false;
+            pdrUnverifiedAdvanceM = 0;
+            pdrOffsetM = 0;
+            pdrMisalignedSteps = 0;
+            pdrGatedByHeading = false;
 
             const prevSmoothed = smoothedCoords;
             smoothedCoords = incomingCoord;
@@ -988,12 +1174,19 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             teleportCandidateCoords = null;
             teleportCandidateCount = 0;
 
+            const qualifiesForImmediateReroute =
+              rawProj.distanceFromRouteMeters > REROUTE_DISTANCE_M ||
+              unlockElapsedMs >= REROUTE_CONFIRM_DURATION_MS;
             const cooldownElapsed = now - lastRerouteAtMs >= REROUTE_COOLDOWN_MS;
-            const shouldReroute = cooldownElapsed;
+            const shouldReroute = qualifiesForImmediateReroute && cooldownElapsed;
             if (shouldReroute) {
               lastRerouteAtMs = now;
+              clearRerouteHysteresis();
+            } else {
+              // Carry forward off-route timer into OFF_PATH so Auto-Reroute fires once >= 4.5s or > 16m
+              offRouteSinceMs = persistedSinceMs;
+              offRouteCount = persistedCount;
             }
-            clearRerouteHysteresis();
 
             const jumpM = calculateDistanceMeters(
               prevSmoothed[0],
@@ -1023,12 +1216,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
               closestPointOnRoute: rawProj.point,
               distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
               shouldReroute,
+              pdrGatedByHeading: false,
               jumpMeters: jumpM,
               timestamp: now,
             };
           }
 
-          // Confident off-path fix #1 or #2: remain anchored ON_PATH_LOCKED while confirming
+          // Off-route divergence still confirming: remain anchored ON_PATH_LOCKED
           const lockedS = currentS ?? rawProj.alongDistanceMeters;
           const pose = samplePointAndBearingAtDistance(routePath, cum, lockedS);
           return {
@@ -1052,13 +1246,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             closestPointOnRoute: rawProj.point,
             distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
             shouldReroute: false,
+            pdrGatedByHeading,
             jumpMeters: 0,
             timestamp: now,
           };
         }
 
         // Otherwise: remain ON_PATH_LOCKED (including noisy sideways drift into buildings)
-        unlockConfidentCount = 0;
+        clearUnlockStreak();
         clearRerouteHysteresis();
 
         const prevBaseS = baseS ?? currentS ?? rawProj.alongDistanceMeters;
@@ -1301,12 +1496,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           closestPointOnRoute: rawProj.point,
           distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
           shouldReroute: false,
+          pdrGatedByHeading,
           jumpMeters: Math.abs(currentS - prevOutputS),
           timestamp: now,
         };
       }
 
-      // 2B. Currently OFF_PATH while navigating: evaluate Lock-On
+      // 2B. Currently OFF_PATH while navigating: evaluate Lock-On / Re-Lock
       if (!hasEvaluatedRouteStart) {
         hasEvaluatedRouteStart = true;
         if (
@@ -1317,10 +1513,27 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         }
       }
 
-      if (shouldLockOnFromOffPath(rawProj.distanceFromRouteMeters, accuracy)) {
+      let canLockOn = false;
+      if (unlockedFromPath) {
+        // After an intentional off-route unlock, require <= 9m for 2 consecutive readings to re-lock cleanly
+        if (rawProj.distanceFromRouteMeters <= ROUTE_RELOCK_DIST_M) {
+          relockConfirmCount += 1;
+          if (relockConfirmCount >= ROUTE_RELOCK_CONFIRM_COUNT) {
+            canLockOn = true;
+          }
+        } else {
+          relockConfirmCount = 0;
+        }
+      } else {
+        canLockOn = shouldLockOnFromOffPath(rawProj.distanceFromRouteMeters, accuracy);
+      }
+
+      if (canLockOn) {
         routeLockState = "ON_PATH_LOCKED";
         startedOffPathConfident = false;
-        unlockConfidentCount = 0;
+        unlockedFromPath = false;
+        relockConfirmCount = 0;
+        clearUnlockStreak();
         backwardConfidentCount = 0;
         clearRerouteHysteresis();
 
@@ -1361,6 +1574,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           closestPointOnRoute: rawProj.point,
           distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
           shouldReroute: false,
+          pdrGatedByHeading,
           jumpMeters: 0,
           timestamp: now,
         };
@@ -1404,6 +1618,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         closestPointOnRoute: closestPt,
         distanceFromRouteMeters: distFromRoute,
         shouldReroute: false,
+        pdrGatedByHeading: false,
         jumpMeters: 0,
         timestamp: now,
       };
@@ -1485,6 +1700,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             closestPointOnRoute: closestPt,
             distanceFromRouteMeters: distFromRoute,
             shouldReroute: false,
+            pdrGatedByHeading: false,
             jumpMeters: 0,
             timestamp: now,
           };
@@ -1543,14 +1759,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       distanceFromRouteMeters = walkwaySnap.distanceM;
     }
 
-    // 6. Hysteresis Auto-Reroute Guard (strictly requires accuracy <= 20m & sustained off-route)
+    // 6. Hysteresis Auto-Reroute Guard (accuracy <= 30m & sustained OFF_PATH >= 4.5s or > 16m, 8s cooldown)
     let shouldReroute = false;
     if (
       isNavigating &&
       hasRoute &&
       routePath &&
       accuracy <= REROUTE_MAX_ACCURACY_M &&
-      distanceFromRouteMeters > REROUTE_DISTANCE_M
+      distanceFromRouteMeters > ROUTE_UNLOCK_GOOD_DIST_M
     ) {
       offRouteCount += 1;
       if (offRouteSinceMs === null) {
@@ -1558,8 +1774,9 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       }
       const offRouteElapsedMs = now - offRouteSinceMs;
       const sustainedOffRoute =
-        offRouteCount >= REROUTE_CONFIRM_COUNT ||
-        offRouteElapsedMs >= REROUTE_CONFIRM_DURATION_MS;
+        offRouteElapsedMs >= REROUTE_CONFIRM_DURATION_MS ||
+        (distanceFromRouteMeters > REROUTE_DISTANCE_M &&
+          (unlockedFromPath || offRouteCount >= REROUTE_CONFIRM_COUNT));
       const cooldownElapsed = now - lastRerouteAtMs >= REROUTE_COOLDOWN_MS;
 
       if (sustainedOffRoute && cooldownElapsed) {
@@ -1592,6 +1809,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       closestPointOnRoute,
       distanceFromRouteMeters,
       shouldReroute,
+      pdrGatedByHeading: false,
       jumpMeters: smoothedJumpMeters,
       timestamp: now,
     };

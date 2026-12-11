@@ -21,6 +21,7 @@ import {
   fetchPublicWalkways,
   type Announcement,
   type Category,
+  type MapLegendItem,
   type MapNode,
   type PublicWalkwayEdge,
   type QuickMenuButton,
@@ -33,7 +34,8 @@ import {
   calculateBearing,
   calculateDistanceMeters,
   classifyBuilding,
-  computeCompassHeadingFromOrientation,
+  extractCompassHeadingFromOrientation,
+  type CompassHeadingSource,
   interpolateAlongPolyline,
   smoothPathWithFillets,
   snapToPolyline,
@@ -97,7 +99,6 @@ import {
 } from "@/utils/gpsFilter";
 import {
   createDeviceMotionStepDetector,
-  requestMotionPermissionIfNeeded,
   type MotionPermissionResult,
   type StepDetectorStatus,
 } from "@/utils/stepDetector";
@@ -168,6 +169,9 @@ function HomePageContent() {
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [quickMenus, setQuickMenus] = useState<QuickMenuButton[]>([]);
   const [quickMenusLoaded, setQuickMenusLoaded] = useState(false);
+  const [mapLegendItems, setMapLegendItems] = useState<MapLegendItem[] | null>(
+    null
+  );
   const [activeQuickMenu, setActiveQuickMenu] =
     useState<QuickMenuButton | null>(null);
   const [qrOriginNode, setQrOriginNode] = useState<MapNode | null>(null);
@@ -240,6 +244,18 @@ function HomePageContent() {
   const [headingUpMode, setHeadingUpMode] = useState<boolean>(false);
   const [locateTrigger, setLocateTrigger] = useState<number>(0);
   const [compassPermissionVersion, setCompassPermissionVersion] = useState<number>(0);
+  const [compassPermissionState, setCompassPermissionState] = useState<
+    "prompt" | "granted" | "denied" | "unsupported"
+  >("prompt");
+  const [compassDebugInfo, setCompassDebugInfo] = useState<{
+    source: CompassHeadingSource | "none";
+    rawDeg: number | null;
+    smoothDeg: number | null;
+  }>({
+    source: "none",
+    rawDeg: null,
+    smoothDeg: null,
+  });
   const [pdrPermissionState, setPdrPermissionState] = useState<
     MotionPermissionResult | undefined
   >(undefined);
@@ -250,15 +266,19 @@ function HomePageContent() {
     stepCount: number;
     unverifiedAdvanceM: number;
     offsetM: number;
+    gatedByHeading: boolean;
   }>({
     status: "idle",
     isWalking: false,
     stepCount: 0,
     unverifiedAdvanceM: 0,
     offsetM: 0,
+    gatedByHeading: false,
   });
   const hasAbsoluteCompassRef = useRef<boolean>(false);
+  const receivedAbsoluteCompassRef = useRef<boolean>(false);
   const lastCompassAtRef = useRef<number>(0);
+  const lastCompassDebugCommitAtRef = useRef<number>(0);
   const hasInitialGpsFixRef = useRef<boolean>(false);
   const gpsFilterRef = useRef<HospitalGpsFilter | null>(null);
   if (!gpsFilterRef.current) {
@@ -707,12 +727,14 @@ function HomePageContent() {
   const fetchPublicMetadata = useCallback(async () => {
     setIsLoadingServices(true);
     setServicesError(null);
-    const [catResult, spResult, annResult, qmResult] = await Promise.allSettled([
-      api.get<Category[]>("/api/categories"),
-      api.get<ServicePoint[]>("/api/service-points"),
-      api.get<Announcement[]>("/api/announcements"),
-      api.get<QuickMenuButton[]>("/api/quick-menus"),
-    ]);
+    const [catResult, spResult, annResult, qmResult, legendResult] =
+      await Promise.allSettled([
+        api.get<Category[]>("/api/categories"),
+        api.get<ServicePoint[]>("/api/service-points"),
+        api.get<Announcement[]>("/api/announcements"),
+        api.get<QuickMenuButton[]>("/api/quick-menus"),
+        api.get<MapLegendItem[]>("/api/map-legend"),
+      ]);
 
     if (catResult.status === "fulfilled" && Array.isArray(catResult.value.data)) {
       setCategories(catResult.value.data);
@@ -739,6 +761,13 @@ function HomePageContent() {
     if (qmResult.status === "fulfilled" && Array.isArray(qmResult.value.data)) {
       setQuickMenus(qmResult.value.data);
       setQuickMenusLoaded(true);
+    }
+
+    if (
+      legendResult.status === "fulfilled" &&
+      Array.isArray(legendResult.value.data)
+    ) {
+      setMapLegendItems(legendResult.value.data);
     }
   }, []);
 
@@ -923,6 +952,9 @@ function HomePageContent() {
       const filter = gpsFilterRef.current;
       if (!filter) return false;
 
+      const hasFreshCompassForFilter =
+        hasAbsoluteCompassRef.current &&
+        nowWallMs - lastCompassAtRef.current < 4000;
       const result = filter.process(
         {
           lat: rawLat,
@@ -934,6 +966,9 @@ function HomePageContent() {
           activeRoutePath: activeRoutePathRef.current,
           isNavigating: isNavigatingRef.current,
           isMockGps: mockGpsEnabledRef.current,
+          compassHeadingDeg: hasFreshCompassForFilter
+            ? liveHeadingRef.current
+            : null,
         }
       );
 
@@ -971,6 +1006,7 @@ function HomePageContent() {
           ...prev,
           unverifiedAdvanceM: pdrDiag.unverifiedAdvanceM,
           offsetM: pdrDiag.offsetM,
+          gatedByHeading: pdrDiag.gatedByHeading,
         }));
       }
 
@@ -1072,6 +1108,10 @@ function HomePageContent() {
           rawCoords: nextRawCoords,
           displayCoords: nextDisplayCoords,
           compassHeadingDeg: hasFreshCompass ? liveHeadingRef.current : null,
+          fallbackHeadingDeg:
+            !hasFreshCompass && headingChanged ? nextHeading : null,
+          closestPointOnRoute: result.closestPointOnRoute,
+          offPathDistanceM: result.distanceFromRouteMeters,
           isStationary: result.isStationary,
           estimatedSpeedMps: result.estimatedSpeedMps,
           followCamera:
@@ -1111,30 +1151,73 @@ function HomePageContent() {
     []
   );
 
-  const requestCompassPermission = useCallback(() => {
+  /**
+   * Synchronous iOS WebKit sensor permission trigger:
+   * Initiates BOTH DeviceOrientationEvent.requestPermission() and
+   * DeviceMotionEvent.requestPermission() synchronously inside the same user
+   * click handler BEFORE any await, then settles both with Promise.allSettled.
+   */
+  const requestSensorPermissions = useCallback(() => {
     if (typeof window === "undefined") return;
-    const DeviceOrientationWithPermission = window.DeviceOrientationEvent as
-      | (typeof DeviceOrientationEvent & {
-        requestPermission?: () => Promise<"granted" | "denied">;
-      })
-      | undefined;
-    if (typeof DeviceOrientationWithPermission?.requestPermission === "function") {
-      DeviceOrientationWithPermission.requestPermission()
-        .then((res) => {
-          if (res === "granted") {
-            setCompassPermissionVersion((v) => v + 1);
-          }
-        })
-        .catch(() => {
-          // Ignore if declined or not triggered from user gesture
-        });
-    }
-  }, []);
 
-  const requestMotionPermission = useCallback(() => {
-    void requestMotionPermissionIfNeeded().then((res) => {
-      setPdrPermissionState(res);
-    });
+    type OrientationWithPermission = typeof DeviceOrientationEvent & {
+      requestPermission?: () => Promise<"granted" | "denied">;
+    };
+    type MotionWithPermission = typeof DeviceMotionEvent & {
+      requestPermission?: () => Promise<"granted" | "denied">;
+    };
+
+    const OrientationCtor = window.DeviceOrientationEvent as
+      | OrientationWithPermission
+      | undefined;
+    const MotionCtor = window.DeviceMotionEvent as
+      | MotionWithPermission
+      | undefined;
+
+    let orientPromise: Promise<"granted" | "denied" | "unsupported">;
+    if (typeof OrientationCtor === "undefined") {
+      orientPromise = Promise.resolve("unsupported");
+    } else if (typeof OrientationCtor.requestPermission === "function") {
+      try {
+        orientPromise = OrientationCtor.requestPermission().then((res) =>
+          res === "granted" ? "granted" : "denied"
+        );
+      } catch {
+        orientPromise = Promise.resolve("denied");
+      }
+    } else {
+      orientPromise = Promise.resolve("granted");
+    }
+
+    let motionPromise: Promise<MotionPermissionResult>;
+    if (typeof MotionCtor === "undefined") {
+      motionPromise = Promise.resolve("unsupported");
+    } else if (typeof MotionCtor.requestPermission === "function") {
+      try {
+        motionPromise = MotionCtor.requestPermission().then((res) =>
+          res === "granted" ? "granted" : "denied"
+        );
+      } catch {
+        motionPromise = Promise.resolve("denied");
+      }
+    } else {
+      motionPromise = Promise.resolve("granted");
+    }
+
+    void Promise.allSettled([orientPromise, motionPromise]).then(
+      ([orientRes, motionRes]) => {
+        const nextOrient: "granted" | "denied" | "unsupported" =
+          orientRes.status === "fulfilled" ? orientRes.value : "denied";
+        setCompassPermissionState(nextOrient);
+        if (nextOrient === "granted") {
+          setCompassPermissionVersion((v) => v + 1);
+        }
+
+        const nextMotion: MotionPermissionResult =
+          motionRes.status === "fulfilled" ? motionRes.value : "denied";
+        setPdrPermissionState(nextMotion);
+      }
+    );
   }, []);
 
   const acquireGpsLocation = useCallback(
@@ -1142,7 +1225,7 @@ function HomePageContent() {
       if (typeof window === "undefined") return;
 
       if (fromUserGesture) {
-        requestCompassPermission();
+        requestSensorPermissions();
         // Force a fresh live fix when user explicitly taps "ตำแหน่งฉัน"
         qrAnchorCoordsRef.current = null;
         hasInitialGpsFixRef.current = false;
@@ -1217,7 +1300,7 @@ function HomePageContent() {
         }
       );
     },
-    [applyLiveGpsPosition, requestCompassPermission]
+    [applyLiveGpsPosition, requestSensorPermissions]
   );
 
   const handleLocateMeClick = useCallback(() => {
@@ -1225,7 +1308,7 @@ function HomePageContent() {
   }, [acquireGpsLocation]);
 
   const handleToggleHeadingUp = useCallback(() => {
-    requestCompassPermission();
+    requestSensorPermissions();
     setHeadingUpMode((prev) => {
       const next = !prev;
       if (next) {
@@ -1233,7 +1316,7 @@ function HomePageContent() {
       }
       return next;
     });
-  }, [requestCompassPermission]);
+  }, [requestSensorPermissions]);
 
   useEffect(() => {
     // Check QR Code deep-link (?start_node=ID or ?from=ID), Share deep-link (?to=ID), & Admin Draft Preview
@@ -1479,11 +1562,29 @@ function HomePageContent() {
     originMode,
   ]);
 
-  // Real-time True-North Tilt-Compensated Compass (Android deviceorientationabsolute + iOS webkitCompassHeading)
+  // Real-time True-North Compass (iOS webkitCompassHeading + Android deviceorientationabsolute w/ graceful fallback)
   useEffect(() => {
     if (typeof window === "undefined" || mockGpsEnabled) return;
 
-    const applyCompassReading = (heading: number) => {
+    const OrientationCtor = window.DeviceOrientationEvent as
+      | (typeof DeviceOrientationEvent & {
+          requestPermission?: () => Promise<"granted" | "denied">;
+        })
+      | undefined;
+    if (typeof OrientationCtor === "undefined") {
+      setCompassPermissionState("unsupported");
+      return;
+    }
+    if (typeof OrientationCtor.requestPermission !== "function") {
+      setCompassPermissionState("granted");
+    }
+
+    receivedAbsoluteCompassRef.current = false;
+
+    const applyCompassReading = (
+      heading: number,
+      source: CompassHeadingSource
+    ) => {
       if (isSimulatingWalkRef.current) return;
       hasAbsoluteCompassRef.current = true;
       lastCompassAtRef.current = Date.now();
@@ -1491,14 +1592,27 @@ function HomePageContent() {
 
       const prev = liveHeadingRef.current;
       const diff = ((normalized - prev + 540) % 360) - 180;
-      if (Math.abs(diff) < 1.2) return;
-      const smoothed = ((prev + diff * 0.32) % 360 + 360) % 360;
+      const smoothed =
+        Math.abs(diff) < 1.0
+          ? prev
+          : ((prev + diff * 0.35) % 360 + 360) % 360;
       liveHeadingRef.current = smoothed;
+
+      if (debugGpsEnabledRef.current) {
+        const nowPerf = performance.now();
+        if (nowPerf - lastCompassDebugCommitAtRef.current >= 220) {
+          lastCompassDebugCommitAtRef.current = nowPerf;
+          setCompassDebugInfo({
+            source,
+            rawDeg: normalized,
+            smoothDeg: smoothed,
+          });
+        }
+      }
 
       if (isNavigatingRef.current) {
         if (routeLockStateRef.current === "ON_PATH_LOCKED") {
-          // When ON_PATH_LOCKED, never overwrite marker coordinates or snap raw compass directly;
-          // feed compass into the 8 deg deadband path-aligned heading stabilizer instead.
+          // Always drive chevron & heading cone from live compass; 3rd-Person camera stays path-aligned
           mapControllerRef.current?.updateCompassHeading(smoothed);
           return;
         }
@@ -1516,10 +1630,8 @@ function HomePageContent() {
         return;
       }
 
-      // Imperatively rotate the directional marker (and heading-up map bearing) without re-rendering page.tsx
-      mapControllerRef.current?.updateLivePose(liveCoordsRef.current, smoothed, {
-        headingOnly: true,
-      });
+      // Non-navigating browsing: imperatively rotate user-location-chevron & cone immediately
+      mapControllerRef.current?.updateCompassHeading(smoothed);
       const now = performance.now();
       if (now - lastCompassStateAtRef.current >= 450) {
         lastCompassStateAtRef.current = now;
@@ -1528,18 +1640,24 @@ function HomePageContent() {
     };
 
     const handleAbsoluteOrientation = (ev: DeviceOrientationEvent) => {
-      const heading = computeCompassHeadingFromOrientation(ev);
-      if (heading !== null) {
-        applyCompassReading(heading);
+      const extracted = extractCompassHeadingFromOrientation(ev, true);
+      if (extracted) {
+        receivedAbsoluteCompassRef.current = true;
+        applyCompassReading(extracted.headingDeg, extracted.source);
       }
     };
 
     const handleStandardOrientation = (ev: DeviceOrientationEvent) => {
-      // Only accept iOS webkitCompassHeading or events explicitly marked absolute === true.
-      // Never accept non-absolute Android deviceorientation (its 0 deg is NOT North!).
-      const heading = computeCompassHeadingFromOrientation(ev);
-      if (heading !== null) {
-        applyCompassReading(heading);
+      const extracted = extractCompassHeadingFromOrientation(ev, false);
+      if (!extracted) return;
+      if (extracted.source === "webkit" || extracted.source === "absolute") {
+        receivedAbsoluteCompassRef.current = true;
+        applyCompassReading(extracted.headingDeg, extracted.source);
+        return;
+      }
+      // Graceful fallback to standard deviceorientation only if deviceorientationabsolute has not fired
+      if (!receivedAbsoluteCompassRef.current) {
+        applyCompassReading(extracted.headingDeg, "fallback");
       }
     };
 
@@ -1620,21 +1738,26 @@ function HomePageContent() {
       onStep: (ev) => {
         const filter = gpsFilterRef.current;
         if (!filter) return;
-        const pdrRes = filter.applyPdrStep(ev.stepLengthM, ev.timestampMs);
+        const hasFreshCompass =
+          hasAbsoluteCompassRef.current &&
+          Date.now() - lastCompassAtRef.current < 4000;
+        const liveCompass = hasFreshCompass ? liveHeadingRef.current : null;
+        const pdrRes = filter.applyPdrStep(
+          ev.stepLengthM,
+          ev.timestampMs,
+          liveCompass
+        );
         if (
           pdrRes &&
           pdrRes.accepted &&
           routeLockStateRef.current === "ON_PATH_LOCKED"
         ) {
-          const hasFreshCompass =
-            hasAbsoluteCompassRef.current &&
-            Date.now() - lastCompassAtRef.current < 4000;
           mapControllerRef.current?.updateLockedRouteTarget({
             routeLockState: "ON_PATH_LOCKED",
             targetS: pdrRes.lockedProgressS,
             rawCoords: liveCoordsRef.current,
             displayCoords: pdrRes.displayCoords,
-            compassHeadingDeg: hasFreshCompass ? liveHeadingRef.current : null,
+            compassHeadingDeg: liveCompass,
             isStationary: false,
             estimatedSpeedMps: pdrRes.estimatedSpeedMps,
             followCamera: followUserRef.current,
@@ -1649,6 +1772,7 @@ function HomePageContent() {
             stepCount: ev.stepCount,
             unverifiedAdvanceM: diag.unverifiedAdvanceM,
             offsetM: diag.offsetM,
+            gatedByHeading: diag.gatedByHeading,
           }));
         }
       },
@@ -2231,8 +2355,7 @@ function HomePageContent() {
   // Primary "Start Navigation" — enters Real GPS Navigation immediately (directional arrow, clean HUD)
   const handleStartNavigation = useCallback(() => {
     if (!routeData || !targetBuilding || targetBuilding.is_active === false) return;
-    requestCompassPermission();
-    requestMotionPermission();
+    requestSensorPermissions();
     if (voiceEnabled) unlockSpeechSynthesis();
     dismissedArrivalKeyRef.current = null;
     setShowArrivalModal(false);
@@ -2336,8 +2459,7 @@ function HomePageContent() {
     voiceEnabled,
     lang,
     t,
-    requestCompassPermission,
-    requestMotionPermission,
+    requestSensorPermissions,
   ]);
 
   // Secondary "3D Guided Tour" — separate walkthrough mode with 3D standing avatar, speed control, and step skipping
@@ -2394,8 +2516,7 @@ function HomePageContent() {
 
   const handleSwitchToRealNavigation = useCallback(() => {
     if (!routeData || !targetBuilding) return;
-    requestCompassPermission();
-    requestMotionPermission();
+    requestSensorPermissions();
     if (voiceEnabled) unlockSpeechSynthesis();
     stopThaiNavigationSpeech();
     spokenKeysRef.current.clear();
@@ -2454,7 +2575,7 @@ function HomePageContent() {
       voiceEnabled,
       lang
     );
-  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, requestCompassPermission, requestMotionPermission]);
+  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, requestSensorPermissions]);
 
   const handleChangeTourSpeed = useCallback((nextSpeed: 1 | 2 | 3) => {
     setTourSpeed(nextSpeed);
@@ -2562,10 +2683,11 @@ function HomePageContent() {
   }, []);
 
   const handleRecenterNavigation = useCallback(() => {
+    requestSensorPermissions();
     setFollowUser(true);
     setHeadingUpMode(true);
     setRecenterTrigger((n) => n + 1);
-  }, []);
+  }, [requestSensorPermissions]);
 
   const handleToggleVoice = useCallback(() => {
     setVoiceEnabled((prev) => {
@@ -3216,6 +3338,7 @@ function HomePageContent() {
     buildings: mapBuildings,
     walkwayEdges,
     categories,
+    mapLegendItems,
     previewVersionId,
     liveControllerRef: mapControllerRef,
     displayOriginCoords,
@@ -3778,8 +3901,8 @@ function HomePageContent() {
                       }
                     >
                       {!mockGpsEnabled && routeLockState === "ON_PATH_LOCKED"
-                        ? "LOCKED"
-                        : "OFF"}
+                        ? "ON_PATH_LOCKED"
+                        : "OFF_PATH"}
                     </span>
                     <span>
                       s=
@@ -3798,7 +3921,8 @@ function HomePageContent() {
                     </span>
                     <span className="text-white/25">·</span>
                     <span>
-                      off={Math.round(gpsDebugInfo.offPathM || snapResult.distanceFromPathMeters)}m
+                      crossTrack=
+                      {(gpsDebugInfo.offPathM || snapResult.distanceFromPathMeters).toFixed(1)}m
                     </span>
                   </div>
                   <div>
@@ -3862,9 +3986,49 @@ function HomePageContent() {
                     <span>steps={pdrDebugInfo.stepCount}</span>
                     {" · "}
                     <span>{pdrDebugInfo.isWalking ? "walk" : "still"}</span>
+                    {" · "}
+                    <span
+                      className={
+                        pdrDebugInfo.gatedByHeading
+                          ? "text-amber-300 font-semibold"
+                          : "text-slate-300"
+                      }
+                    >
+                      gated={pdrDebugInfo.gatedByHeading ? "YES" : "NO"}
+                    </span>
                     {pdrDebugInfo.offsetM > 0.05 && (
                       <span>{` · +${pdrDebugInfo.offsetM.toFixed(1)}m`}</span>
                     )}
+                  </div>
+                  <div>
+                    <span className="text-slate-400">COMPASS: </span>
+                    <span
+                      className={
+                        compassPermissionState === "granted"
+                          ? "text-emerald-300"
+                          : compassPermissionState === "denied"
+                            ? "text-rose-300"
+                            : "text-amber-300"
+                      }
+                    >
+                      {compassPermissionState}
+                    </span>
+                    {" · "}
+                    <span>src={compassDebugInfo.source}</span>
+                    {" · "}
+                    <span>
+                      raw=
+                      {compassDebugInfo.rawDeg !== null
+                        ? `${Math.round(compassDebugInfo.rawDeg)}°`
+                        : "n/a"}
+                    </span>
+                    {" · "}
+                    <span>
+                      sm=
+                      {compassDebugInfo.smoothDeg !== null
+                        ? `${Math.round(compassDebugInfo.smoothDeg)}°`
+                        : "n/a"}
+                    </span>
                   </div>
                 </div>
               </div>

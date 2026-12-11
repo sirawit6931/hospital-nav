@@ -56,6 +56,8 @@ export interface PolylineProjectionResult {
   segmentIndex: number;
   t: number;
   totalLengthMeters: number;
+  /** Signed side relative to the closest route segment direction (+1 = left, -1 = right, 0 = on segment). */
+  crossTrackSide: -1 | 0 | 1;
 }
 
 export interface SampledPolylinePose {
@@ -200,6 +202,7 @@ export function projectPointOntoPolyline(
       segmentIndex: 0,
       t: 0,
       totalLengthMeters: 0,
+      crossTrackSide: 0,
     };
   }
 
@@ -222,6 +225,7 @@ export function projectPointOntoPolyline(
       segmentIndex: 0,
       t: 0,
       totalLengthMeters: 0,
+      crossTrackSide: 0,
     };
   }
 
@@ -229,6 +233,7 @@ export function projectPointOntoPolyline(
   let bestSegIdx = 0;
   let bestT = 0;
   let bestProjected: [number, number] = polyline[0];
+  let bestCrossTrackSide: -1 | 0 | 1 = 0;
 
   for (let i = 0; i < polyline.length - 1; i++) {
     const a = polyline[i];
@@ -253,6 +258,8 @@ export function projectPointOntoPolyline(
       bestSegIdx = i;
       bestT = t;
       bestProjected = proj;
+      const cross = bx * py - by * px;
+      bestCrossTrackSide = Math.abs(cross) < 1e-3 ? 0 : cross > 0 ? 1 : -1;
     }
   }
 
@@ -269,6 +276,7 @@ export function projectPointOntoPolyline(
     segmentIndex: bestSegIdx,
     t: bestT,
     totalLengthMeters,
+    crossTrackSide: bestCrossTrackSide,
   };
 }
 

@@ -152,6 +152,30 @@ const EDITABLE_MAP_ELEMENT_LAYERS: Record<string, CustomMapElement["kind"]> = {
 
 let cachedAdmin3DDataset: SakonHospital3DDataset | null = null;
 
+function computeAdminNodeScale(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 0.88;
+  if (zoom <= 15.5) return 0.48;
+  if (zoom <= 17.5) {
+    return 0.48 + ((zoom - 15.5) / 2.0) * (0.88 - 0.48);
+  }
+  if (zoom < 20.0) {
+    return 0.88 + ((zoom - 17.5) / 2.5) * (1.15 - 0.88);
+  }
+  return 1.15;
+}
+
+function computeAdminNodeRing(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 2.0;
+  if (zoom <= 15.5) return 1.8;
+  if (zoom <= 17.5) {
+    return 1.8 + ((zoom - 15.5) / 2.0) * (2.0 - 1.8);
+  }
+  if (zoom < 20.0) {
+    return 2.0 + ((zoom - 17.5) / 2.5) * (2.2 - 2.0);
+  }
+  return 2.2;
+}
+
 function localOffsetToLngLat(
   centerLat: number,
   centerLng: number,
@@ -1045,7 +1069,17 @@ export default function Admin3DMapEditor({
             layout: { "line-cap": "round", "line-join": "round" },
             paint: {
               "line-color": "#0EA5E9",
-              "line-width": 5.5,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                2.2,
+                17.5,
+                4.4,
+                20,
+                6.2,
+              ],
               "line-opacity": 0.96,
             },
           },
@@ -1061,7 +1095,17 @@ export default function Admin3DMapEditor({
             layout: { "line-cap": "round", "line-join": "round" },
             paint: {
               "line-color": "#94A3B8",
-              "line-width": 4.5,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                1.8,
+                17.5,
+                3.6,
+                20,
+                5.0,
+              ],
               "line-opacity": 0.85,
               "line-dasharray": [2.2, 2],
             },
@@ -1074,7 +1118,17 @@ export default function Admin3DMapEditor({
             layout: { "line-cap": "round", "line-join": "round" },
             paint: {
               "line-color": "#DC2626",
-              "line-width": 5.5,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                2.2,
+                17.5,
+                4.4,
+                20,
+                6.2,
+              ],
               "line-opacity": 0.95,
               "line-dasharray": [2, 1.5],
             },
@@ -1092,7 +1146,17 @@ export default function Admin3DMapEditor({
                 "#94A3B8",
                 "#F97316",
               ],
-              "line-width": 3,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                1.5,
+                17.5,
+                2.6,
+                20,
+                3.6,
+              ],
               "line-opacity": [
                 "case",
                 ["boolean", ["get", "is_disabled"], false],
@@ -1122,7 +1186,17 @@ export default function Admin3DMapEditor({
             layout: { "line-cap": "round", "line-join": "round" },
             paint: {
               "line-color": "#38BDF8",
-              "line-width": 8.5,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                4.2,
+                17.5,
+                7.2,
+                20,
+                9.6,
+              ],
               "line-opacity": 0.9,
             },
           },
@@ -1132,9 +1206,29 @@ export default function Admin3DMapEditor({
             source: "adminSplitEdgeHover",
             filter: ["==", ["geometry-type"], "Point"],
             paint: {
-              "circle-radius": 6.5,
+              "circle-radius": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                3.4,
+                17.5,
+                5.6,
+                20,
+                7.2,
+              ],
               "circle-color": "#2563EB",
-              "circle-stroke-width": 2.5,
+              "circle-stroke-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                1.4,
+                17.5,
+                2.0,
+                20,
+                2.5,
+              ],
               "circle-stroke-color": "#FFFFFF",
             },
           },
@@ -1147,7 +1241,17 @@ export default function Admin3DMapEditor({
             layout: { "line-cap": "round", "line-join": "round" },
             paint: {
               "line-color": "#F97316",
-              "line-width": 6,
+              "line-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                2.8,
+                17.5,
+                5.0,
+                20,
+                6.8,
+              ],
               "line-opacity": 0.96,
               "line-dasharray": [2, 1.2],
             },
@@ -1158,9 +1262,29 @@ export default function Admin3DMapEditor({
             source: "adminDraftPath",
             filter: ["==", ["geometry-type"], "Point"],
             paint: {
-              "circle-radius": 6.5,
+              "circle-radius": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                3.4,
+                17.5,
+                5.6,
+                20,
+                7.2,
+              ],
               "circle-color": "#F97316",
-              "circle-stroke-width": 2.5,
+              "circle-stroke-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15,
+                1.4,
+                17.5,
+                2.0,
+                20,
+                2.5,
+              ],
               "circle-stroke-color": "#FFFFFF",
             },
           },
@@ -1418,7 +1542,26 @@ export default function Admin3DMapEditor({
       },
     });
 
+    const syncZoomScaleVars = () => {
+      const container = containerRef.current;
+      if (!container) return;
+      const z = map.getZoom();
+      container.style.setProperty(
+        "--admin-node-scale",
+        computeAdminNodeScale(z).toFixed(4)
+      );
+      container.style.setProperty(
+        "--admin-node-ring",
+        `${computeAdminNodeRing(z).toFixed(2)}px`
+      );
+    };
+
+    syncZoomScaleVars();
+    map.on("zoom", syncZoomScaleVars);
+    map.on("style.load", syncZoomScaleVars);
+
     map.on("load", () => {
+      syncZoomScaleVars();
       setMapReady(true);
       const c = map.getCenter();
       onMapCenterChangeRef.current?.(c.lat, c.lng);
@@ -4180,12 +4323,13 @@ export default function Admin3DMapEditor({
         node.is_active === false ||
         (isArrivalPoint && linkedBuilding?.is_active === false);
       const size = node.is_building
-        ? 24
+        ? 22
         : isArrivalPoint
-          ? 20
+          ? 18
           : isIndoorNode
-            ? 18
-            : 16;
+            ? 15
+            : 12;
+      const hitSize = Math.max(20, size);
       const typeColor: Record<string, string> = {
         building_entrance: "#F97316",
         indoor_walkway: "#7C3AED",
@@ -4237,23 +4381,25 @@ export default function Admin3DMapEditor({
             ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อเปลี่ยนบทบาทหรือแก้ไข)"
             : ""
         }`;
-      el.style.width = `${size}px`;
-      el.style.height = `${size}px`;
+      el.style.width = `${hitSize}px`;
+      el.style.height = `${hitSize}px`;
+      if (isSelectedSource) {
+        el.dataset.selected = "true";
+      }
       if (canDragThisNode) {
         el.style.touchAction = "none";
       }
-      el.className = `relative flex items-center justify-center ${canDragThisNode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
+      el.className = `admin-node-marker ${canDragThisNode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
         }`;
       const dotShadow =
         isArrivalPoint && !isNodeDisabled
-          ? "0 0 0 3px rgba(249,115,22,0.32),0 2px 8px rgba(15,23,42,0.45)"
-          : "0 2px 8px rgba(15,23,42,0.45)";
+          ? "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 0 0 calc(var(--admin-node-ring, 2px) + 2.5px) rgba(249,115,22,0.32),0 2px 6px rgba(15,23,42,0.38)"
+          : "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 2px 6px rgba(15,23,42,0.38)";
       el.innerHTML = `
-        ${isSelectedSource
-          ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.9;"></span>`
-          : ""
-        }
-        <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #FFFFFF;box-shadow:${dotShadow};display:block;"></span>
+        <span class="admin-node-scale-wrap">
+          ${isSelectedSource ? `<span class="admin-node-selected-ring"></span>` : ""}
+          <span class="admin-node-dot" style="width:${size}px;height:${size}px;background:${bg};box-shadow:${dotShadow};"></span>
+        </span>
       `;
 
       const marker = new maplibregl.Marker({ element: el, anchor: "center" })

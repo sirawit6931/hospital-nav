@@ -481,6 +481,27 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 			}
 
+		case "map_legend":
+			if isNullJSONB(logRow.BeforeJSON) {
+				return errors.New("ไม่มีข้อมูลคำอธิบายสีแผนที่ก่อนแก้ไขสำหรับย้อนกลับ")
+			}
+			var beforeItems []models.MapLegendItem
+			if err := json.Unmarshal(logRow.BeforeJSON, &beforeItems); err != nil {
+				return fmt.Errorf("ข้อมูลคำอธิบายสีแผนที่ก่อนแก้ไขไม่ถูกต้อง: %w", err)
+			}
+			if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&models.MapLegendItem{}).Error; err != nil {
+				return err
+			}
+			for i := range beforeItems {
+				beforeItems[i].ID = 0
+				beforeItems[i].SortOrder = i + 1
+			}
+			if len(beforeItems) > 0 {
+				if err := tx.Create(&beforeItems).Error; err != nil {
+					return err
+				}
+			}
+
 		default:
 			return errors.New("ประเภทข้อมูลนี้ยังไม่รองรับการย้อนกลับอัตโนมัติ")
 		}

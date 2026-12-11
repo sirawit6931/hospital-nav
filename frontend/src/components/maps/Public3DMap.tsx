@@ -31,11 +31,13 @@ import {
   RotateCw,
   X,
 } from "lucide-react";
-import type {
-  Category,
-  MapNode,
-  PublicWalkwayEdge,
-  RouteResponse,
+import {
+  DEFAULT_MAP_LEGEND_ITEMS,
+  type Category,
+  type MapLegendItem,
+  type MapNode,
+  type PublicWalkwayEdge,
+  type RouteResponse,
 } from "@/lib/api";
 import {
   build3DWalkingPersonMarkerHTML,
@@ -103,6 +105,9 @@ export interface LiveLockedRoutePose {
   rawCoords: [number, number];
   displayCoords: [number, number];
   compassHeadingDeg: number | null;
+  fallbackHeadingDeg?: number | null;
+  closestPointOnRoute?: [number, number] | null;
+  offPathDistanceM?: number;
   isStationary: boolean;
   estimatedSpeedMps?: number;
   followCamera?: boolean;
@@ -140,6 +145,7 @@ interface Public3DMapProps {
   buildings: MapNode[];
   walkwayEdges?: PublicWalkwayEdge[];
   categories?: Category[];
+  mapLegendItems?: MapLegendItem[] | null;
   previewVersionId?: number | null;
   liveControllerRef?: MutableRefObject<Public3DMapLiveController | null>;
   displayOriginCoords: [number, number];
@@ -705,8 +711,8 @@ function createUserHeadingConeImageData(isMock: boolean): ImageData | null {
   const startAngle = (-90 - 36) * (Math.PI / 180);
   const endAngle = (-90 + 36) * (Math.PI / 180);
   const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, coneRadius);
-  grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0.56)`);
-  grad.addColorStop(0.65, `rgba(${r}, ${g}, ${b}, 0.22)`);
+  grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0.64)`);
+  grad.addColorStop(0.65, `rgba(${r}, ${g}, ${b}, 0.26)`);
   grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
 
   ctx.beginPath();
@@ -874,6 +880,7 @@ function Public3DMap({
   buildings,
   walkwayEdges = [],
   categories = [],
+  mapLegendItems = null,
   previewVersionId = null,
   liveControllerRef,
   displayOriginCoords,
@@ -1016,12 +1023,32 @@ function Public3DMap({
   );
   walkwayNetworkGeoJsonRef.current = walkwayNetworkGeoJson;
 
+  const hasActiveRoute = Boolean(
+    routeData && Array.isArray(routeData.path) && routeData.path.length >= 2
+  );
+
+  const visibleLegendItems = useMemo(() => {
+    const source =
+      mapLegendItems == null ? DEFAULT_MAP_LEGEND_ITEMS : mapLegendItems;
+    return [...source]
+      .filter((item) => item.is_visible)
+      .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  }, [mapLegendItems]);
+
+  const hasLegendContent = visibleLegendItems.length > 0 || hasActiveRoute;
+
   useEffect(() => {
-    if (openLegendTrigger > 0) {
+    if (!hasLegendContent) {
+      setLegendOpen(false);
+    }
+  }, [hasLegendContent]);
+
+  useEffect(() => {
+    if (openLegendTrigger > 0 && hasLegendContent) {
       setLegendOpen(true);
       setControlsOpen(false);
     }
-  }, [openLegendTrigger]);
+  }, [openLegendTrigger, hasLegendContent]);
   const [indoorBuildingId, setIndoorBuildingId] = useState<number | null>(null);
   const [indoorFloor, setIndoorFloor] = useState<string | null>(null);
   const [selectedCampusInfo, setSelectedCampusInfo] =
@@ -1437,6 +1464,7 @@ function Public3DMap({
     bearingInitialized: boolean;
     isTurning: boolean;
     compassHeadingDeg: number | null;
+    fallbackHeadingDeg: number | null;
     isStationary: boolean;
     estimatedSpeedMps: number;
     followCamera: boolean;
@@ -1467,6 +1495,7 @@ function Public3DMap({
     bearingInitialized: false,
     isTurning: false,
     compassHeadingDeg: null,
+    fallbackHeadingDeg: null,
     isStationary: false,
     estimatedSpeedMps: 0,
     followCamera: false,
@@ -1913,8 +1942,11 @@ function Public3DMap({
         const sampled = samplePointAndBearingAtDistance(path, cum, state.displayS);
         const pt = sampled.point;
 
-        // 3. Path-aligned heading stabilization (8 deg deadband + gentle stationary compass blend)
-        let headingSettled = true;
+        // 3. Decoupled Bearings:
+        //    - cameraBearingDeg: gently aligned to the active route segment so 3rd-Person view keeps path ahead
+        //    - arrowHeadingDeg: ALWAYS driven by live smoothed compass when active (never overridden by route bearing);
+        //      falls back to GPS course heading or route bearing ONLY when live compass is unavailable/denied.
+        let cameraHeadingSettled = true;
         if (!state.bearingInitialized) {
           state.currentBearingDeg = sampled.bearingDeg;
           state.bearingInitialized = true;
@@ -1923,7 +1955,7 @@ function Public3DMap({
           const headingRes = computePathAlignedHeading({
             currentBearingDeg: state.currentBearingDeg,
             segmentBearingDeg: sampled.bearingDeg,
-            compassHeadingDeg: state.compassHeadingDeg,
+            compassHeadingDeg: null,
             isStationary:
               state.isStationary &&
               !state.coastingActive &&
@@ -1933,25 +1965,50 @@ function Public3DMap({
           });
           state.currentBearingDeg = headingRes.bearingDeg;
           state.isTurning = headingRes.isTurning;
-          headingSettled = headingRes.settled;
+          cameraHeadingSettled = headingRes.settled;
         }
 
-        const headingDeg = state.currentBearingDeg;
-        latestLivePoseRef.current = { coords: pt, headingDeg };
-        displayOriginCoordsRef.current = pt;
-        userHeadingDegRef.current = headingDeg;
+        const cameraBearingDeg = state.currentBearingDeg;
+        const hasLiveCompass =
+          state.compassHeadingDeg !== null &&
+          Number.isFinite(state.compassHeadingDeg);
+        const targetArrowHeadingDeg = hasLiveCompass
+          ? (state.compassHeadingDeg as number)
+          : state.fallbackHeadingDeg !== null &&
+              Number.isFinite(state.fallbackHeadingDeg)
+            ? state.fallbackHeadingDeg
+            : cameraBearingDeg;
 
         // 4. Move & rotate WebGL user chevron + heading cone smoothly (zero DOM marker churn)
         if (userMarkerRef.current) {
           userMarkerRef.current.remove();
           userMarkerRef.current = null;
         }
-        syncUserLocationLayer(map, pt, headingDeg, {
-          isMock: false,
-          opacity: state.signalTier === "weak" ? 0.7 : 1,
-          dtSec: dt,
-          deadbandDeg: 0.5,
-        });
+        const renderedArrowHeading = syncUserLocationLayer(
+          map,
+          pt,
+          targetArrowHeadingDeg,
+          {
+            isMock: false,
+            opacity: state.signalTier === "weak" ? 0.7 : 1,
+            dtSec: dt,
+            deadbandDeg: hasLiveCompass ? USER_HEADING_DEADBAND_DEG : 0.5,
+          }
+        );
+
+        const arrowHeadingSettled =
+          !hasLiveCompass ||
+          Math.abs(
+            shortestAngleDiffDeg(
+              renderedArrowHeading,
+              state.compassHeadingDeg as number
+            )
+          ) < USER_HEADING_DEADBAND_DEG;
+        const headingSettled = cameraHeadingSettled && arrowHeadingSettled;
+
+        latestLivePoseRef.current = { coords: pt, headingDeg: renderedArrowHeading };
+        displayOriginCoordsRef.current = pt;
+        userHeadingDegRef.current = renderedArrowHeading;
 
         // 5. Throttle accuracy halo GeoJSON upload (only when moved >= 0.75m or accuracy changed)
         if (
@@ -1966,7 +2023,7 @@ function Public3DMap({
 
         // 6. Geometric X-Ray occlusion (internally throttled to 85ms)
         if (!isPreviewingRouteRef.current) {
-          applyGhostRef.current(pt, headingDeg);
+          applyGhostRef.current(pt, cameraBearingDeg);
         }
 
         // 7. Critically-damped 60 FPS navigation camera follow (supports both Top-Down & 3rd-Person)
@@ -1988,7 +2045,7 @@ function Public3DMap({
           );
           const lookAhead = offsetCoordsAlongBearing(
             pt,
-            headingDeg,
+            cameraBearingDeg,
             navCam.lookAheadMeters
           );
           const curCenter = map.getCenter();
@@ -1997,7 +2054,7 @@ function Public3DMap({
           const nextLat = curCenter.lat + (lookAhead[0] - curCenter.lat) * posAlpha;
 
           const curBearing = map.getBearing();
-          const bearingDiff = ((headingDeg - curBearing + 540) % 360) - 180;
+          const bearingDiff = ((cameraBearingDeg - curBearing + 540) % 360) - 180;
           const bearingAlpha = 1 - Math.exp(-CHASE_BEARING_DAMPING_SPEED * dt);
           const smoothBearing = curBearing + bearingDiff * bearingAlpha;
 
@@ -2258,9 +2315,13 @@ function Public3DMap({
 
         if (!isLocked) {
           stopLiveGlideLoop(true);
+          const resolvedHeading =
+            pose.compassHeadingDeg ??
+            pose.fallbackHeadingDeg ??
+            userHeadingDegRef.current;
           liveControllerRef.current?.updateLivePose(
             pose.displayCoords,
-            pose.compassHeadingDeg ?? userHeadingDegRef.current,
+            resolvedHeading,
             {
               followCamera: pose.followCamera,
               useJumpTo: false,
@@ -2268,6 +2329,52 @@ function Public3DMap({
               signalTier: pose.signalTier,
             }
           );
+
+          // Immediately render subtle dashed connector from real GPS to nearest route point while OFF_PATH
+          const connectorSrc = map.getSource("connector") as
+            | maplibregl.GeoJSONSource
+            | undefined;
+          if (connectorSrc) {
+            if (
+              pose.closestPointOnRoute &&
+              (pose.offPathDistanceM ?? 0) >= 6
+            ) {
+              connectorHasDataRef.current = true;
+              connectorSrc.setData({
+                type: "FeatureCollection",
+                features: [
+                  {
+                    type: "Feature",
+                    properties: {},
+                    geometry: {
+                      type: "LineString",
+                      coordinates: [
+                        [pose.displayCoords[1], pose.displayCoords[0]],
+                        [
+                          pose.closestPointOnRoute[1],
+                          pose.closestPointOnRoute[0],
+                        ],
+                      ],
+                    },
+                  },
+                  {
+                    type: "Feature",
+                    properties: {},
+                    geometry: {
+                      type: "Point",
+                      coordinates: [
+                        pose.closestPointOnRoute[1],
+                        pose.closestPointOnRoute[0],
+                      ],
+                    },
+                  },
+                ],
+              });
+            } else if (connectorHasDataRef.current) {
+              connectorHasDataRef.current = false;
+              connectorSrc.setData(EMPTY_FC);
+            }
+          }
           return;
         }
 
@@ -2339,6 +2446,7 @@ function Public3DMap({
         }
 
         g.compassHeadingDeg = pose.compassHeadingDeg;
+        g.fallbackHeadingDeg = pose.fallbackHeadingDeg ?? null;
         g.isStationary = pose.isStationary;
         g.followCamera = Boolean(pose.followCamera);
         g.accuracyMeters = pose.accuracyMeters ?? null;
@@ -2348,11 +2456,41 @@ function Public3DMap({
         ensureLiveGlideRunning();
       },
       updateCompassHeading: (headingDeg) => {
+        if (!Number.isFinite(headingDeg)) return;
         const g = liveGlideRef.current;
         g.compassHeadingDeg = headingDeg;
+        userHeadingDegRef.current = headingDeg;
+
         if (g.active) {
           g.lastTargetUpdateAt = performance.now();
           ensureLiveGlideRunning();
+          return;
+        }
+
+        // Also rotate user-location-chevron & user-location-cone immediately even when
+        // liveGlideRef.current.active === false (e.g. Locate Me before navigation or OFF_PATH)
+        const map = mapRef.current;
+        if (!map || isGuidedTourModeRef.current) return;
+        const renderState = userLocationRenderRef.current;
+        if (renderState.visible && renderState.coords) {
+          const effectiveHeading = syncUserLocationLayer(
+            map,
+            renderState.coords,
+            headingDeg,
+            {
+              isMock: mockGpsRef.current,
+              opacity: renderState.opacity,
+              deadbandDeg: USER_HEADING_DEADBAND_DEG,
+            }
+          );
+          if (
+            followUserRef.current &&
+            headingUpModeRef.current &&
+            !isNavigatingRef.current &&
+            !isPreviewingRouteRef.current
+          ) {
+            map.jumpTo({ bearing: effectiveHeading });
+          }
         }
       },
       notifyPdrWalkingState: ({ isWalking, hasConfirmedPdr }) => {
@@ -5917,19 +6055,21 @@ function Public3DMap({
                   <span className="truncate">{t("รีเซ็ตมุม", "Reset View")}</span>
                 </button>
 
-                <button
-                  type="button"
-                  onClick={() => {
-                    setLegendOpen((prev) => !prev);
-                    setControlsOpen(false);
-                  }}
-                  className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
-                >
-                  <Info className="w-3.5 h-3.5 shrink-0" />
-                  <span className="truncate">
-                    {t("คำอธิบายสี", "Color Legend")}
-                  </span>
-                </button>
+                {hasLegendContent && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLegendOpen((prev) => !prev);
+                      setControlsOpen(false);
+                    }}
+                    className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <Info className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">
+                      {t("คำอธิบายสี", "Color Legend")}
+                    </span>
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -6098,7 +6238,7 @@ function Public3DMap({
       )}
 
       {/* Bottom-Right Collapsible Legend & Desktop 360° Orbit Bar (neatly clears left floating card & mobile bottom sheet) */}
-      {!isNavigating && (
+      {!isNavigating && hasLegendContent && (
         <div
           ref={legendPopoverRef}
           className="absolute bottom-32 md:bottom-4 right-3 md:right-16 z-[400] flex flex-col items-end"
@@ -6119,63 +6259,38 @@ function Public3DMap({
                 </button>
               </div>
               <div className="grid grid-cols-1 gap-1.5">
-                {categories.filter((c) => c.show_in_legend).length > 0 ? (
-                  categories
-                    .filter((c) => c.show_in_legend)
-                    .map((cat) => (
+                {visibleLegendItems.map((item) => {
+                  const displayLabel =
+                    lang === "en" && item.label_en?.trim()
+                      ? item.label_en.trim()
+                      : item.label_th;
+                  return (
+                    <span
+                      key={`legend-3d-${item.id}-${item.sort_order}`}
+                      className="flex items-center gap-2 min-w-0"
+                    >
                       <span
-                        key={`legend-3d-${cat.id}`}
-                        className="flex items-center gap-2 min-w-0"
-                      >
-                        <span
-                          className="w-3 h-3 rounded-xs inline-block shrink-0 border border-black/10"
-                          style={{ backgroundColor: cat.color_hex }}
-                        />
-                        <span className="truncate">
-                          {getCategoryName(cat, lang)}
-                        </span>
-                      </span>
-                    ))
-                ) : (
-                  <>
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span className="w-3 h-3 rounded-xs bg-[#A61B29] inline-block shrink-0" />
-                      <span className="truncate">
-                        {t("อาคารอุบัติเหตุฉุกเฉินฯ", "Emergency & OPD Building")}
-                      </span>
+                        className="w-3 h-3 rounded-xs inline-block shrink-0 border border-black/10"
+                        style={{ backgroundColor: item.color }}
+                      />
+                      <span className="truncate">{displayLabel}</span>
                     </span>
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span className="w-3 h-3 rounded-xs bg-[#881337] inline-block shrink-0" />
-                      <span className="truncate">
-                        {t("ตึกร่มเย็น", "Romyen Building")}
-                      </span>
+                  );
+                })}
+                {hasActiveRoute && (
+                  <span
+                    className={`flex items-center gap-2 min-w-0 ${
+                      visibleLegendItems.length > 0
+                        ? "pt-1 border-t border-slate-100"
+                        : ""
+                    }`}
+                  >
+                    <span className="w-4 h-1.5 rounded-full bg-[#0EA5E9] inline-block shrink-0" />
+                    <span className="truncate">
+                      {t("เส้นทางนำทาง", "Navigation Route")}
                     </span>
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span className="w-3 h-3 rounded-xs bg-[#EAB308] inline-block shrink-0" />
-                      <span className="truncate">
-                        {t("ตึกร่มธรรม", "Romtham Building")}
-                      </span>
-                    </span>
-                    <span className="flex items-center gap-2 min-w-0">
-                      <span className="w-3 h-3 rounded-xs bg-[#4A83B4] inline-block shrink-0" />
-                      <span className="truncate">
-                        {t("อาคารหัวใจเพื่อแผ่นดิน", "Heart Center Building")}
-                      </span>
-                    </span>
-                  </>
+                  </span>
                 )}
-                <span className="flex items-center gap-2 pt-1 border-t border-slate-100 min-w-0">
-                  <span className="w-4 border-t-2 border-dashed border-[#FB923C] inline-block shrink-0" />
-                  <span className="truncate">
-                    {t("ทางเชื่อมมีหลังคา", "Covered Walkway")}
-                  </span>
-                </span>
-                <span className="flex items-center gap-2 min-w-0">
-                  <span className="w-4 h-1.5 rounded-full bg-[#0EA5E9] inline-block shrink-0" />
-                  <span className="truncate">
-                    {t("เส้นทางนำทาง", "Navigation Route")}
-                  </span>
-                </span>
               </div>
             </div>
           )}

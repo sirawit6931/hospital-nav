@@ -17,6 +17,7 @@ import {
   Image as ImageIcon,
   LayoutGrid,
   Loader2,
+  Palette,
   Pencil,
   Phone,
   Pipette,
@@ -39,11 +40,13 @@ import {
   getBuildingImages,
   type Category,
   type Department,
+  type MapLegendItem,
   type MapNode,
   type QuickMenuButton,
   type ServicePoint,
 } from "@/lib/api";
 import QuickMenuManager from "@/components/admin/QuickMenuManager";
+import MapLegendManager from "@/components/admin/MapLegendManager";
 import {
   BUILDING_STATUS_COLOR_SWATCHES,
   BUILDING_STATUS_PRESETS,
@@ -58,7 +61,11 @@ import {
 } from "@/lib/hospital3d";
 import { uploadCompressedImages } from "@/lib/imageUpload";
 
-type WorkspaceMode = "buildings" | "service_points" | "quick_menus";
+type WorkspaceMode =
+  | "buildings"
+  | "service_points"
+  | "quick_menus"
+  | "map_legend";
 
 const SERVICE_STATUS_OPTIONS: {
   value: "open" | "open_24h" | "maintenance";
@@ -456,6 +463,7 @@ export default function AdminBuildingsWorkspacePage() {
   const [departments, setDepartments] = useState<Department[]>([]);
   const [servicePoints, setServicePoints] = useState<ServicePoint[]>([]);
   const [quickMenus, setQuickMenus] = useState<QuickMenuButton[]>([]);
+  const [mapLegendItems, setMapLegendItems] = useState<MapLegendItem[]>([]);
   const [dataset3D, setDataset3D] = useState<SakonHospital3DDataset | null>(
     null
   );
@@ -557,19 +565,22 @@ export default function AdminBuildingsWorkspacePage() {
   const loadAll = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [nodesRes, catsRes, deptsRes, spRes, qmRes] = await Promise.all([
-        api.get<MapNode[]>("/api/admin/nodes"),
-        api.get<Category[]>("/api/admin/categories"),
-        api.get<Department[]>("/api/admin/departments"),
-        api.get<ServicePoint[]>("/api/admin/service-points"),
-        api.get<QuickMenuButton[]>("/api/admin/quick-menus"),
-      ]);
+      const [nodesRes, catsRes, deptsRes, spRes, qmRes, legendRes] =
+        await Promise.all([
+          api.get<MapNode[]>("/api/admin/nodes"),
+          api.get<Category[]>("/api/admin/categories"),
+          api.get<Department[]>("/api/admin/departments"),
+          api.get<ServicePoint[]>("/api/admin/service-points"),
+          api.get<QuickMenuButton[]>("/api/admin/quick-menus"),
+          api.get<MapLegendItem[]>("/api/map-legend"),
+        ]);
       const nodeList = Array.isArray(nodesRes.data) ? nodesRes.data : [];
       setNodes(nodeList);
       setCategories(Array.isArray(catsRes.data) ? catsRes.data : []);
       setDepartments(Array.isArray(deptsRes.data) ? deptsRes.data : []);
       setServicePoints(Array.isArray(spRes.data) ? spRes.data : []);
       setQuickMenus(Array.isArray(qmRes.data) ? qmRes.data : []);
+      setMapLegendItems(Array.isArray(legendRes.data) ? legendRes.data : []);
 
       // Load 3D GeoJSON + overrides in background to compute "วางบนแผนที่ 3D แล้ว" status badges
       Promise.allSettled([
@@ -1744,6 +1755,26 @@ export default function AdminBuildingsWorkspacePage() {
                 <span>หมวดหมู่</span>
                 <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
                   {quickMenus.length}
+                </span>
+              </button>
+
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === "map_legend"}
+                onClick={() => {
+                  setMode("map_legend");
+                  setEditorOpen(false);
+                }}
+                className={`pb-2.5 text-sm inline-flex items-center gap-2 border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer ${mode === "map_legend"
+                  ? "border-teal-700 text-slate-900 font-semibold"
+                  : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
+                  }`}
+              >
+                <Palette className="w-4 h-4 shrink-0" />
+                <span>คำอธิบายสี</span>
+                <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
+                  {mapLegendItems.filter((item) => item.is_visible).length}
                 </span>
               </button>
             </div>
@@ -3384,6 +3415,18 @@ export default function AdminBuildingsWorkspacePage() {
             buildings={buildings}
             quickMenus={quickMenus}
             onReload={loadAll}
+            showToast={showToast}
+          />
+        )}
+
+        {/* ==================== MAP COLOR LEGEND SUB-MODE ==================== */}
+        {mode === "map_legend" && (
+          <MapLegendManager
+            legendItems={mapLegendItems}
+            categories={categories}
+            dataset3D={dataset3D}
+            overrides3D={overrides3D}
+            onSaved={(saved) => setMapLegendItems(saved)}
             showToast={showToast}
           />
         )}

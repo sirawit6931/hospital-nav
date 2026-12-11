@@ -25,6 +25,68 @@ export interface Category {
   created_at?: string;
 }
 
+export interface MapLegendItem {
+  id: number;
+  label_th: string;
+  label_en: string;
+  color: string;
+  sort_order: number;
+  is_visible: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export const DEFAULT_MAP_LEGEND_ITEMS: MapLegendItem[] = [
+  {
+    id: 1,
+    label_th: "ฉุกเฉิน / OPD",
+    label_en: "Emergency / OPD",
+    color: "#A61B29",
+    sort_order: 1,
+    is_visible: true,
+  },
+  {
+    id: 2,
+    label_th: "ตึก 8 ชั้น / เฉพาะทาง",
+    label_en: "8-Floor / Specialty",
+    color: "#EAB308",
+    sort_order: 2,
+    is_visible: true,
+  },
+  {
+    id: 3,
+    label_th: "ตรวจ / รังสี / กายภาพ",
+    label_en: "Diagnostic / Radiology / Rehab",
+    color: "#1F8A70",
+    sort_order: 3,
+    is_visible: true,
+  },
+  {
+    id: 4,
+    label_th: "เด็ก / สูติฯ (ตึกร่มเย็น)",
+    label_en: "Pediatrics / OB (Romyen)",
+    color: "#881337",
+    sort_order: 4,
+    is_visible: true,
+  },
+  {
+    id: 5,
+    label_th: "ศูนย์หัวใจเพื่อแผ่นดิน",
+    label_en: "Heart Center",
+    color: "#4A83B4",
+    sort_order: 5,
+    is_visible: true,
+  },
+  {
+    id: 6,
+    label_th: "อาคารบริการและสนับสนุน",
+    label_en: "Support & Service Buildings",
+    color: "#6D4C41",
+    sort_order: 6,
+    is_visible: true,
+  },
+];
+
 export interface ServicePoint {
   id: number;
   node_id: number | null;

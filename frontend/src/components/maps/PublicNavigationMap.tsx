@@ -31,12 +31,15 @@ import {
   RotateCcw,
   X,
 } from "lucide-react";
-import type {
-  Category,
-  MapNode,
-  PublicWalkwayEdge,
-  RouteResponse,
+import {
+  DEFAULT_MAP_LEGEND_ITEMS,
+  type Category,
+  type MapLegendItem,
+  type MapNode,
+  type PublicWalkwayEdge,
+  type RouteResponse,
 } from "@/lib/api";
+import { useLanguage } from "@/contexts/LanguageContext";
 import {
   ESRI_SATELLITE_ATTRIBUTION,
   ESRI_SATELLITE_URL,
@@ -70,6 +73,7 @@ interface PublicNavigationMapProps {
   buildings: MapNode[];
   walkwayEdges?: PublicWalkwayEdge[];
   categories?: Category[];
+  mapLegendItems?: MapLegendItem[] | null;
   displayOriginCoords: [number, number];
   rawOriginCoords: [number, number];
   userHeadingDeg: number;
@@ -272,6 +276,7 @@ export default function PublicNavigationMap({
   buildings,
   walkwayEdges = [],
   categories = [],
+  mapLegendItems = null,
   displayOriginCoords,
   rawOriginCoords,
   userHeadingDeg,
@@ -309,11 +314,32 @@ export default function PublicNavigationMap({
   onChangeMockProgress,
   onResetMockWalk,
 }: PublicNavigationMapProps) {
+  const { lang, t } = useLanguage();
   const [campusDataset, setCampusDataset] =
     useState<SakonHospital3DDataset | null>(cachedCampusDataset);
   const [resetTrigger, setResetTrigger] = useState(0);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
+
+  const hasActiveRoute = Boolean(
+    routeData && Array.isArray(routeData.path) && routeData.path.length >= 2
+  );
+
+  const visibleLegendItems = useMemo(() => {
+    const source =
+      mapLegendItems == null ? DEFAULT_MAP_LEGEND_ITEMS : mapLegendItems;
+    return [...source]
+      .filter((item) => item.is_visible)
+      .sort((a, b) => a.sort_order - b.sort_order || a.id - b.id);
+  }, [mapLegendItems]);
+
+  const hasLegendContent = visibleLegendItems.length > 0 || hasActiveRoute;
+
+  useEffect(() => {
+    if (!hasLegendContent) {
+      setLegendOpen(false);
+    }
+  }, [hasLegendContent]);
 
   const controlsPopoverRef = useRef<HTMLDivElement | null>(null);
   const legendPopoverRef = useRef<HTMLDivElement | null>(null);
@@ -965,7 +991,7 @@ export default function PublicNavigationMap({
       )}
 
       {/* Bottom-Right Collapsible Legend Button (Desktop only; keeps mobile bottom sheet uncluttered) */}
-      {!isNavigating && (
+      {!isNavigating && hasLegendContent && (
       <div
         ref={legendPopoverRef}
         className="hidden md:flex flex-col items-end absolute bottom-4 right-16 z-[400]"
@@ -973,55 +999,51 @@ export default function PublicNavigationMap({
         {legendOpen && (
           <div className="mb-2 w-60 rounded-2xl bg-white/96 backdrop-blur-xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-2 text-xs font-semibold text-slate-700">
             <div className="flex items-center justify-between pb-1 border-b border-slate-100">
-              <span className="text-[#0F172A] font-bold">คำอธิบายสีแผนที่</span>
+              <span className="text-[#0F172A] font-bold">
+                {t("คำอธิบายสีแผนที่", "Map Color Legend")}
+              </span>
               <button
                 type="button"
                 onClick={() => setLegendOpen(false)}
-                aria-label="ปิดคำอธิบายสี"
+                aria-label={t("ปิดคำอธิบายสี", "Close color legend")}
                 className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             </div>
             <div className="grid grid-cols-1 gap-1.5">
-              {categories
-                .filter((c) => c.show_in_legend)
-                .map((cat) => (
+              {visibleLegendItems.map((item) => {
+                const displayLabel =
+                  lang === "en" && item.label_en?.trim()
+                    ? item.label_en.trim()
+                    : item.label_th;
+                return (
                   <span
-                    key={`legend-2d-${cat.id}`}
-                    className="flex items-center gap-2"
+                    key={`legend-2d-${item.id}-${item.sort_order}`}
+                    className="flex items-center gap-2 min-w-0"
                   >
                     <span
-                      className="w-3 h-3 rounded-full inline-block shrink-0 border border-black/10"
-                      style={{ backgroundColor: cat.color_hex }}
+                      className="w-3 h-3 rounded-xs inline-block shrink-0 border border-black/10"
+                      style={{ backgroundColor: item.color }}
                     />
-                    <span className="truncate">{cat.name}</span>
+                    <span className="truncate">{displayLabel}</span>
                   </span>
-                ))}
-              <span className="flex items-center gap-2 pt-1 border-t border-slate-100">
+                );
+              })}
+              {hasActiveRoute && (
                 <span
-                  className={`w-3 h-3 rounded-full inline-block shrink-0 ${
-                    mockGpsEnabled ? "bg-amber-500" : "bg-[#0F766E]"
+                  className={`flex items-center gap-2 min-w-0 ${
+                    visibleLegendItems.length > 0
+                      ? "pt-1 border-t border-slate-100"
+                      : ""
                   }`}
-                />
-                {mockGpsEnabled ? "พิกัดจำลอง" : "จุดเริ่มต้น"}
-              </span>
-              <span className="flex items-center gap-2">
-                <span className="w-3 h-3 rounded-full bg-[#BE123C] inline-block shrink-0" />
-                ปลายทาง
-              </span>
-              <span className="flex items-center gap-2">
-                <span className="w-4 border-t-2 border-dashed border-[#0F766E] inline-block shrink-0" />
-                ขอบเขต รพ.สกลนคร
-              </span>
-              <span className="flex items-center gap-2">
-                <span className="w-4 border-t-2 border-dashed border-[#FB923C] inline-block shrink-0" />
-                ทางเชื่อมมีหลังคา
-              </span>
-              <span className="flex items-center gap-2">
-                <span className="w-4 h-1.5 rounded-full bg-[#0EA5E9] inline-block shrink-0" />
-                เส้นทางเดิน
-              </span>
+                >
+                  <span className="w-4 h-1.5 rounded-full bg-[#0EA5E9] inline-block shrink-0" />
+                  <span className="truncate">
+                    {t("เส้นทางนำทาง", "Navigation Route")}
+                  </span>
+                </span>
+              )}
             </div>
           </div>
         )}
@@ -1029,7 +1051,7 @@ export default function PublicNavigationMap({
         <button
           type="button"
           onClick={() => setLegendOpen((prev) => !prev)}
-          title="คำอธิบายสี"
+          title={t("คำอธิบายสี", "Color Legend")}
           aria-expanded={legendOpen}
           className={`h-9 px-3 rounded-xl border shadow-sm text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
             legendOpen
@@ -1038,7 +1060,7 @@ export default function PublicNavigationMap({
           }`}
         >
           <Info className="w-3.5 h-3.5" />
-          <span>คำอธิบายสี</span>
+          <span>{t("คำอธิบายสี", "Color Legend")}</span>
         </button>
       </div>
       )}

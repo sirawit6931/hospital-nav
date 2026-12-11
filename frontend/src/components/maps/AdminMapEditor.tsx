@@ -86,32 +86,78 @@ interface AdminMapEditorProps {
   isRefreshing?: boolean;
 }
 
+function computeAdminNodeScale(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 0.88;
+  if (zoom <= 15.5) return 0.48;
+  if (zoom <= 17.5) {
+    return 0.48 + ((zoom - 15.5) / 2.0) * (0.88 - 0.48);
+  }
+  if (zoom < 20.0) {
+    return 0.88 + ((zoom - 17.5) / 2.5) * (1.15 - 0.88);
+  }
+  return 1.15;
+}
+
+function computeAdminNodeRing(zoom: number): number {
+  if (!Number.isFinite(zoom)) return 2.0;
+  if (zoom <= 15.5) return 1.8;
+  if (zoom <= 17.5) {
+    return 1.8 + ((zoom - 15.5) / 2.0) * (2.0 - 1.8);
+  }
+  if (zoom < 20.0) {
+    return 2.0 + ((zoom - 17.5) / 2.5) * (2.2 - 2.0);
+  }
+  return 2.2;
+}
+
 function createAdminNodeIcon(
-  isBuilding: boolean,
+  node: MapNode,
   isSelectedSource: boolean,
   isDeleteMode: boolean
 ) {
-  const size = isBuilding ? 24 : 16;
+  const isArrivalPoint =
+    !node.is_building && node.node_type === "building_entrance";
+  const isIndoorNode =
+    !node.is_building && !isArrivalPoint && Boolean(node.building_node_id);
+  const size = node.is_building
+    ? 22
+    : isArrivalPoint
+      ? 18
+      : isIndoorNode
+        ? 15
+        : 12;
+  const hitSize = Math.max(20, size);
+  const typeColor: Record<string, string> = {
+    building_entrance: "#F97316",
+    indoor_walkway: "#7C3AED",
+    elevator: "#9333EA",
+    stairs: "#6366F1",
+  };
   const bg = isSelectedSource
     ? "#F59E0B"
     : isDeleteMode
-    ? "#DC2626"
-    : isBuilding
-    ? "#0F766E"
-    : "#1D4ED8";
+      ? "#DC2626"
+      : node.is_building
+        ? "#0F766E"
+        : isArrivalPoint
+          ? "#F97316"
+          : typeColor[node.node_type || ""] ||
+            (isIndoorNode ? "#7C3AED" : "#2563EB");
 
-  const ring = isSelectedSource
-    ? `<span style="position:absolute;inset:-6px;border-radius:9999px;border:3px solid #F59E0B;opacity:0.85;"></span>`
-    : "";
+  const dotShadow = isArrivalPoint
+    ? "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 0 0 calc(var(--admin-node-ring, 2px) + 2.5px) rgba(249,115,22,0.32),0 2px 6px rgba(15,23,42,0.38)"
+    : "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 2px 6px rgba(15,23,42,0.38)";
 
   return L.divIcon({
     className: "",
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size / 2],
+    iconSize: [hitSize, hitSize],
+    iconAnchor: [hitSize / 2, hitSize / 2],
     html: `
-      <div style="position:relative;width:${size}px;height:${size}px;display:flex;align-items:center;justify-content:center;">
-        ${ring}
-        <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${bg};border:2.5px solid #FFFFFF;box-shadow:0 2px 8px rgba(15,23,42,0.45);display:block;"></span>
+      <div class="admin-node-marker" ${isSelectedSource ? 'data-selected="true"' : ""} style="width:${hitSize}px;height:${hitSize}px;">
+        <span class="admin-node-scale-wrap">
+          ${isSelectedSource ? `<span class="admin-node-selected-ring"></span>` : ""}
+          <span class="admin-node-dot" style="width:${size}px;height:${size}px;background:${bg};box-shadow:${dotShadow};"></span>
+        </span>
       </div>
     `,
   });
@@ -142,12 +188,39 @@ function MapAutoController({ resetTrigger }: { resetTrigger: number }) {
 
   useEffect(() => {
     const container = map.getContainer();
-    if (!container || typeof ResizeObserver === "undefined") return;
+    if (!container) return;
+
+    const syncZoomScaleVars = () => {
+      const z = map.getZoom();
+      container.style.setProperty(
+        "--admin-node-scale",
+        computeAdminNodeScale(z).toFixed(4)
+      );
+      container.style.setProperty(
+        "--admin-node-ring",
+        `${computeAdminNodeRing(z).toFixed(2)}px`
+      );
+    };
+
+    syncZoomScaleVars();
+    map.on("zoom", syncZoomScaleVars);
+    map.on("zoomend", syncZoomScaleVars);
+
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        map.off("zoom", syncZoomScaleVars);
+        map.off("zoomend", syncZoomScaleVars);
+      };
+    }
     const ro = new ResizeObserver(() => {
       map.invalidateSize();
     });
     ro.observe(container);
-    return () => ro.disconnect();
+    return () => {
+      map.off("zoom", syncZoomScaleVars);
+      map.off("zoomend", syncZoomScaleVars);
+      ro.disconnect();
+    };
   }, [map]);
 
   useEffect(() => {
@@ -447,7 +520,7 @@ export default function AdminMapEditor({
         {nodes.map((node) => {
           const isSelectedSource = selectedSourceNodeId === node.id;
           const icon = createAdminNodeIcon(
-            node.is_building,
+            node,
             isSelectedSource,
             mode === "delete"
           );

@@ -621,17 +621,38 @@ export function calculateBearing(
   return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
+export type CompassHeadingSource = "webkit" | "absolute" | "fallback";
+
+export interface ExtractedCompassHeading {
+  headingDeg: number;
+  source: CompassHeadingSource;
+}
+
+function getScreenOrientationAngle(): number {
+  if (typeof window === "undefined") return 0;
+  const screenAngle = window.screen?.orientation?.angle;
+  if (typeof screenAngle === "number" && Number.isFinite(screenAngle)) {
+    return screenAngle;
+  }
+  const legacyAngle = (window as Window & { orientation?: number }).orientation;
+  if (typeof legacyAngle === "number" && Number.isFinite(legacyAngle)) {
+    return legacyAngle;
+  }
+  return 0;
+}
+
 /**
- * Computes true-North clockwise compass heading (0 = North, 90 = East, 180 = South, 270 = West)
- * from a DeviceOrientationEvent with tilt compensation:
- * - iOS Safari: uses `webkitCompassHeading` (already tilt-compensated true North).
- * - Android Chrome: strictly requires `ev.absolute === true` (from `deviceorientationabsolute`)
- *   so non-absolute relative orientation events never corrupt true North, and applies W3C Z-X'-Y''
- *   tilt compensation + screen orientation angle.
+ * Extracts true-North clockwise compass heading (0 = North, 90 = East, 180 = South, 270 = West)
+ * along with its source across iOS & Android:
+ * - iOS (`webkit`): `webkitCompassHeading` compensated for screen orientation angle.
+ * - Android (`absolute`): `deviceorientationabsolute` or `ev.absolute === true` using `(360 - alpha + screenAngle) % 360`.
+ * - Fallback (`fallback`): standard `deviceorientation` `alpha` when `deviceorientationabsolute` is unavailable.
  */
-export function computeCompassHeadingFromOrientation(
-  ev: DeviceOrientationEvent
-): number | null {
+export function extractCompassHeadingFromOrientation(
+  ev: DeviceOrientationEvent,
+  isAbsoluteEvent = false
+): ExtractedCompassHeading | null {
+  const screenAngle = getScreenOrientationAngle();
   const webkitHeading = (
     ev as DeviceOrientationEvent & { webkitCompassHeading?: number }
   ).webkitCompassHeading;
@@ -641,50 +662,36 @@ export function computeCompassHeadingFromOrientation(
     !Number.isNaN(webkitHeading) &&
     webkitHeading >= 0
   ) {
-    return ((webkitHeading % 360) + 360) % 360;
+    return {
+      headingDeg: ((webkitHeading + screenAngle) % 360 + 360) % 360,
+      source: "webkit",
+    };
   }
 
-  // Strictly require absolute orientation so relative gyro alpha doesn't point randomly
-  if (!ev.absolute || typeof ev.alpha !== "number" || Number.isNaN(ev.alpha)) {
+  if (typeof ev.alpha !== "number" || Number.isNaN(ev.alpha)) {
     return null;
   }
 
-  const degToRad = Math.PI / 180;
-  const alpha = ev.alpha * degToRad;
-  const beta = (typeof ev.beta === "number" && !Number.isNaN(ev.beta) ? ev.beta : 0) * degToRad;
-  const gamma = (typeof ev.gamma === "number" && !Number.isNaN(ev.gamma) ? ev.gamma : 0) * degToRad;
+  const headingDeg = ((360 - ev.alpha + screenAngle) % 360 + 360) % 360;
+  const isAbsolute = isAbsoluteEvent || ev.absolute === true;
+  return {
+    headingDeg,
+    source: isAbsolute ? "absolute" : "fallback",
+  };
+}
 
-  const cA = Math.cos(alpha);
-  const sA = Math.sin(alpha);
-  const cB = Math.cos(beta);
-  const sB = Math.sin(beta);
-  const cG = Math.cos(gamma);
-  const sG = Math.sin(gamma);
-
-  // Use device top edge (+Y) when held flat or tilted up naturally (|beta| <= 70 deg),
-  // which is immune to hand roll (gamma). Switch to back camera (-Z) when held nearly vertical.
-  let vxEast: number;
-  let vyNorth: number;
-  if (Math.abs(ev.beta ?? 0) > 70) {
-    vxEast = -cA * sG - sA * sB * cG;
-    vyNorth = -sA * sG + cA * sB * cG;
-  } else {
-    vxEast = -sA * cB;
-    vyNorth = cA * cB;
-  }
-
-  if (Math.hypot(vxEast, vyNorth) < 1e-4) {
+/**
+ * Computes true-North clockwise compass heading (0 = North, 90 = East, 180 = South, 270 = West)
+ * from a DeviceOrientationEvent. Kept for backwards compatibility.
+ */
+export function computeCompassHeadingFromOrientation(
+  ev: DeviceOrientationEvent
+): number | null {
+  const extracted = extractCompassHeadingFromOrientation(ev, false);
+  if (!extracted || extracted.source === "fallback") {
     return null;
   }
-
-  let heading = (Math.atan2(vxEast, vyNorth) * 180) / Math.PI;
-  const screenAngle =
-    typeof window !== "undefined" &&
-    typeof window.screen?.orientation?.angle === "number"
-      ? window.screen.orientation.angle
-      : 0;
-  heading = (heading + screenAngle + 360) % 360;
-  return heading;
+  return extracted.headingDeg;
 }
 
 /**

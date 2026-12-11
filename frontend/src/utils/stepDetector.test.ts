@@ -289,4 +289,58 @@ describe("Progressive-Enhancement Step-Detection PDR Engine", () => {
       `Wheelchair GPS progress must advance uninterrupted with 0 PDR steps, got s=${lastRes.lockedProgressS}`
     );
   });
+
+  it("pauses 1D PDR forward advancement when live compass faces > 65 deg off the active route segment and resumes when aligned", () => {
+    const filter = createHospitalGpsFilter();
+    let t = 1_700_400_000_000;
+
+    // Lock ON_PATH_LOCKED at s = 15m on Northbound segment (bearing = 0 deg)
+    const pStart = offsetLatLng(15, 0);
+    const r0 = filter.process(
+      { lat: pStart[0], lng: pStart[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, compassHeadingDeg: 5 }
+    );
+    assert.equal(r0.routeLockState, "ON_PATH_LOCKED");
+
+    // Aligned step (compass = 20 deg, diff = 20 deg <= 65 deg) -> advances normally
+    t += 550;
+    const stepAligned = filter.applyPdrStep(0.65, t, 20);
+    assert.ok(stepAligned !== null);
+    assert.equal(stepAligned.accepted, true);
+    assert.equal(stepAligned.gatedByHeading, false);
+    const sAfterAligned = stepAligned.lockedProgressS;
+    assert.ok(sAfterAligned > 15.5);
+
+    // User turns 90 deg East (diff = 90 deg > 65 deg) and walks down a side path:
+    // Step 1 primes misaligned count, Step 2+ MUST pause 1D PDR forward advancement
+    t += 550;
+    const stepMis1 = filter.applyPdrStep(0.65, t, 90);
+    assert.ok(stepMis1 !== null);
+    const sAfterMis1 = stepMis1.lockedProgressS;
+
+    t += 550;
+    const stepMis2 = filter.applyPdrStep(0.65, t, 95);
+    assert.ok(stepMis2 !== null);
+    assert.equal(stepMis2.accepted, false, "2nd consecutive misaligned step (>65 deg) must be gated");
+    assert.equal(stepMis2.gatedByHeading, true);
+    assert.equal(stepMis2.lockedProgressS, sAfterMis1, "Gated PDR step must not advance lockedProgressS");
+    assert.equal(filter.getPdrDiagnostics().gatedByHeading, true);
+
+    // Walking 180 deg backward -> stays gated and does NOT push marker forward
+    t += 550;
+    const stepBackward = filter.applyPdrStep(0.65, t, 180);
+    assert.ok(stepBackward !== null);
+    assert.equal(stepBackward.accepted, false);
+    assert.equal(stepBackward.gatedByHeading, true);
+    assert.equal(stepBackward.lockedProgressS, sAfterMis1);
+
+    // Turn back to face route (350 deg -> diff = 10 deg <= 65 deg) -> PDR resumes immediately
+    t += 550;
+    const stepResume = filter.applyPdrStep(0.65, t, 350);
+    assert.ok(stepResume !== null);
+    assert.equal(stepResume.accepted, true);
+    assert.equal(stepResume.gatedByHeading, false);
+    assert.ok(stepResume.lockedProgressS > sAfterMis1);
+    assert.equal(filter.getPdrDiagnostics().gatedByHeading, false);
+  });
 });

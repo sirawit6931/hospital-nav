@@ -205,6 +205,7 @@ func main() {
 		api.GET("/service-points", handlers.GetPublicServicePoints)
 		api.GET("/announcements", handlers.GetPublicAnnouncements)
 		api.GET("/quick-menus", handlers.GetPublicQuickMenus)
+		api.GET("/map-legend", handlers.GetMapLegend)
 
 		// Public admin authentication & logout
 		api.POST("/admin/login", handlers.AdminLogin)
@@ -274,6 +275,9 @@ func main() {
 			admin.PUT("/quick-menus/:id", handlers.UpdateQuickMenu)
 			admin.DELETE("/quick-menus/:id", handlers.DeleteQuickMenu)
 
+			// Map Color Legend
+			admin.PUT("/map-legend", handlers.SaveMapLegend)
+
 			// Survey Tracks (legacy + upgraded /survey-tracks endpoints with append, merge, split)
 			admin.GET("/surveys", handlers.GetSurveys)
 			admin.POST("/surveys", handlers.CreateSurvey)
@@ -293,8 +297,9 @@ func main() {
 			// 3D Model Overrides & Custom Extruded Wings
 			admin.PUT("/map-3d-overrides", handlers.SaveMap3DOverrides)
 
-			// Full JSON Backup Export
+			// Full JSON Backup Export & Atomic Restore
 			admin.GET("/export", handlers.ExportAllBackup)
+			admin.POST("/backup/restore", handlers.RestoreBackup)
 
 			// Audit Logs & Rollback
 			admin.GET("/audit-logs", handlers.GetAuditLogs)

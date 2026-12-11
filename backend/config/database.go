@@ -837,6 +837,88 @@ func MigrateAndSeedAdminTables() error {
 		log.Printf("Warning: failed to migrate/seed quick menu buttons: %v", err)
 	}
 
+	// 10. Create map_legend_items table (non-destructive) and seed default building color legend items when empty
+	if err := migrateAndSeedMapLegendItems(); err != nil {
+		log.Printf("Warning: failed to migrate/seed map legend items: %v", err)
+	}
+
+	return nil
+}
+
+func migrateAndSeedMapLegendItems() error {
+	createSQL := `
+		CREATE TABLE IF NOT EXISTS map_legend_items (
+			id SERIAL PRIMARY KEY,
+			label_th TEXT NOT NULL,
+			label_en TEXT NOT NULL DEFAULT '',
+			color VARCHAR(16) NOT NULL DEFAULT '#0F766E',
+			sort_order INT NOT NULL DEFAULT 0,
+			is_visible BOOLEAN NOT NULL DEFAULT TRUE,
+			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+		);
+	`
+	if err := DB.Exec(createSQL).Error; err != nil {
+		return fmt.Errorf("failed to create map_legend_items table: %w", err)
+	}
+
+	var count int64
+	if err := DB.Model(&models.MapLegendItem{}).Count(&count).Error; err != nil {
+		return err
+	}
+	if count > 0 {
+		return nil
+	}
+
+	defaults := []models.MapLegendItem{
+		{
+			LabelTh:   "ฉุกเฉิน / OPD",
+			LabelEn:   "Emergency / OPD",
+			Color:     "#A61B29",
+			SortOrder: 1,
+			IsVisible: true,
+		},
+		{
+			LabelTh:   "ตึก 8 ชั้น / เฉพาะทาง",
+			LabelEn:   "8-Floor / Specialty",
+			Color:     "#EAB308",
+			SortOrder: 2,
+			IsVisible: true,
+		},
+		{
+			LabelTh:   "ตรวจ / รังสี / กายภาพ",
+			LabelEn:   "Diagnostic / Radiology / Rehab",
+			Color:     "#1F8A70",
+			SortOrder: 3,
+			IsVisible: true,
+		},
+		{
+			LabelTh:   "เด็ก / สูติฯ (ตึกร่มเย็น)",
+			LabelEn:   "Pediatrics / OB (Romyen)",
+			Color:     "#881337",
+			SortOrder: 4,
+			IsVisible: true,
+		},
+		{
+			LabelTh:   "ศูนย์หัวใจเพื่อแผ่นดิน",
+			LabelEn:   "Heart Center",
+			Color:     "#4A83B4",
+			SortOrder: 5,
+			IsVisible: true,
+		},
+		{
+			LabelTh:   "อาคารบริการและสนับสนุน",
+			LabelEn:   "Support & Service Buildings",
+			Color:     "#6D4C41",
+			SortOrder: 6,
+			IsVisible: true,
+		},
+	}
+
+	if err := DB.Create(&defaults).Error; err != nil {
+		return fmt.Errorf("failed to seed map_legend_items: %w", err)
+	}
+	log.Printf("Seeded %d default map_legend_items", len(defaults))
 	return nil
 }
 

@@ -274,3 +274,19 @@ type QuickMenuButton struct {
 func (QuickMenuButton) TableName() string {
 	return "quick_menu_buttons"
 }
+
+// MapLegendItem represents a configurable building color legend row in the `map_legend_items` table.
+type MapLegendItem struct {
+	ID        uint      `gorm:"primaryKey;column:id" json:"id"`
+	LabelTh   string    `gorm:"column:label_th;type:text;not null" json:"label_th"`
+	LabelEn   string    `gorm:"column:label_en;type:text;not null;default:''" json:"label_en"`
+	Color     string    `gorm:"column:color;type:varchar(16);not null;default:'#0F766E'" json:"color"`
+	SortOrder int       `gorm:"column:sort_order;not null;default:0" json:"sort_order"`
+	IsVisible bool      `gorm:"column:is_visible;not null;default:true" json:"is_visible"`
+	CreatedAt time.Time `gorm:"column:created_at;autoCreateTime" json:"created_at"`
+	UpdatedAt time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+}
+
+func (MapLegendItem) TableName() string {
+	return "map_legend_items"
+}

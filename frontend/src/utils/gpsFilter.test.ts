@@ -235,7 +235,7 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
     );
   });
 
-  it("unlocks cleanly to OFF_PATH only after 3 consecutive confident (<= 15m) fixes 25m off-path", () => {
+  it("unlocks cleanly to OFF_PATH only after 3 consecutive confident (<= 15m) fixes 25m off-path sustained >= 3.0s", () => {
     const filter = createHospitalGpsFilter();
     let t = 1_700_000_300_000;
 
@@ -249,9 +249,9 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
 
     const pOff25 = offsetLatLng(20, 25);
 
-    // Fix 1 & 2 at 25m off-path with accuracy 12m -> MUST stay ON_PATH_LOCKED
+    // Fix 1 & 2 at 25m off-path with accuracy 12m (0s and 1.5s elapsed) -> MUST stay ON_PATH_LOCKED
     for (let i = 1; i <= 2; i++) {
-      t += 1000;
+      t += 1500;
       const r = filter.process(
         { lat: pOff25[0], lng: pOff25[1], accuracy: 12, timestamp: t },
         { activeRoutePath: L_ROUTE, isNavigating: true }
@@ -259,8 +259,8 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
       assert.equal(r.routeLockState, "ON_PATH_LOCKED", `Fix ${i} should remain ON_PATH_LOCKED`);
     }
 
-    // Fix 3 at 25m off-path with accuracy 12m -> cleanly unlocks to OFF_PATH
-    t += 1000;
+    // Fix 3 at 25m off-path with accuracy 12m (3.0s sustained elapsed) -> cleanly unlocks to OFF_PATH
+    t += 1500;
     const r3 = filter.process(
       { lat: pOff25[0], lng: pOff25[1], accuracy: 12, timestamp: t },
       { activeRoutePath: L_ROUTE, isNavigating: true }
@@ -527,5 +527,205 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
       endRes.lockedProgressS! <= endRes.totalRouteLengthM + 1e-6,
       `Locked progress must clamp to route end (${endRes.lockedProgressS} <= ${endRes.totalRouteLengthM})`
     );
+  });
+
+  it("unlocks on sustained good GPS (>13m for >=3.0s, >=3 readings) while rejecting single spikes and triggering Auto-Reroute with 8s cooldown", () => {
+    const filter = createHospitalGpsFilter();
+    let t = 1_700_001_000_000;
+
+    // Lock ON_PATH_LOCKED at s = 15m
+    const pOn = offsetLatLng(15, 0);
+    const r0 = filter.process(
+      { lat: pOn[0], lng: pOn[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(r0.routeLockState, "ON_PATH_LOCKED");
+
+    // Single noisy spike 16m east -> stays ON_PATH_LOCKED
+    t += 1000;
+    const pSpike = offsetLatLng(15, 16);
+    const rSpike = filter.process(
+      { lat: pSpike[0], lng: pSpike[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rSpike.routeLockState, "ON_PATH_LOCKED");
+
+    // Immediately back on path -> resets streak
+    t += 1000;
+    const rBackOn = filter.process(
+      { lat: pOn[0], lng: pOn[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rBackOn.routeLockState, "ON_PATH_LOCKED");
+
+    // Now walk intentionally 14.5m east (> 13m threshold) with good 10m GPS
+    const pOff14 = offsetLatLng(18, 14.5);
+    t += 1000; // elapsed 0s (reading #1)
+    assert.equal(
+      filter.process(
+        { lat: pOff14[0], lng: pOff14[1], accuracy: 10, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      ).routeLockState,
+      "ON_PATH_LOCKED"
+    );
+    t += 1000; // elapsed 1.0s (reading #2)
+    assert.equal(
+      filter.process(
+        { lat: pOff14[0], lng: pOff14[1], accuracy: 10, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      ).routeLockState,
+      "ON_PATH_LOCKED"
+    );
+    t += 1000; // elapsed 2.0s (reading #3, still < 3.0s) -> must still hold
+    assert.equal(
+      filter.process(
+        { lat: pOff14[0], lng: pOff14[1], accuracy: 10, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      ).routeLockState,
+      "ON_PATH_LOCKED"
+    );
+    t += 1000; // elapsed 3.0s (reading #4) -> unlocks cleanly to OFF_PATH!
+    const rUnlock = filter.process(
+      { lat: pOff14[0], lng: pOff14[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rUnlock.routeLockState, "OFF_PATH");
+    assert.equal(rUnlock.isSnappedToRoute, false);
+    assert.equal(rUnlock.shouldReroute, false, "14.5m at 3.0s waits until >=4.5s or >16m for Auto-Reroute");
+
+    // Continue walking off-route to 4.5s elapsed -> triggers Auto-Reroute
+    t += 1500;
+    const rReroute = filter.process(
+      { lat: pOff14[0], lng: pOff14[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rReroute.routeLockState, "OFF_PATH");
+    assert.equal(rReroute.shouldReroute, true, "Sustained >=4.5s OFF_PATH must trigger Auto-Reroute");
+
+    // Immediate next reading within 8s cooldown -> must NOT spam Auto-Reroute
+    t += 2000;
+    const pOff18 = offsetLatLng(20, 18);
+    const rCooldown = filter.process(
+      { lat: pOff18[0], lng: pOff18[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rCooldown.shouldReroute, false, "8s cooldown must prevent Auto-Reroute spam");
+  });
+
+  it("unlocks on sustained moderate GPS (15-30m acc, >max(18, 0.75*acc) for >=4.5s same side) and rejects oscillating left-right jitter", () => {
+    const filter = createHospitalGpsFilter();
+    let t = 1_700_001_200_000;
+
+    // Lock ON_PATH_LOCKED at s = 20m
+    const pOn = offsetLatLng(20, 0);
+    filter.process(
+      { lat: pOn[0], lng: pOn[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+
+    // Oscillating moderate GPS (accuracy = 24m -> threshold = max(18, 18) = 18m) bouncing East (+22m) & West (-22m)
+    for (let i = 0; i < 6; i++) {
+      t += 1500;
+      const sideSign = i % 2 === 0 ? 1 : -1;
+      const pOsc = offsetLatLng(20, sideSign * 22);
+      const rOsc = filter.process(
+        { lat: pOsc[0], lng: pOsc[1], accuracy: 24, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      );
+      assert.equal(
+        rOsc.routeLockState,
+        "ON_PATH_LOCKED",
+        `Oscillating side-flip #${i + 1} must NOT unlock`
+      );
+    }
+
+    // Now sustained moderate GPS (accuracy = 28m -> threshold = max(18, 21) = 21m) on SAME side (+23m East)
+    const pModEast = offsetLatLng(22, 23);
+    // Reading 1 (t+1.5s, elapsed 0s), Reading 2 (elapsed 1.5s), Reading 3 (elapsed 3.0s) -> still ON_PATH_LOCKED (< 4.5s)
+    for (let i = 1; i <= 3; i++) {
+      t += 1500;
+      const r = filter.process(
+        { lat: pModEast[0], lng: pModEast[1], accuracy: 28, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      );
+      assert.equal(
+        r.routeLockState,
+        "ON_PATH_LOCKED",
+        `Moderate same-side fix #${i} (< 4.5s) must remain locked`
+      );
+    }
+
+    // Reading 4 (elapsed 4.5s) -> cleanly unlocks to OFF_PATH!
+    t += 1500;
+    const rModUnlock = filter.process(
+      { lat: pModEast[0], lng: pModEast[1], accuracy: 28, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rModUnlock.routeLockState, "OFF_PATH");
+    assert.equal(rModUnlock.isSnappedToRoute, false);
+  });
+
+  it("re-locks cleanly to ON_PATH_LOCKED when returning within <= 9m for 2 consecutive readings, and resets cleanly on notifyRouteChanged", () => {
+    const filter = createHospitalGpsFilter();
+    let t = 1_700_001_400_000;
+
+    // Lock on at s = 20m
+    const pOn = offsetLatLng(20, 0);
+    filter.process(
+      { lat: pOn[0], lng: pOn[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+
+    // Unlock to OFF_PATH (16m East for 3.0s)
+    const pOff = offsetLatLng(20, 16);
+    for (let i = 0; i < 3; i++) {
+      t += 1500;
+      filter.process(
+        { lat: pOff[0], lng: pOff[1], accuracy: 10, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      );
+    }
+    assert.equal(filter.getRouteLockState(), "OFF_PATH");
+
+    // Walk to 10m off-route (> 9m relock threshold) -> stays OFF_PATH
+    t += 1500;
+    const p10 = offsetLatLng(22, 10);
+    assert.equal(
+      filter.process(
+        { lat: p10[0], lng: p10[1], accuracy: 10, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      ).routeLockState,
+      "OFF_PATH"
+    );
+
+    // 1st reading within <= 9m (7m) -> still OFF_PATH (needs 2 consecutive readings)
+    t += 1500;
+    const p7 = offsetLatLng(24, 7);
+    assert.equal(
+      filter.process(
+        { lat: p7[0], lng: p7[1], accuracy: 10, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      ).routeLockState,
+      "OFF_PATH"
+    );
+
+    // 2nd consecutive reading within <= 9m (6m) -> cleanly re-locks ON_PATH_LOCKED!
+    t += 1500;
+    const p6 = offsetLatLng(26, 6);
+    const rRelock = filter.process(
+      { lat: p6[0], lng: p6[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rRelock.routeLockState, "ON_PATH_LOCKED");
+    assert.equal(rRelock.isSnappedToRoute, true);
+
+    // Verify notifyRouteChanged cleanly resets unlockedFromPath so a rerouted path locks immediately on first reading
+    filter.notifyRouteChanged();
+    t += 1500;
+    const rNewRoute = filter.process(
+      { lat: p10[0], lng: p10[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(rNewRoute.routeLockState, "ON_PATH_LOCKED");
   });
 });

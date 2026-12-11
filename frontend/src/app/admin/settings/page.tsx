@@ -1,22 +1,18 @@
 "use client";
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import QRCode from "qrcode";
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Clock,
   Copy,
-  DatabaseBackup,
   Download,
-  Eye,
-  EyeOff,
   ImagePlus,
   Images,
   Info,
-  KeyRound,
   Loader2,
   MapPin,
   Megaphone,
@@ -25,7 +21,6 @@ import {
   Plus,
   QrCode,
   RefreshCw,
-  ShieldCheck,
   Star,
   Trash2,
   X,
@@ -43,7 +38,7 @@ import { useAdminToast } from "@/components/providers/AdminToastProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import SearchableNodeSelect from "@/components/admin/SearchableNodeSelect";
 
-type SettingsTab = "announcements" | "qrcode" | "backup" | "security";
+type SettingsTab = "announcements" | "qrcode";
 
 const MAX_ANNOUNCEMENT_IMAGES = 5;
 
@@ -141,6 +136,7 @@ const LEVEL_META: Record<string, SeverityMeta> = Object.fromEntries(
 );
 
 export default function AdminSettingsPage() {
+  const router = useRouter();
   const confirm = useConfirm();
   const [activeTab, setActiveTab] = useState<SettingsTab>("announcements");
   const [announcements, setAnnouncements] = useState<Announcement[]>([]);
@@ -152,23 +148,11 @@ export default function AdminSettingsPage() {
   const [isUploadingAnnImages, setIsUploadingAnnImages] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState("");
   const annFileInputRef = useRef<HTMLInputElement | null>(null);
-  const [isExporting, setIsExporting] = useState(false);
 
   // QR Code Generator state
   const [qrNodeId, setQrNodeId] = useState<string>("");
   const [qrBaseUrl, setQrBaseUrl] = useState<string>("");
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
-
-  // Account Security / Change Password state
-  const [currentPassword, setCurrentPassword] = useState("");
-  const [newPassword, setNewPassword] = useState("");
-  const [confirmPassword, setConfirmPassword] = useState("");
-  const [showCurrentPw, setShowCurrentPw] = useState(false);
-  const [showNewPw, setShowNewPw] = useState(false);
-  const [showConfirmPw, setShowConfirmPw] = useState(false);
-  const [pwError, setPwError] = useState<string | null>(null);
-  const [pwSuccess, setPwSuccess] = useState<string | null>(null);
-  const [isChangingPw, setIsChangingPw] = useState(false);
 
   const { showToast } = useAdminToast();
 
@@ -180,55 +164,19 @@ export default function AdminSettingsPage() {
       "หากออกจากหน้านี้ตอนนี้ ข้อมูลประกาศและรูปภาพที่ยังไม่ได้บันทึกจะสูญหาย",
   });
 
-  const handleChangePassword = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setPwError(null);
-    setPwSuccess(null);
-
-    if (!currentPassword || !newPassword || !confirmPassword) {
-      setPwError("กรุณากรอกข้อมูลรหัสผ่านให้ครบทุกช่อง");
+  // Redirect legacy ?tab=backup or ?tab=security URLs cleanly to /admin/system
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const params = new URLSearchParams(window.location.search);
+    const tabParam = (params.get("tab") || "").toLowerCase();
+    if (tabParam === "backup" || tabParam === "security") {
+      router.replace(`/admin/system?tab=${tabParam}`);
       return;
     }
-    if (newPassword.length < 8) {
-      setPwError("รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 8 ตัวอักษร");
-      return;
+    if (tabParam === "qrcode") {
+      setActiveTab("qrcode");
     }
-    if (newPassword !== confirmPassword) {
-      setPwError("รหัสผ่านใหม่และยืนยันรหัสผ่านไม่ตรงกัน");
-      return;
-    }
-    if (newPassword === currentPassword) {
-      setPwError("รหัสผ่านใหม่ต้องแตกต่างจากรหัสผ่านเดิม");
-      return;
-    }
-
-    setIsChangingPw(true);
-    try {
-      const res = await api.post<{
-        message?: string;
-        revoked_other_sessions?: number;
-      }>("/api/admin/change-password", {
-        current_password: currentPassword,
-        new_password: newPassword,
-      });
-      const revoked = res.data?.revoked_other_sessions ?? 0;
-      const successMsg =
-        revoked > 0
-          ? `เปลี่ยนรหัสผ่านเรียบร้อยแล้ว และออกจากระบบอุปกรณ์อื่น ${revoked} รายการ`
-          : "เปลี่ยนรหัสผ่านผู้ดูแลระบบเรียบร้อยแล้ว";
-      setPwSuccess(successMsg);
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
-      showToast("success", successMsg);
-    } catch (err) {
-      const msg = extractApiError(err, "ไม่สามารถเปลี่ยนรหัสผ่านได้");
-      setPwError(msg);
-      showToast("error", msg);
-    } finally {
-      setIsChangingPw(false);
-    }
-  };
+  }, [router]);
 
   const loadSettingsData = useCallback(async () => {
     setIsLoading(true);
@@ -547,39 +495,6 @@ export default function AdminSettingsPage() {
     });
   };
 
-  const handleExportBackup = async () => {
-    setIsExporting(true);
-    try {
-      const res = await api.get("/api/admin/export");
-      const blob = new Blob([JSON.stringify(res.data, null, 2)], {
-        type: "application/json",
-      });
-      const url = URL.createObjectURL(blob);
-      const now = new Date();
-      const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(
-        2,
-        "0"
-      )}${String(now.getDate()).padStart(2, "0")}-${String(
-        now.getHours()
-      ).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `hospital-nav-backup-${stamp}.json`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-      showToast("success", "ดาวน์โหลดไฟล์สำรองข้อมูล JSON เรียบร้อยแล้ว");
-    } catch (err) {
-      showToast(
-        "error",
-        extractApiError(err, "ไม่สามารถส่งออกไฟล์สำรองข้อมูลได้")
-      );
-    } finally {
-      setIsExporting(false);
-    }
-  };
-
   return (
     <div className="h-full min-h-0 overflow-y-auto bg-[#F8FAFC] pb-20 md:pb-10">
       <div className="max-w-6xl mx-auto px-4 sm:px-6 py-5">
@@ -590,7 +505,7 @@ export default function AdminSettingsPage() {
               ประกาศ & QR Code
             </h1>
             <p className="text-xs text-slate-500 mt-0.5">
-              จัดการประกาศหน้าแผนที่ ป้าย QR Code จุดเริ่มต้น และสำรองข้อมูลระบบ
+              จัดการประกาศหน้าแผนที่ และสร้างป้าย QR Code จุดเริ่มต้น
             </p>
           </div>
 
@@ -627,16 +542,6 @@ export default function AdminSettingsPage() {
                   id: "qrcode",
                   label: "สร้าง QR Code จุดเริ่มต้น",
                   Icon: QrCode,
-                },
-                {
-                  id: "backup",
-                  label: "สำรองข้อมูล JSON",
-                  Icon: DatabaseBackup,
-                },
-                {
-                  id: "security",
-                  label: "ความปลอดภัยบัญชี",
-                  Icon: ShieldCheck,
                 },
               ] as const
             ).map(({ id, label, Icon }) => {
@@ -1034,175 +939,6 @@ export default function AdminSettingsPage() {
                 {qrTargetUrl}
               </p>
             </div>
-          </section>
-        )}
-
-        {/* Tab 3: JSON Backup Export */}
-        {activeTab === "backup" && (
-          <section className="bg-white border border-slate-200/80 rounded-xl p-5 max-w-2xl space-y-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                <DatabaseBackup size={16} className="text-slate-500 shrink-0" />
-                <h2>สำรองข้อมูลระบบนำทางทั้งหมด (Full JSON Backup)</h2>
-              </div>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                ส่งออกข้อมูลจากฐานข้อมูลและโมเดล 3D เป็นไฟล์ JSON เดียว ประกอบด้วย{" "}
-                <span className="font-mono text-slate-600">
-                  map_nodes, map_edges, categories, departments, service_points,
-                  announcements, survey_tracks, map_3d_overrides
-                </span>
-              </p>
-            </div>
-
-            <button
-              type="button"
-              onClick={handleExportBackup}
-              disabled={isExporting}
-              className="h-9 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              {isExporting ? (
-                <Loader2 size={14} className="animate-spin" />
-              ) : (
-                <Download size={14} />
-              )}
-              <span>ดาวน์โหลดไฟล์สำรองข้อมูล (.JSON)</span>
-            </button>
-          </section>
-        )}
-
-        {/* Tab 4: Account Security / Change Password */}
-        {activeTab === "security" && (
-          <section className="bg-white border border-slate-200/80 rounded-xl p-5 max-w-lg space-y-4">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-900">
-                <KeyRound size={16} className="text-teal-700 shrink-0" />
-                <h2>ความปลอดภัยบัญชี / เปลี่ยนรหัสผ่าน</h2>
-              </div>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                เปลี่ยนรหัสผ่านผู้ดูแลระบบที่ใช้งานอยู่ เมื่อเปลี่ยนสำเร็จระบบจะยกเลิกเซสชันในอุปกรณ์อื่นทั้งหมดโดยอัตโนมัติ (เครื่องนี้ยังใช้งานต่อได้)
-              </p>
-            </div>
-
-            {pwError && (
-              <div
-                role="alert"
-                className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 flex items-start gap-2 text-xs text-rose-700"
-              >
-                <AlertTriangle size={14} className="shrink-0 mt-0.5" />
-                <span>{pwError}</span>
-              </div>
-            )}
-
-            {pwSuccess && (
-              <div
-                role="status"
-                className="rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-2 flex items-start gap-2 text-xs text-emerald-800"
-              >
-                <CheckCircle2 size={14} className="shrink-0 mt-0.5 text-emerald-600" />
-                <span>{pwSuccess}</span>
-              </div>
-            )}
-
-            <form onSubmit={handleChangePassword} className="space-y-3.5">
-              <div className="space-y-1">
-                <label
-                  htmlFor="pw-current"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  รหัสผ่านเดิม
-                </label>
-                <div className="relative">
-                  <input
-                    id="pw-current"
-                    type={showCurrentPw ? "text" : "password"}
-                    value={currentPassword}
-                    onChange={(e) => setCurrentPassword(e.target.value)}
-                    autoComplete="current-password"
-                    placeholder="กรอกรหัสผ่านปัจจุบัน"
-                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowCurrentPw((v) => !v)}
-                    aria-label={showCurrentPw ? "ซ่อนรหัสผ่านเดิม" : "แสดงรหัสผ่านเดิม"}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
-                  >
-                    {showCurrentPw ? <EyeOff size={14} /> : <Eye size={14} />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label
-                  htmlFor="pw-new"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  รหัสผ่านใหม่ (อย่างน้อย 8 ตัวอักษร)
-                </label>
-                <div className="relative">
-                  <input
-                    id="pw-new"
-                    type={showNewPw ? "text" : "password"}
-                    value={newPassword}
-                    onChange={(e) => setNewPassword(e.target.value)}
-                    autoComplete="new-password"
-                    placeholder="ตั้งรหัสผ่านใหม่อย่างน้อย 8 ตัวอักษร"
-                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowNewPw((v) => !v)}
-                    aria-label={showNewPw ? "ซ่อนรหัสผ่านใหม่" : "แสดงรหัสผ่านใหม่"}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
-                  >
-                    {showNewPw ? <EyeOff size={14} /> : <Eye size={14} />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="space-y-1">
-                <label
-                  htmlFor="pw-confirm"
-                  className="block text-xs font-medium text-slate-700"
-                >
-                  ยืนยันรหัสผ่านใหม่
-                </label>
-                <div className="relative">
-                  <input
-                    id="pw-confirm"
-                    type={showConfirmPw ? "text" : "password"}
-                    value={confirmPassword}
-                    onChange={(e) => setConfirmPassword(e.target.value)}
-                    autoComplete="new-password"
-                    placeholder="กรอกรหัสผ่านใหม่อีกครั้ง"
-                    className="w-full h-9 pl-3 pr-9 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowConfirmPw((v) => !v)}
-                    aria-label={showConfirmPw ? "ซ่อนยืนยันรหัสผ่าน" : "แสดงยืนยันรหัสผ่าน"}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 w-6 h-6 rounded text-slate-400 hover:text-slate-600 flex items-center justify-center cursor-pointer"
-                  >
-                    {showConfirmPw ? <EyeOff size={14} /> : <Eye size={14} />}
-                  </button>
-                </div>
-              </div>
-
-              <div className="pt-1">
-                <button
-                  type="submit"
-                  disabled={isChangingPw}
-                  className="h-9 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  {isChangingPw ? (
-                    <Loader2 size={14} className="animate-spin" />
-                  ) : (
-                    <ShieldCheck size={14} />
-                  )}
-                  <span>บันทึกรหัสผ่านใหม่</span>
-                </button>
-              </div>
-            </form>
           </section>
         )}
       </div>
