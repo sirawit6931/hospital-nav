@@ -273,3 +273,16 @@ h3,
     display: none !important;
   }
 }
+
+@keyframes announcementFadeIn {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+.announcement-fade-in {
+  animation: announcementFadeIn 180ms ease-out;
+}

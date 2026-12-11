@@ -3,14 +3,10 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  AlertTriangle,
+  ArrowUpRight,
   ChevronLeft,
   ChevronRight,
-  Info,
   MapPin,
-  Maximize2,
-  Megaphone,
-  RotateCcw,
   X,
   ZoomIn,
   ZoomOut,
@@ -35,10 +31,6 @@ interface AnnouncementDetailModalProps {
   onNavigateToBuilding: (building: MapNode) => void;
 }
 
-const MIN_ZOOM = 1;
-const MAX_ZOOM = 3;
-const ZOOM_STEP = 0.5;
-
 export default function AnnouncementDetailModal({
   announcements,
   activeAnnouncementId,
@@ -50,20 +42,9 @@ export default function AnnouncementDetailModal({
   const { lang, t } = useLanguage();
   const [mounted, setMounted] = useState(false);
   const [imageIdx, setImageIdx] = useState(0);
-  const [lightboxOpen, setLightboxOpen] = useState(false);
-
-  // Fullscreen Lightbox zoom & pan state
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
-  const dragRef = useRef<{
-    active: boolean;
-    startX: number;
-    startY: number;
-    originX: number;
-    originY: number;
-  }>({ active: false, startX: 0, startY: 0, originX: 0, originY: 0 });
+  const [isZoomed, setIsZoomed] = useState(false);
   const swipeStartXRef = useRef<number | null>(null);
-  const lastTapAtRef = useRef<number>(0);
+  const didSwipeRef = useRef(false);
 
   useEffect(() => {
     setMounted(true);
@@ -82,30 +63,23 @@ export default function AnnouncementDetailModal({
     [activeAnnouncement]
   );
 
-  // Reset image carousel and zoom whenever announcement changes
+  // Reset image index & zoom whenever announcement changes
   useEffect(() => {
     setImageIdx(0);
-    setLightboxOpen(false);
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    setIsZoomed(false);
   }, [activeAnnouncement?.id]);
 
-  // Reset zoom/pan when changing lightbox slide
+  // Reset zoom when switching slides
   useEffect(() => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  }, [imageIdx, lightboxOpen]);
+    setIsZoomed(false);
+  }, [imageIdx]);
 
-  // Escape key closes Lightbox first, then Modal; Left/Right arrows navigate slides
+  // Keyboard support: Escape to close, ArrowLeft / ArrowRight to navigate photos
   useEffect(() => {
     if (!activeAnnouncement) return;
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (lightboxOpen) {
-          setLightboxOpen(false);
-        } else {
-          onClose();
-        }
+        onClose();
         return;
       }
       if (images.length > 1) {
@@ -118,7 +92,7 @@ export default function AnnouncementDetailModal({
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [activeAnnouncement, lightboxOpen, images.length, onClose]);
+  }, [activeAnnouncement, images.length, onClose]);
 
   const linkedBuilding = useMemo(() => {
     const rawId = (activeAnnouncement?.target_building_id || "").trim();
@@ -137,31 +111,29 @@ export default function AnnouncementDetailModal({
   );
   const title = rawTitle.trim() || t("ประกาศโรงพยาบาล", "Hospital Notice");
   const message = rawMessage.trim();
-  const hasExplicitTitle = rawTitle.trim().length > 0;
   const level = (activeAnnouncement.level || "info").toLowerCase();
 
-  const levelMeta =
+  const severity =
     level === "urgent" || level === "danger" || level === "error"
       ? {
-          label: t("ประกาศด่วน", "Urgent Notice"),
-          iconColor: "text-red-600",
-          textCls: "text-red-600",
-          Icon: AlertTriangle,
+          label: t("ประกาศด่วน", "Urgent"),
+          dotCls: "bg-red-500",
+          ambientGlow:
+            "radial-gradient(circle at 0% 0%, rgba(239, 68, 68, 0.09), transparent 55%)",
         }
       : level === "warning"
         ? {
-            label: t("แจ้งเตือน / ปรับปรุง", "Service Update"),
-            iconColor: "text-amber-500",
-            textCls: "text-amber-700",
-            Icon: Megaphone,
+            label: t("แจ้งเตือน", "Notice"),
+            dotCls: "bg-amber-400",
+            ambientGlow:
+              "radial-gradient(circle at 0% 0%, rgba(245, 158, 11, 0.08), transparent 55%)",
           }
         : {
-            label: t("ประกาศโรงพยาบาล", "Hospital Notice"),
-            iconColor: "text-teal-600",
-            textCls: "text-slate-700",
-            Icon: Info,
+            label: t("ข้อมูลทั่วไป", "General Info"),
+            dotCls: "bg-sky-400",
+            ambientGlow:
+              "radial-gradient(circle at 0% 0%, rgba(56, 189, 248, 0.08), transparent 55%)",
           };
-  const ModalLevelIcon = levelMeta.Icon;
 
   const formattedDate = activeAnnouncement.created_at
     ? new Date(activeAnnouncement.created_at).toLocaleDateString(
@@ -185,9 +157,9 @@ export default function AnnouncementDetailModal({
   };
 
   const handleStageTouchStart = (e: React.TouchEvent) => {
-    if (e.touches.length === 1) {
-      swipeStartXRef.current = e.touches[0].clientX;
-    }
+    if (isZoomed || images.length <= 1 || e.touches.length !== 1) return;
+    swipeStartXRef.current = e.touches[0].clientX;
+    didSwipeRef.current = false;
   };
 
   const handleStageTouchEnd = (e: React.TouchEvent) => {
@@ -196,449 +168,342 @@ export default function AnnouncementDetailModal({
     }
     const deltaX = e.changedTouches[0].clientX - swipeStartXRef.current;
     swipeStartXRef.current = null;
-    if (Math.abs(deltaX) >= 42) {
+    if (Math.abs(deltaX) >= 40 && images.length > 1) {
+      didSwipeRef.current = true;
       if (deltaX < 0) nextImage();
       else prevImage();
     }
   };
 
-  const clampZoom = (next: number) =>
-    Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(next.toFixed(2))));
-
-  const handleZoomIn = () => {
-    setZoom((prev) => clampZoom(prev + ZOOM_STEP));
-  };
-
-  const handleZoomOut = () => {
-    setZoom((prev) => {
-      const next = clampZoom(prev - ZOOM_STEP);
-      if (next <= 1) setPan({ x: 0, y: 0 });
-      return next;
-    });
-  };
-
-  const handleResetZoom = () => {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  };
-
-  const handleDoubleTapToggleZoom = () => {
-    if (zoom > 1) {
-      handleResetZoom();
-    } else {
-      setZoom(2);
-      setPan({ x: 0, y: 0 });
-    }
-  };
-
-  const handleLightboxPointerDown = (e: React.PointerEvent) => {
-    const now = Date.now();
-    if (now - lastTapAtRef.current < 280) {
-      lastTapAtRef.current = 0;
-      handleDoubleTapToggleZoom();
-      return;
-    }
-    lastTapAtRef.current = now;
-
-    if (zoom > 1) {
-      dragRef.current = {
-        active: true,
-        startX: e.clientX,
-        startY: e.clientY,
-        originX: pan.x,
-        originY: pan.y,
-      };
-      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-    } else {
-      swipeStartXRef.current = e.clientX;
-    }
-  };
-
-  const handleLightboxPointerMove = (e: React.PointerEvent) => {
-    if (!dragRef.current.active || zoom <= 1) return;
-    const dx = e.clientX - dragRef.current.startX;
-    const dy = e.clientY - dragRef.current.startY;
-    setPan({
-      x: dragRef.current.originX + dx,
-      y: dragRef.current.originY + dy,
-    });
-  };
-
-  const handleLightboxPointerUp = (e: React.PointerEvent) => {
-    if (dragRef.current.active) {
-      dragRef.current.active = false;
-      try {
-        (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
-      } catch {
-        // ignore if not captured
-      }
-      return;
-    }
-    if (zoom <= 1 && swipeStartXRef.current !== null) {
-      const deltaX = e.clientX - swipeStartXRef.current;
-      swipeStartXRef.current = null;
-      if (Math.abs(deltaX) >= 48 && images.length > 1) {
-        if (deltaX < 0) nextImage();
-        else prevImage();
-      }
-    }
-  };
-
   const handleSwitchAnnouncement = (delta: -1 | 1) => {
     if (announcements.length <= 1 || !onSelectAnnouncementId) return;
+    setImageIdx(0);
+    setIsZoomed(false);
     const nextIdx =
       (currentIdx + delta + announcements.length) % announcements.length;
     onSelectAnnouncementId(announcements[nextIdx].id);
   };
 
-  return createPortal(
-    <>
-      {/* Announcement Reader Modal */}
-      <div
-        role="dialog"
-        aria-modal="true"
-        aria-label={title}
-        className="fixed inset-0 z-[900] flex items-center justify-center p-3.5 sm:p-5"
-      >
-        <div
-          onClick={onClose}
-          className="absolute inset-0 bg-slate-900/45 backdrop-blur-[2px]"
-        />
-
-        <div className="relative bg-white border border-slate-200/90 shadow-2xl rounded-2xl max-w-lg w-full max-h-[88vh] flex flex-col overflow-hidden">
-          {/* Clean Header */}
-          <div className="px-4 sm:px-5 py-3.5 border-b border-slate-100 flex items-center justify-between gap-3 shrink-0">
-            <div className="flex items-center gap-2 min-w-0 text-xs">
-              <span
-                className={`inline-flex items-center gap-2 font-medium ${levelMeta.textCls}`}
-              >
-                <ModalLevelIcon
-                  strokeWidth={2}
-                  className={`w-5 h-5 shrink-0 bg-transparent ${levelMeta.iconColor}`}
-                />
-                <span className="truncate">{levelMeta.label}</span>
-              </span>
-              {formattedDate && (
-                <>
-                  <span className="text-slate-300">·</span>
-                  <span className="text-slate-400 tabular-nums shrink-0">
-                    {formattedDate}
-                  </span>
-                </>
-              )}
-            </div>
-
-            <div className="flex items-center gap-1 shrink-0">
-              {announcements.length > 1 && onSelectAnnouncementId && (
-                <div className="inline-flex items-center gap-0.5 mr-1 bg-slate-100/80 rounded-lg p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchAnnouncement(-1)}
-                    aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
-                    className="w-6 h-6 rounded-md hover:bg-white text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    <ChevronLeft size={14} />
-                  </button>
-                  <span className="px-1.5 text-[11px] font-medium text-slate-600 tabular-nums">
-                    {currentIdx + 1}/{announcements.length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => handleSwitchAnnouncement(1)}
-                    aria-label={t("ประกาศถัดไป", "Next announcement")}
-                    className="w-6 h-6 rounded-md hover:bg-white text-slate-600 flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    <ChevronRight size={14} />
-                  </button>
-                </div>
-              )}
-
-              <button
-                type="button"
-                onClick={onClose}
-                aria-label={t("ปิดประกาศ", "Close announcement")}
-                className="w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <X size={18} strokeWidth={1.75} />
-              </button>
-            </div>
-          </div>
-
-          {/* Scrollable Body (Image Carousel + Full Text) */}
-          <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain">
-            {images.length > 0 && (
-              <div
-                onTouchStart={handleStageTouchStart}
-                onTouchEnd={handleStageTouchEnd}
-                className="relative bg-slate-100 border-b border-slate-100 select-none"
-              >
-                <button
-                  type="button"
-                  onClick={() => setLightboxOpen(true)}
-                  aria-label={t(
-                    "ขยายดูรูปภาพเต็มหน้าจอ",
-                    "View image fullscreen"
-                  )}
-                  className="w-full h-[240px] sm:h-[290px] flex items-center justify-center cursor-zoom-in p-2"
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={images[safeImgIdx]}
-                    alt={`${title} (${safeImgIdx + 1}/${images.length})`}
-                    className="max-w-full max-h-full object-contain rounded-md"
-                  />
-                </button>
-
-                {/* Top-Right Fullscreen Expand Button */}
-                <button
-                  type="button"
-                  onClick={() => setLightboxOpen(true)}
-                  title={t("ขยายเต็มจอ", "Expand fullscreen")}
-                  aria-label={t("ขยายเต็มจอ", "Expand fullscreen")}
-                  className="absolute top-2.5 right-2.5 h-8 px-2.5 rounded-lg bg-slate-900/75 hover:bg-slate-900 text-white text-[11px] font-medium inline-flex items-center gap-1.5 backdrop-blur-xs transition-colors cursor-pointer"
-                >
-                  <Maximize2 size={13} />
-                  <span>{t("ขยายรูป", "Zoom")}</span>
-                </button>
-
-                {/* Bottom-Right Slide Counter */}
-                {images.length > 1 && (
-                  <span className="absolute bottom-2.5 right-2.5 px-2 py-0.5 rounded-md bg-slate-900/75 text-white text-[11px] font-medium tabular-nums backdrop-blur-xs">
-                    {safeImgIdx + 1} / {images.length}
-                  </span>
-                )}
-
-                {/* Carousel Left/Right Arrows */}
-                {images.length > 1 && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        prevImage();
-                      }}
-                      aria-label={t("รูปก่อนหน้า", "Previous image")}
-                      className="absolute left-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white/90 hover:bg-white border border-slate-200/80 text-slate-700 shadow-sm flex items-center justify-center transition-colors cursor-pointer"
-                    >
-                      <ChevronLeft size={17} />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        nextImage();
-                      }}
-                      aria-label={t("รูปถัดไป", "Next image")}
-                      className="absolute right-2.5 top-1/2 -translate-y-1/2 w-8 h-8 rounded-full bg-white/90 hover:bg-white border border-slate-200/80 text-slate-700 shadow-sm flex items-center justify-center transition-colors cursor-pointer"
-                    >
-                      <ChevronRight size={17} />
-                    </button>
-                  </>
-                )}
-
-                {/* Subtle Pagination Dots */}
-                {images.length > 1 && (
-                  <div className="absolute bottom-2.5 left-1/2 -translate-x-1/2 flex items-center gap-1.5 bg-slate-900/50 backdrop-blur-xs px-2 py-1 rounded-full">
-                    {images.map((_, i) => (
-                      <button
-                        key={`ann-dot-${i}`}
-                        type="button"
-                        onClick={() => setImageIdx(i)}
-                        aria-label={t(`ไปที่รูปที่ ${i + 1}`, `Go to image ${i + 1}`)}
-                        className={`h-1.5 rounded-full transition-all cursor-pointer ${
-                          i === safeImgIdx
-                            ? "w-4 bg-white"
-                            : "w-1.5 bg-white/55 hover:bg-white/80"
-                        }`}
-                      />
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Full Announcement Text (compact / omitted cleanly for image-only announcements) */}
-            {(hasExplicitTitle || message || activeAnnouncement.expires_at) && (
-              <div className="px-5 py-4 space-y-2">
-                {hasExplicitTitle && (
-                  <h2 className="font-heading text-base sm:text-[17px] font-semibold text-slate-900 leading-snug">
-                    {title}
-                  </h2>
-                )}
-                {message && (
-                  <p className="text-[13.5px] text-slate-600 leading-relaxed whitespace-pre-line">
-                    {message}
-                  </p>
-                )}
-                {activeAnnouncement.expires_at && (
-                  <p className="text-[11px] text-slate-400 pt-0.5 tabular-nums">
-                    {t("แสดงถึงวันที่", "Valid until")}{" "}
-                    {new Date(activeAnnouncement.expires_at).toLocaleString(
-                      lang === "en" ? "en-US" : "th-TH",
-                      {
-                        day: "numeric",
-                        month: "short",
-                        year: "numeric",
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      }
-                    )}
-                  </p>
-                )}
-              </div>
-            )}
-          </div>
-
-          {/* Target Building Jump CTA Footer */}
-          {linkedBuilding && (
-            <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/60 shrink-0">
-              <button
-                type="button"
-                onClick={() => {
-                  onClose();
-                  onNavigateToBuilding(linkedBuilding);
-                }}
-                className="w-full h-10 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-sm font-medium flex items-center justify-center gap-2 transition-colors cursor-pointer"
-              >
-                <MapPin size={16} className="shrink-0" />
-                <span className="truncate">
-                  {linkedBuilding.is_active === false
-                    ? t(
-                        `ดูตำแหน่ง ${getBuildingName(linkedBuilding, "th")} (ปิดใช้งานชั่วคราว)`,
-                        `Locate ${getBuildingName(linkedBuilding, "en")} (Temporarily Closed)`
-                      )
-                    : t(
-                        `ดูตำแหน่ง / นำทางไปที่ ${getBuildingName(linkedBuilding, "th")}`,
-                        `Locate / Navigate to ${getBuildingName(linkedBuilding, "en")}`
-                      )}
-                </span>
-              </button>
-            </div>
-          )}
-        </div>
+  const renderTopControls = () => (
+    <div className="flex items-center justify-between gap-3 shrink-0">
+      <div className="flex items-center gap-2 min-w-0">
+        <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 border border-white/10 text-white text-[11px] font-medium leading-none shrink-0">
+          <span
+            className={`w-1.5 h-1.5 rounded-full shrink-0 ${severity.dotCls}`}
+          />
+          <span>{severity.label}</span>
+        </span>
+        {formattedDate && (
+          <span className="text-xs text-slate-400 tabular-nums truncate">
+            {formattedDate}
+          </span>
+        )}
       </div>
 
-      {/* Fullscreen Zoomable Image Lightbox */}
-      {lightboxOpen && images.length > 0 && (
-        <div
-          role="dialog"
-          aria-modal="true"
-          aria-label={t("ดูรูปภาพขนาดใหญ่", "Fullscreen image viewer")}
-          className="fixed inset-0 z-[950] bg-slate-950/95 flex flex-col select-none"
-        >
-          {/* Lightbox Top Bar */}
-          <div className="px-4 py-3 flex items-center justify-between gap-3 text-white border-b border-white/10 shrink-0">
-            <div className="flex items-center gap-2 text-xs text-slate-300 tabular-nums">
-              <span>
-                {safeImgIdx + 1} / {images.length}
-              </span>
-              <span className="text-white/25">·</span>
-              <span>{Math.round(zoom * 100)}%</span>
-            </div>
-
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={handleZoomOut}
-                disabled={zoom <= MIN_ZOOM}
-                aria-label={t("ย่อรูป", "Zoom out")}
-                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-35 text-white flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <ZoomOut size={16} />
-              </button>
-              <button
-                type="button"
-                onClick={handleZoomIn}
-                disabled={zoom >= MAX_ZOOM}
-                aria-label={t("ขยายรูป", "Zoom in")}
-                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-35 text-white flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <ZoomIn size={16} />
-              </button>
-              <button
-                type="button"
-                onClick={handleResetZoom}
-                disabled={zoom === 1 && pan.x === 0 && pan.y === 0}
-                aria-label={t("รีเซ็ตการซูม", "Reset zoom")}
-                className="w-8 h-8 rounded-lg bg-white/10 hover:bg-white/20 disabled:opacity-35 text-white flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <RotateCcw size={15} />
-              </button>
-              <button
-                type="button"
-                onClick={() => setLightboxOpen(false)}
-                aria-label={t("ปิดภาพเต็มจอ", "Close fullscreen viewer")}
-                className="ml-1 w-8 h-8 rounded-lg bg-white/15 hover:bg-white/25 text-white flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <X size={18} />
-              </button>
-            </div>
-          </div>
-
-          {/* Interactive Zoom & Pan Stage */}
-          <div
-            onPointerDown={handleLightboxPointerDown}
-            onPointerMove={handleLightboxPointerMove}
-            onPointerUp={handleLightboxPointerUp}
-            onPointerCancel={handleLightboxPointerUp}
-            style={{ touchAction: "none" }}
-            className={`relative flex-1 min-h-0 flex items-center justify-center overflow-hidden p-4 ${
-              zoom > 1 ? "cursor-grab active:cursor-grabbing" : "cursor-zoom-in"
-            }`}
-          >
-            {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img
-              src={images[safeImgIdx]}
-              alt={`${title} (${safeImgIdx + 1}/${images.length})`}
-              draggable={false}
-              style={{
-                transform: `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`,
-                transition: dragRef.current.active
-                  ? "none"
-                  : "transform 160ms ease-out",
-              }}
-              className="max-w-full max-h-full object-contain pointer-events-none"
+      <div className="inline-flex items-center rounded-full bg-white/10 border border-white/10 text-white p-0.5 shrink-0">
+        {announcements.length > 1 && onSelectAnnouncementId && (
+          <>
+            <button
+              type="button"
+              onClick={() => handleSwitchAnnouncement(-1)}
+              aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
+              className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <span className="px-1 text-[11px] font-medium text-white/95 tabular-nums leading-none">
+              {currentIdx + 1}/{announcements.length}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleSwitchAnnouncement(1)}
+              aria-label={t("ประกาศถัดไป", "Next announcement")}
+              className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <ChevronRight size={14} />
+            </button>
+            <span
+              className="w-px h-3.5 bg-white/20 mx-0.5"
+              aria-hidden="true"
             />
+          </>
+        )}
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label={t("ปิดประกาศ", "Close announcement")}
+          className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+        >
+          <X size={14} />
+        </button>
+      </div>
+    </div>
+  );
 
+  const renderBuildingAction = () => {
+    if (!linkedBuilding) return null;
+    const buildingLabel = getBuildingName(linkedBuilding, lang);
+    const closedSuffix =
+      linkedBuilding.is_active === false
+        ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
+        : "";
+    return (
+      <div className="pt-4 border-t border-white/10 shrink-0">
+        <button
+          type="button"
+          onClick={() => {
+            onClose();
+            onNavigateToBuilding(linkedBuilding);
+          }}
+          title={`${buildingLabel}${closedSuffix}`}
+          className="inline-flex items-center justify-center gap-2 h-10 px-4 rounded-xl bg-white text-slate-950 hover:bg-slate-100 text-sm font-medium transition-colors cursor-pointer max-w-full"
+        >
+          <MapPin size={15} className="shrink-0 text-slate-700" />
+          <span className="truncate">
+            {buildingLabel}
+            {closedSuffix}
+          </span>
+          <ArrowUpRight size={15} className="shrink-0 text-slate-500" />
+        </button>
+      </div>
+    );
+  };
+
+  return createPortal(
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-[900] flex items-center justify-center p-3.5 sm:p-6"
+    >
+      {/* Deep Frosted Backdrop */}
+      <div
+        onClick={onClose}
+        className="absolute inset-0 bg-slate-950/80 backdrop-blur-md"
+      />
+
+      {images.length > 0 ? (
+        /* Split Editorial Gallery Viewer (Desktop) / Stacked (Mobile) */
+        <div
+          key={activeAnnouncement.id}
+          className="relative w-full max-w-4xl max-h-[90vh] rounded-2xl overflow-hidden border border-white/12 bg-slate-900 shadow-2xl grid grid-cols-1 md:grid-cols-[minmax(0,1.55fr)_minmax(300px,1fr)] announcement-fade-in"
+        >
+          {/* Left Media Stage */}
+          <div
+            onTouchStart={handleStageTouchStart}
+            onTouchEnd={handleStageTouchEnd}
+            className="relative bg-neutral-950 h-[280px] sm:h-[360px] md:h-[520px] max-h-[48vh] md:max-h-[82vh] overflow-hidden select-none group"
+          >
+            {/* Horizontal Sliding Track */}
+            <div
+              className="flex h-full w-full transition-transform duration-[320ms] ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
+              style={{ transform: `translate3d(-${safeImgIdx * 100}%, 0, 0)` }}
+            >
+              {images.map((imgUrl, idx) => {
+                const isCurrent = idx === safeImgIdx;
+                return (
+                  <div
+                    key={`${activeAnnouncement.id}-stage-${idx}`}
+                    onClick={() => {
+                      if (didSwipeRef.current) {
+                        didSwipeRef.current = false;
+                        return;
+                      }
+                      if (isCurrent) setIsZoomed((prev) => !prev);
+                    }}
+                    className={`w-full h-full shrink-0 flex items-center justify-center overflow-hidden p-3 sm:p-5 ${
+                      isCurrent
+                        ? isZoomed
+                          ? "cursor-zoom-out"
+                          : "cursor-zoom-in"
+                        : ""
+                    }`}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={imgUrl}
+                      alt={`${title} (${idx + 1}/${images.length})`}
+                      draggable={false}
+                      style={{
+                        transform:
+                          isCurrent && isZoomed ? "scale(1.75)" : "scale(1)",
+                      }}
+                      className="max-w-full max-h-full object-contain transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)]"
+                    />
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Discreet Corner Zoom Toggle (32px icon-only) */}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsZoomed((prev) => !prev);
+              }}
+              aria-label={
+                isZoomed
+                  ? t("ย่อรูปกลับขนาดปกติ", "Reset zoom")
+                  : t("ซูมดูรายละเอียดรูปภาพ", "Zoom in image")
+              }
+              title={isZoomed ? t("ย่อรูป", "Zoom out") : t("ซูมรูป", "Zoom in")}
+              className="absolute top-3 right-3 z-10 w-8 h-8 rounded-full bg-slate-950/60 hover:bg-slate-950/85 backdrop-blur-md border border-white/12 text-white/90 hover:text-white flex items-center justify-center transition-colors cursor-pointer"
+            >
+              {isZoomed ? <ZoomOut size={15} /> : <ZoomIn size={15} />}
+            </button>
+
+            {/* Stage Edge Navigation Arrows (32px icon-only, when > 1 image) */}
             {images.length > 1 && (
               <>
                 <button
                   type="button"
-                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     prevImage();
                   }}
-                  aria-label={t("รูปก่อนหน้า", "Previous image")}
-                  className="absolute left-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center backdrop-blur-xs transition-colors cursor-pointer"
+                  aria-label={t("รูปก่อนหน้า", "Previous photo")}
+                  className="absolute left-3 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full bg-slate-950/55 hover:bg-slate-950/85 backdrop-blur-md border border-white/12 text-white/90 hover:text-white flex items-center justify-center opacity-80 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
                 >
-                  <ChevronLeft size={20} />
+                  <ChevronLeft size={16} />
                 </button>
                 <button
                   type="button"
-                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     nextImage();
                   }}
-                  aria-label={t("รูปถัดไป", "Next image")}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 w-10 h-10 rounded-full bg-white/15 hover:bg-white/25 text-white flex items-center justify-center backdrop-blur-xs transition-colors cursor-pointer"
+                  aria-label={t("รูปถัดไป", "Next photo")}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full bg-slate-950/55 hover:bg-slate-950/85 backdrop-blur-md border border-white/12 text-white/90 hover:text-white flex items-center justify-center opacity-80 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
                 >
-                  <ChevronRight size={20} />
+                  <ChevronRight size={16} />
                 </button>
               </>
             )}
+
+            {/* Bottom Thumbnail Strip + Discreet Counter Overlay */}
+            {images.length > 1 && (
+              <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-3.5 pb-3 pt-8 bg-gradient-to-t from-neutral-950/85 via-neutral-950/35 to-transparent flex items-center justify-between gap-3">
+                <div className="pointer-events-auto flex items-center gap-1.5 overflow-x-auto no-scrollbar py-0.5">
+                  {images.map((thumbUrl, idx) => {
+                    const isActiveThumb = idx === safeImgIdx;
+                    return (
+                      <button
+                        key={`${activeAnnouncement.id}-thumb-${idx}`}
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setImageIdx(idx);
+                        }}
+                        aria-label={t(
+                          `ดูรูปที่ ${idx + 1} จาก ${images.length}`,
+                          `View photo ${idx + 1} of ${images.length}`
+                        )}
+                        className={`relative w-11 h-8 rounded-md overflow-hidden border transition-all duration-200 shrink-0 cursor-pointer ${
+                          isActiveThumb
+                            ? "border-white ring-1 ring-white/40 opacity-100"
+                            : "border-white/15 opacity-55 hover:opacity-90"
+                        }`}
+                      >
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={thumbUrl}
+                          alt=""
+                          draggable={false}
+                          className="w-full h-full object-cover"
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <span className="shrink-0 px-2 py-0.5 rounded-full bg-slate-950/65 backdrop-blur-md border border-white/10 text-[11px] font-medium text-white/80 tabular-nums">
+                  {safeImgIdx + 1} / {images.length}
+                </span>
+              </div>
+            )}
           </div>
 
-          <div className="px-4 py-2 text-center text-[11px] text-slate-400 border-t border-white/10 shrink-0">
-            {t(
-              "แตะสองครั้งเพื่อซูม · ลากเพื่อเลื่อนดูรายละเอียด",
-              "Double-tap to zoom · Drag to pan"
-            )}
+          {/* Right Details Panel */}
+          <div className="bg-slate-900 md:border-l border-t md:border-t-0 border-white/10 p-5 sm:p-6 flex flex-col justify-between min-h-0 max-h-[42vh] md:max-h-[82vh]">
+            {renderTopControls()}
+
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-4 space-y-2.5">
+              <h2 className="font-heading text-lg font-semibold text-white leading-snug">
+                {title}
+              </h2>
+              {message && (
+                <p className="text-sm text-slate-300 leading-relaxed whitespace-pre-line">
+                  {message}
+                </p>
+              )}
+              {activeAnnouncement.expires_at && (
+                <p className="text-xs text-slate-400 pt-1 tabular-nums">
+                  {t("แสดงถึงวันที่", "Valid until")}{" "}
+                  {new Date(activeAnnouncement.expires_at).toLocaleString(
+                    lang === "en" ? "en-US" : "th-TH",
+                    {
+                      day: "numeric",
+                      month: "short",
+                      year: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    }
+                  )}
+                </p>
+              )}
+            </div>
+
+            {renderBuildingAction()}
+          </div>
+        </div>
+      ) : (
+        /* Focused Dark Reading Card for Text-Only Announcements */
+        <div
+          key={activeAnnouncement.id}
+          className="relative w-full max-w-lg max-h-[88vh] rounded-2xl bg-slate-900 border border-white/12 text-white shadow-2xl p-5 sm:p-6 flex flex-col overflow-hidden announcement-fade-in"
+        >
+          {/* Subtle priority-tinted corner ambient whisper */}
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0"
+            style={{ background: severity.ambientGlow }}
+          />
+
+          <div className="relative flex flex-col min-h-0 flex-1">
+            {renderTopControls()}
+
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain py-4 space-y-2.5">
+              <h2 className="font-heading text-lg font-semibold text-white leading-snug">
+                {title}
+              </h2>
+              {message && (
+                <p className="text-sm text-slate-300 leading-relaxed whitespace-pre-line">
+                  {message}
+                </p>
+              )}
+              {activeAnnouncement.expires_at && (
+                <p className="text-xs text-slate-400 pt-1 tabular-nums">
+                  {t("แสดงถึงวันที่", "Valid until")}{" "}
+                  {new Date(activeAnnouncement.expires_at).toLocaleString(
+                    lang === "en" ? "en-US" : "th-TH",
+                    {
+                      day: "numeric",
+                      month: "short",
+                      year: "numeric",
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    }
+                  )}
+                </p>
+              )}
+            </div>
+
+            {renderBuildingAction()}
           </div>
         </div>
       )}
-    </>,
+    </div>,
     document.body
   );
 }

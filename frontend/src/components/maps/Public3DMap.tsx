@@ -39,7 +39,6 @@ import type {
 } from "@/lib/api";
 import {
   build3DWalkingPersonMarkerHTML,
-  buildDirectionalUserMarkerHTML,
   buildTeardropPinMarkerHTML,
   calculateBearing,
   calculateDistanceMeters,
@@ -66,7 +65,11 @@ import {
 import ActiveNavigationOverlay from "@/components/ActiveNavigationOverlay";
 import LanguageToggle from "@/components/LanguageToggle";
 import { useLanguage } from "@/contexts/LanguageContext";
-import type { GpsSignalTier, RouteLockState } from "@/utils/gpsFilter";
+import {
+  PDR_MAX_UNVERIFIED_ADVANCE_M,
+  type GpsSignalTier,
+  type RouteLockState,
+} from "@/utils/gpsFilter";
 import {
   formatDistance,
   formatFloorCount,
@@ -124,6 +127,10 @@ export interface Public3DMapLiveController {
   ) => void;
   updateLockedRouteTarget: (pose: LiveLockedRoutePose) => void;
   updateCompassHeading: (headingDeg: number) => void;
+  notifyPdrWalkingState: (state: {
+    isWalking: boolean;
+    hasConfirmedPdr: boolean;
+  }) => void;
   resetLiveGlide: () => void;
 }
 
@@ -658,6 +665,142 @@ const EMPTY_FC: GeoJSON.FeatureCollection = {
   type: "FeatureCollection",
   features: [],
 };
+
+const USER_LOCATION_SOURCE_ID = "userLocation";
+const USER_LOCATION_CONE_LAYER_ID = "user-location-cone";
+const USER_LOCATION_CHEVRON_LAYER_ID = "user-location-chevron";
+const USER_CONE_LIVE_IMG = "user-heading-cone-live";
+const USER_CONE_MOCK_IMG = "user-heading-cone-mock";
+const USER_CHEVRON_LIVE_IMG = "user-chevron-live";
+const USER_CHEVRON_MOCK_IMG = "user-chevron-mock";
+const USER_HEADING_DEADBAND_DEG = 2.0;
+const USER_HEADING_SMOOTH_SPEED = 11.0;
+
+function normalizeAngleDeg(deg: number): number {
+  const m = deg % 360;
+  return m < 0 ? m + 360 : m;
+}
+
+function shortestAngleDiffDeg(fromDeg: number, toDeg: number): number {
+  return ((toDeg - fromDeg + 540) % 360) - 180;
+}
+
+function createUserHeadingConeImageData(isMock: boolean): ImageData | null {
+  if (typeof document === "undefined") return null;
+  const size = 160; // 80x80 CSS px at pixelRatio: 2
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const cx = size / 2;
+  const cy = size / 2;
+  const coneRadius = 74;
+  const [r, g, b] = isMock ? [245, 158, 11] : [20, 184, 166];
+
+  ctx.clearRect(0, 0, size, size);
+
+  // Soft forward vision beam cone pointing North (up = -PI/2)
+  const startAngle = (-90 - 36) * (Math.PI / 180);
+  const endAngle = (-90 + 36) * (Math.PI / 180);
+  const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, coneRadius);
+  grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0.56)`);
+  grad.addColorStop(0.65, `rgba(${r}, ${g}, ${b}, 0.22)`);
+  grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+
+  ctx.beginPath();
+  ctx.moveTo(cx, cy);
+  ctx.arc(cx, cy, coneRadius, startAngle, endAngle);
+  ctx.closePath();
+  ctx.fillStyle = grad;
+  ctx.fill();
+
+  // Subtle ground anchor glow around user position
+  const haloGrad = ctx.createRadialGradient(cx, cy, 6, cx, cy, 30);
+  haloGrad.addColorStop(0, `rgba(${r}, ${g}, ${b}, 0.28)`);
+  haloGrad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+  ctx.beginPath();
+  ctx.arc(cx, cy, 30, 0, Math.PI * 2);
+  ctx.fillStyle = haloGrad;
+  ctx.fill();
+
+  return ctx.getImageData(0, 0, size, size);
+}
+
+function createUserChevronImageData(isMock: boolean): ImageData | null {
+  if (typeof document === "undefined") return null;
+  const size = 112; // 56x56 CSS px at pixelRatio: 2
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const cx = size / 2;
+  const cy = size / 2;
+  const mainColor = isMock ? "#D97706" : "#0F766E";
+  const [r, g, b] = isMock ? [245, 158, 11] : [20, 184, 166];
+
+  ctx.clearRect(0, 0, size, size);
+
+  // Outer contrast ring halo so chevron stays crisp on any background (3D/Satellite/Road)
+  ctx.beginPath();
+  ctx.arc(cx, cy, 26, 0, Math.PI * 2);
+  ctx.fillStyle = `rgba(${r}, ${g}, ${b}, 0.24)`;
+  ctx.fill();
+
+  // Pre-baked soft shadow (static canvas texture, zero runtime CSS filter overhead)
+  ctx.save();
+  ctx.shadowColor = "rgba(15, 23, 42, 0.38)";
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetX = 0;
+  ctx.shadowOffsetY = 3;
+
+  // Crisp directional navigation chevron pointing North (0 deg)
+  ctx.beginPath();
+  ctx.moveTo(cx, 20);
+  ctx.lineTo(80, 76);
+  ctx.lineTo(cx, 63);
+  ctx.lineTo(32, 76);
+  ctx.closePath();
+
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.strokeStyle = "#FFFFFF";
+  ctx.lineWidth = 7;
+  ctx.stroke();
+  ctx.fillStyle = mainColor;
+  ctx.fill();
+  ctx.restore();
+
+  // Crisp white center anchor dot
+  ctx.beginPath();
+  ctx.arc(cx, cy, 4.8, 0, Math.PI * 2);
+  ctx.fillStyle = "#FFFFFF";
+  ctx.fill();
+
+  return ctx.getImageData(0, 0, size, size);
+}
+
+function registerUserLocationImages(map: maplibregl.Map): void {
+  const entries: Array<{ id: string; build: () => ImageData | null }> = [
+    { id: USER_CONE_LIVE_IMG, build: () => createUserHeadingConeImageData(false) },
+    { id: USER_CONE_MOCK_IMG, build: () => createUserHeadingConeImageData(true) },
+    { id: USER_CHEVRON_LIVE_IMG, build: () => createUserChevronImageData(false) },
+    { id: USER_CHEVRON_MOCK_IMG, build: () => createUserChevronImageData(true) },
+  ];
+  for (const entry of entries) {
+    if (map.hasImage(entry.id)) continue;
+    const img = entry.build();
+    if (!img) continue;
+    try {
+      map.addImage(entry.id, img, { pixelRatio: 2 });
+    } catch {
+      // Ignore if image was concurrently added or style not ready yet
+    }
+  }
+}
 
 const CATEGORY_LABEL_TH: Record<string, string> = {
   er: "อุบัติเหตุฉุกเฉิน / ผู้ป่วยนอก",
@@ -1308,6 +1451,8 @@ function Public3DMap({
     coastedDistanceM: number;
     coastInitialSpeedMps: number;
     coastMaxS: number;
+    pdrHasConfirmedWalking: boolean;
+    pdrIsWalking: boolean;
     lastUiReportAt: number;
     lastReportedDisplayS: number;
     lastHaloS: number;
@@ -1336,6 +1481,8 @@ function Public3DMap({
     coastedDistanceM: 0,
     coastInitialSpeedMps: 0,
     coastMaxS: 0,
+    pdrHasConfirmedWalking: false,
+    pdrIsWalking: false,
     lastUiReportAt: 0,
     lastReportedDisplayS: -999,
     lastHaloS: -999,
@@ -1362,6 +1509,8 @@ function Public3DMap({
       g.coastedDistanceM = 0;
       g.coastInitialSpeedMps = 0;
       g.coastMaxS = 0;
+      g.pdrHasConfirmedWalking = false;
+      g.pdrIsWalking = false;
       g.lastReportedDisplayS = -999;
       g.lastHaloS = -999;
     }
@@ -1401,6 +1550,151 @@ function Public3DMap({
   useEffect(() => {
     gpsSignalTierLocalRef.current = gpsSignalTier;
   }, [gpsSignalTier]);
+
+  const userLocationRenderRef = useRef<{
+    visible: boolean;
+    coords: [number, number] | null;
+    smoothedHeadingDeg: number;
+    headingInitialized: boolean;
+    isMock: boolean;
+    opacity: number;
+    lastHeadingUpdateAt: number;
+    lastPushedLat: number;
+    lastPushedLng: number;
+    lastPushedHeading: number;
+    lastPushedIsMock: boolean;
+    lastPushedOpacity: number;
+  }>({
+    visible: false,
+    coords: null,
+    smoothedHeadingDeg: 0,
+    headingInitialized: false,
+    isMock: false,
+    opacity: 1,
+    lastHeadingUpdateAt: 0,
+    lastPushedLat: Number.NaN,
+    lastPushedLng: Number.NaN,
+    lastPushedHeading: Number.NaN,
+    lastPushedIsMock: false,
+    lastPushedOpacity: 1,
+  });
+
+  const hideUserLocationLayer = useCallback((map: maplibregl.Map) => {
+    const state = userLocationRenderRef.current;
+    if (!state.visible) return;
+    state.visible = false;
+    state.lastPushedLat = Number.NaN;
+    state.lastPushedLng = Number.NaN;
+    state.lastPushedHeading = Number.NaN;
+    const src = map.getSource(USER_LOCATION_SOURCE_ID) as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (src) {
+      src.setData(EMPTY_FC);
+    }
+  }, []);
+
+  const syncUserLocationLayer = useCallback(
+    (
+      map: maplibregl.Map,
+      coords: [number, number],
+      rawHeadingDeg: number,
+      options?: {
+        isMock?: boolean;
+        opacity?: number;
+        dtSec?: number;
+        deadbandDeg?: number;
+        snapHeading?: boolean;
+      }
+    ): number => {
+      const src = map.getSource(USER_LOCATION_SOURCE_ID) as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (!src) return normalizeAngleDeg(rawHeadingDeg);
+
+      registerUserLocationImages(map);
+
+      const state = userLocationRenderRef.current;
+      const now = performance.now();
+      const targetHeading = Number.isFinite(rawHeadingDeg)
+        ? normalizeAngleDeg(rawHeadingDeg)
+        : state.smoothedHeadingDeg;
+      const deadband =
+        typeof options?.deadbandDeg === "number"
+          ? options.deadbandDeg
+          : USER_HEADING_DEADBAND_DEG;
+
+      if (!state.headingInitialized || options?.snapHeading) {
+        state.smoothedHeadingDeg = targetHeading;
+        state.headingInitialized = true;
+        state.lastHeadingUpdateAt = now;
+      } else {
+        const diff = shortestAngleDiffDeg(state.smoothedHeadingDeg, targetHeading);
+        if (Math.abs(diff) >= deadband) {
+          const dt =
+            typeof options?.dtSec === "number" && Number.isFinite(options.dtSec)
+              ? Math.min(0.15, Math.max(0.008, options.dtSec))
+              : state.lastHeadingUpdateAt > 0
+                ? Math.min(0.15, Math.max(0.016, (now - state.lastHeadingUpdateAt) / 1000))
+                : 1 / 60;
+          const alpha = 1 - Math.exp(-USER_HEADING_SMOOTH_SPEED * dt);
+          state.smoothedHeadingDeg = normalizeAngleDeg(
+            state.smoothedHeadingDeg + diff * alpha
+          );
+          state.lastHeadingUpdateAt = now;
+        }
+      }
+
+      const isMock = options?.isMock ?? state.isMock;
+      const opacity = options?.opacity ?? state.opacity;
+      const lat = coords[0];
+      const lng = coords[1];
+
+      state.coords = coords;
+      state.isMock = isMock;
+      state.opacity = opacity;
+
+      const headingDelta = Number.isFinite(state.lastPushedHeading)
+        ? Math.abs(shortestAngleDiffDeg(state.lastPushedHeading, state.smoothedHeadingDeg))
+        : 999;
+      const needsPush =
+        !state.visible ||
+        Math.abs(lat - state.lastPushedLat) > 1e-7 ||
+        Math.abs(lng - state.lastPushedLng) > 1e-7 ||
+        headingDelta >= 0.25 ||
+        isMock !== state.lastPushedIsMock ||
+        opacity !== state.lastPushedOpacity;
+
+      state.visible = true;
+      if (needsPush) {
+        state.lastPushedLat = lat;
+        state.lastPushedLng = lng;
+        state.lastPushedHeading = state.smoothedHeadingDeg;
+        state.lastPushedIsMock = isMock;
+        state.lastPushedOpacity = opacity;
+        src.setData({
+          type: "FeatureCollection",
+          features: [
+            {
+              type: "Feature",
+              properties: {
+                heading: state.smoothedHeadingDeg,
+                isMock,
+                opacity,
+              },
+              geometry: {
+                type: "Point",
+                coordinates: [lng, lat],
+              },
+            },
+          ],
+        });
+      }
+
+      return state.smoothedHeadingDeg;
+    },
+    []
+  );
 
   const syncUserAccuracyHalo = useCallback(
     (
@@ -1538,7 +1832,10 @@ function Public3DMap({
             : 0;
 
         // 1. Snappier catch-up glide + Bounded Dead-Reckoning Coasting under covered walkways
+        const pdrConfirmedPaused =
+          state.pdrHasConfirmedWalking && !state.pdrIsWalking;
         const canTriggerCoast =
+          !pdrConfirmedPaused &&
           !state.isStationary &&
           state.estimatedSpeedMps >= COAST_MIN_SPEED_MPS &&
           state.lastProgressAdvanceAt > 0 &&
@@ -1644,32 +1941,17 @@ function Public3DMap({
         displayOriginCoordsRef.current = pt;
         userHeadingDegRef.current = headingDeg;
 
-        // 4. Move & rotate directional arrow imperatively
-        if (!userMarkerRef.current) {
-          const el = document.createElement("div");
-          el.className = "pointer-events-none";
-          el.dataset.markerKind = "arrow";
-          el.dataset.mode = "live";
-          el.innerHTML = buildDirectionalUserMarkerHTML(0, false, false);
-          userMarkerRef.current = new maplibregl.Marker({
-            element: el,
-            anchor: "center",
-            rotationAlignment: "map",
-            pitchAlignment: "map",
-          })
-            .setLngLat([pt[1], pt[0]])
-            .setRotation(headingDeg)
-            .addTo(map);
-        } else {
-          userMarkerRef.current.setLngLat([pt[1], pt[0]]);
-          userMarkerRef.current.setRotation(headingDeg);
+        // 4. Move & rotate WebGL user chevron + heading cone smoothly (zero DOM marker churn)
+        if (userMarkerRef.current) {
+          userMarkerRef.current.remove();
+          userMarkerRef.current = null;
         }
-
-        const markerEl = userMarkerRef.current.getElement();
-        if (markerEl) {
-          markerEl.style.transition = "opacity 220ms ease";
-          markerEl.style.opacity = state.signalTier === "weak" ? "0.7" : "1";
-        }
+        syncUserLocationLayer(map, pt, headingDeg, {
+          isMock: false,
+          opacity: state.signalTier === "weak" ? 0.7 : 1,
+          dtSec: dt,
+          deadbandDeg: 0.5,
+        });
 
         // 5. Throttle accuracy halo GeoJSON upload (only when moved >= 0.75m or accuracy changed)
         if (
@@ -1750,6 +2032,7 @@ function Public3DMap({
 
         // 9. Auto-sleep rAF when position, heading, coasting, and camera have settled (zero idle drain)
         const coastPending =
+          !pdrConfirmedPaused &&
           !state.isStationary &&
           state.estimatedSpeedMps >= COAST_MIN_SPEED_MPS &&
           state.lastProgressAdvanceAt > 0 &&
@@ -1782,8 +2065,20 @@ function Public3DMap({
         // Lightweight compass-only imperative path during normal browsing (never creates hidden marker, zero React re-render)
         if (options?.headingOnly) {
           userHeadingDegRef.current = headingDeg;
-          if (userMarkerRef.current && !isGuidedTourModeRef.current) {
-            userMarkerRef.current.setRotation(headingDeg);
+          let effectiveHeading = headingDeg;
+          if (!isGuidedTourModeRef.current) {
+            const renderState = userLocationRenderRef.current;
+            if (renderState.visible && renderState.coords) {
+              effectiveHeading = syncUserLocationLayer(
+                map,
+                renderState.coords,
+                headingDeg,
+                {
+                  isMock: mockGpsRef.current,
+                  opacity: renderState.opacity,
+                }
+              );
+            }
           }
           if (
             followUserRef.current &&
@@ -1791,17 +2086,18 @@ function Public3DMap({
             !isNavigatingRef.current &&
             !isPreviewingRouteRef.current
           ) {
-            map.jumpTo({ bearing: headingDeg });
+            map.jumpTo({ bearing: effectiveHeading });
           }
           return;
         }
 
         latestLivePoseRef.current = { coords, headingDeg };
 
-        if (!userMarkerRef.current) {
-          const el = document.createElement("div");
-          el.className = "pointer-events-none";
-          if (isGuidedTourModeRef.current) {
+        if (isGuidedTourModeRef.current) {
+          hideUserLocationLayer(map);
+          if (!userMarkerRef.current) {
+            const el = document.createElement("div");
+            el.className = "pointer-events-none";
             el.dataset.markerKind = "avatar3d";
             el.dataset.mode = "tour-walk";
             el.innerHTML = build3DWalkingPersonMarkerHTML(false);
@@ -1818,46 +2114,31 @@ function Public3DMap({
               options?.turnLeanDeg
             );
           } else {
-            el.dataset.markerKind = "arrow";
-            el.dataset.mode = mockGpsRef.current ? "mock" : "live";
-            el.innerHTML = buildDirectionalUserMarkerHTML(0, mockGpsRef.current, false);
-            userMarkerRef.current = new maplibregl.Marker({
-              element: el,
-              anchor: "center",
-              rotationAlignment: "map",
-              pitchAlignment: "map",
-            })
-              .setLngLat([coords[1], coords[0]])
-              .setRotation(headingDeg)
-              .addTo(map);
-          }
-        } else {
-          userMarkerRef.current.setLngLat([coords[1], coords[0]]);
-          if (isGuidedTourModeRef.current) {
+            userMarkerRef.current.setLngLat([coords[1], coords[0]]);
             updateCharacterWorldScaleRef.current(
               map.getZoom(),
               options?.turnLeanDeg
             );
-          } else {
-            userMarkerRef.current.setRotation(headingDeg);
           }
-        }
-
-        if (isGuidedTourModeRef.current) {
           syncAvatarGroundHalo(map, coords);
           syncUserAccuracyHalo(map, coords, null, true);
         } else {
-          const effectiveTier = options?.signalTier ?? gpsSignalTierLocalRef.current;
-          const markerEl = userMarkerRef.current?.getElement();
-          if (markerEl) {
-            markerEl.style.transition = "opacity 220ms ease";
-            markerEl.style.opacity =
-              !mockGpsRef.current &&
-              !isSimulatingWalkLocalRef.current &&
-              effectiveTier === "weak"
-                ? "0.7"
-                : "1";
+          if (userMarkerRef.current) {
+            userMarkerRef.current.remove();
+            userMarkerRef.current = null;
           }
+          const effectiveTier = options?.signalTier ?? gpsSignalTierLocalRef.current;
+          const markerOpacity =
+            !mockGpsRef.current &&
+            !isSimulatingWalkLocalRef.current &&
+            effectiveTier === "weak"
+              ? 0.7
+              : 1;
+          syncUserLocationLayer(map, coords, headingDeg, {
+            isMock: mockGpsRef.current,
+            opacity: markerOpacity,
+            dtSec: options?.dtSec,
+          });
 
           if (options?.accuracyMeters !== undefined) {
             const hideHalo =
@@ -2010,6 +2291,10 @@ function Public3DMap({
         g.coastingActive = false;
         g.coastedDistanceM = 0;
 
+        const holdToleranceM = g.pdrHasConfirmedWalking
+          ? PDR_MAX_UNVERIFIED_ADVANCE_M + 1.0
+          : COAST_MAX_DISTANCE_M + 1.0;
+
         if (!wasInitialized) {
           g.targetS = targetS;
           g.displayS = targetS;
@@ -2019,9 +2304,9 @@ function Public3DMap({
           onLiveDisplaySChangeRef.current?.(targetS);
         } else if (
           targetS < prevDisplayS &&
-          prevDisplayS - targetS <= COAST_MAX_DISTANCE_M + 1.0
+          prevDisplayS - targetS <= holdToleranceM
         ) {
-          // Fresh GPS arrived slightly behind a coasted displayS: hold smoothly without snapping backward
+          // Fresh GPS arrived slightly behind a coasted/PDR displayS: hold smoothly without snapping backward
           g.targetS = prevDisplayS;
         } else {
           g.targetS = targetS;
@@ -2070,6 +2355,20 @@ function Public3DMap({
           ensureLiveGlideRunning();
         }
       },
+      notifyPdrWalkingState: ({ isWalking, hasConfirmedPdr }) => {
+        const g = liveGlideRef.current;
+        g.pdrHasConfirmedWalking = hasConfirmedPdr;
+        g.pdrIsWalking = isWalking;
+        if (hasConfirmedPdr && !isWalking) {
+          // User confirmed stopped stepping (> 1.2s idle): halt dead-reckoning coasting immediately
+          g.coastingActive = false;
+          g.coastedDistanceM = 0;
+          g.estimatedSpeedMps = 0;
+          if (g.initialized && g.displayS > g.targetS) {
+            g.targetS = g.displayS;
+          }
+        }
+      },
       resetLiveGlide: () => {
         stopLiveGlideLoop(true);
       },
@@ -2078,7 +2377,14 @@ function Public3DMap({
       stopLiveGlideLoop(true);
       liveControllerRef.current = null;
     };
-  }, [liveControllerRef, syncAvatarGroundHalo, syncUserAccuracyHalo, stopLiveGlideLoop]);
+  }, [
+    liveControllerRef,
+    syncAvatarGroundHalo,
+    syncUserAccuracyHalo,
+    syncUserLocationLayer,
+    hideUserLocationLayer,
+    stopLiveGlideLoop,
+  ]);
 
   useEffect(() => {
     mockGpsRef.current = mockGpsEnabled;
@@ -2259,7 +2565,7 @@ function Public3DMap({
       pitchWithRotate: true,
       touchPitch: true,
       pixelRatio: adaptivePixelRatio,
-      fadeDuration: 150,
+      fadeDuration: 0,
       maxBounds: [
         [104.1490, 17.1555],
         [104.1670, 17.1710],
@@ -2348,6 +2654,7 @@ function Public3DMap({
           connector: { type: "geojson", data: EMPTY_FC },
           tether: { type: "geojson", data: EMPTY_FC },
           userAccuracy: { type: "geojson", data: EMPTY_FC },
+          [USER_LOCATION_SOURCE_ID]: { type: "geojson", data: EMPTY_FC },
         },
         layers: [
           // Soft Apple-Maps-style background canvas
@@ -3043,6 +3350,61 @@ function Public3DMap({
               "text-halo-width": 2.2,
             },
           },
+          // === TOP-MOST WEBGL USER LOCATION LAYERS (Above all buildings, routes, and labels; zero DOM flicker) ===
+          {
+            id: USER_LOCATION_CONE_LAYER_ID,
+            type: "symbol",
+            source: USER_LOCATION_SOURCE_ID,
+            layout: {
+              "icon-image": [
+                "case",
+                ["boolean", ["get", "isMock"], false],
+                USER_CONE_MOCK_IMG,
+                USER_CONE_LIVE_IMG,
+              ],
+              "icon-size": 1,
+              "icon-rotate": ["coalesce", ["get", "heading"], 0],
+              "icon-rotation-alignment": "map",
+              "icon-pitch-alignment": "map",
+              "icon-allow-overlap": true,
+              "icon-ignore-placement": true,
+              "icon-keep-upright": false,
+              "icon-padding": 0,
+              "symbol-z-order": "source",
+            },
+            paint: {
+              "icon-opacity": ["coalesce", ["get", "opacity"], 1],
+              "icon-opacity-transition": { duration: 0, delay: 0 },
+              "icon-translate-transition": { duration: 0, delay: 0 },
+            },
+          },
+          {
+            id: USER_LOCATION_CHEVRON_LAYER_ID,
+            type: "symbol",
+            source: USER_LOCATION_SOURCE_ID,
+            layout: {
+              "icon-image": [
+                "case",
+                ["boolean", ["get", "isMock"], false],
+                USER_CHEVRON_MOCK_IMG,
+                USER_CHEVRON_LIVE_IMG,
+              ],
+              "icon-size": 0.92,
+              "icon-rotate": ["coalesce", ["get", "heading"], 0],
+              "icon-rotation-alignment": "map",
+              "icon-pitch-alignment": "viewport",
+              "icon-allow-overlap": true,
+              "icon-ignore-placement": true,
+              "icon-keep-upright": false,
+              "icon-padding": 0,
+              "symbol-z-order": "source",
+            },
+            paint: {
+              "icon-opacity": ["coalesce", ["get", "opacity"], 1],
+              "icon-opacity-transition": { duration: 0, delay: 0 },
+              "icon-translate-transition": { duration: 0, delay: 0 },
+            },
+          },
         ],
       },
     });
@@ -3056,7 +3418,20 @@ function Public3DMap({
       "bottom-right"
     );
 
+    map.on("style.load", () => {
+      registerUserLocationImages(map);
+    });
+
     map.on("styleimagemissing", (e) => {
+      if (
+        e.id === USER_CONE_LIVE_IMG ||
+        e.id === USER_CONE_MOCK_IMG ||
+        e.id === USER_CHEVRON_LIVE_IMG ||
+        e.id === USER_CHEVRON_MOCK_IMG
+      ) {
+        registerUserLocationImages(map);
+        return;
+      }
       if (e.id !== "route-arrow" || map.hasImage("route-arrow")) return;
       const size = 28;
       const canvas = document.createElement("canvas");
@@ -3088,6 +3463,7 @@ function Public3DMap({
     });
 
     map.on("load", () => {
+      registerUserLocationImages(map);
       // Configure warm directional sunlight & soft atmospheric horizon sky/fog (safe fallback if unsupported)
       try {
         (
@@ -3426,6 +3802,20 @@ function Public3DMap({
       accHasDataRef.current = false;
       tetherHasDataRef.current = false;
       connectorHasDataRef.current = false;
+      userLocationRenderRef.current = {
+        visible: false,
+        coords: null,
+        smoothedHeadingDeg: 0,
+        headingInitialized: false,
+        isMock: false,
+        opacity: 1,
+        lastHeadingUpdateAt: 0,
+        lastPushedLat: Number.NaN,
+        lastPushedLng: Number.NaN,
+        lastPushedHeading: Number.NaN,
+        lastPushedIsMock: false,
+        lastPushedOpacity: 1,
+      };
       map.remove();
       mapRef.current = null;
       setMapReady(false);
@@ -4081,12 +4471,13 @@ function Public3DMap({
     };
   }, [focusedNode, targetBuilding?.id, mapReady]);
 
-  // Sync User Marker: Upright 3D Walking Avatar during Guided 3D Tour vs Directional Triangle Arrow during Normal Navigation
+  // Sync User Marker: Upright 3D Walking Avatar during Guided 3D Tour vs Top-Most WebGL Directional Chevron during Normal Navigation
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
     if (!showUserMarker && !isGuidedTourMode && !mockGpsEnabled) {
+      hideUserLocationLayer(map);
       userMarkerRef.current?.remove();
       userMarkerRef.current = null;
       syncAvatarGroundHalo(map, null);
@@ -4094,19 +4485,13 @@ function Public3DMap({
       return;
     }
 
-    const desiredKind = isGuidedTourMode ? "avatar3d" : "arrow";
-    const existingKind = userMarkerRef.current?.getElement().dataset.markerKind;
+    if (isGuidedTourMode) {
+      hideUserLocationLayer(map);
 
-    if (userMarkerRef.current && existingKind !== desiredKind) {
-      userMarkerRef.current.remove();
-      userMarkerRef.current = null;
-    }
-
-    if (!userMarkerRef.current) {
-      const el = document.createElement("div");
-      el.className = "pointer-events-none";
-      el.dataset.markerKind = desiredKind;
-      if (isGuidedTourMode) {
+      if (!userMarkerRef.current) {
+        const el = document.createElement("div");
+        el.className = "pointer-events-none";
+        el.dataset.markerKind = "avatar3d";
         userMarkerRef.current = new maplibregl.Marker({
           element: el,
           anchor: "bottom",
@@ -4115,54 +4500,40 @@ function Public3DMap({
         })
           .setLngLat([displayOriginCoords[1], displayOriginCoords[0]])
           .addTo(map);
-      } else {
-        userMarkerRef.current = new maplibregl.Marker({
-          element: el,
-          anchor: "center",
-          rotationAlignment: "map",
-          pitchAlignment: "map",
-        })
-          .setLngLat([displayOriginCoords[1], displayOriginCoords[0]])
-          .setRotation(userHeadingDeg)
-          .addTo(map);
       }
-    }
 
-    const modeTag = isGuidedTourMode
-      ? isSimulatingWalk
-        ? "tour-walk"
-        : "tour-pause"
-      : mockGpsEnabled
-        ? "mock"
-        : "live";
-    const markerEl = userMarkerRef.current.getElement();
-    if (markerEl.dataset.mode !== modeTag) {
-      markerEl.dataset.mode = modeTag;
-      markerEl.innerHTML = isGuidedTourMode
-        ? build3DWalkingPersonMarkerHTML(!isSimulatingWalk)
-        : buildDirectionalUserMarkerHTML(0, mockGpsEnabled, false);
-    }
+      const modeTag = isSimulatingWalk ? "tour-walk" : "tour-pause";
+      const markerEl = userMarkerRef.current.getElement();
+      if (markerEl.dataset.mode !== modeTag) {
+        markerEl.dataset.mode = modeTag;
+        markerEl.innerHTML = build3DWalkingPersonMarkerHTML(!isSimulatingWalk);
+      }
 
-    if (!liveGlideRef.current.active) {
-      userMarkerRef.current.setLngLat([
-        displayOriginCoords[1],
-        displayOriginCoords[0],
-      ]);
-    }
-    if (isGuidedTourMode) {
+      if (!liveGlideRef.current.active) {
+        userMarkerRef.current.setLngLat([
+          displayOriginCoords[1],
+          displayOriginCoords[0],
+        ]);
+      }
       markerEl.style.opacity = "1";
       updateCharacterWorldScale(map.getZoom());
       syncAvatarGroundHalo(map, displayOriginCoords);
     } else {
-      markerEl.style.transition = "opacity 220ms ease";
-      markerEl.style.opacity =
-        !mockGpsEnabled && !isSimulatingWalk && gpsSignalTier === "weak"
-          ? "0.7"
-          : "1";
-      if (!liveGlideRef.current.active) {
-        userMarkerRef.current.setRotation(userHeadingDeg);
+      if (userMarkerRef.current) {
+        userMarkerRef.current.remove();
+        userMarkerRef.current = null;
       }
       syncAvatarGroundHalo(map, null);
+      if (!liveGlideRef.current.active) {
+        const markerOpacity =
+          !mockGpsEnabled && !isSimulatingWalk && gpsSignalTier === "weak"
+            ? 0.7
+            : 1;
+        syncUserLocationLayer(map, displayOriginCoords, userHeadingDeg, {
+          isMock: mockGpsEnabled,
+          opacity: markerOpacity,
+        });
+      }
     }
 
     // Update real-time GPS accuracy halo around user (clamped <= 38m; auto-hidden in Simulation/Tour/Mock)
@@ -4304,6 +4675,8 @@ function Public3DMap({
     mockGpsEnabled,
     mapReady,
     syncUserAccuracyHalo,
+    syncUserLocationLayer,
+    hideUserLocationLayer,
   ]);
 
   // Immediately pan to user's live GPS location when "ตำแหน่งฉัน" is tapped (only when marker is active)

@@ -95,6 +95,12 @@ import {
   type HospitalGpsFilter,
   type RouteLockState,
 } from "@/utils/gpsFilter";
+import {
+  createDeviceMotionStepDetector,
+  requestMotionPermissionIfNeeded,
+  type MotionPermissionResult,
+  type StepDetectorStatus,
+} from "@/utils/stepDetector";
 
 function MapLoadingFallback() {
   const { t } = useLanguage();
@@ -234,6 +240,23 @@ function HomePageContent() {
   const [headingUpMode, setHeadingUpMode] = useState<boolean>(false);
   const [locateTrigger, setLocateTrigger] = useState<number>(0);
   const [compassPermissionVersion, setCompassPermissionVersion] = useState<number>(0);
+  const [pdrPermissionState, setPdrPermissionState] = useState<
+    MotionPermissionResult | undefined
+  >(undefined);
+  const pdrHasConfirmedWalkingRef = useRef<boolean>(false);
+  const [pdrDebugInfo, setPdrDebugInfo] = useState<{
+    status: StepDetectorStatus;
+    isWalking: boolean;
+    stepCount: number;
+    unverifiedAdvanceM: number;
+    offsetM: number;
+  }>({
+    status: "idle",
+    isWalking: false,
+    stepCount: 0,
+    unverifiedAdvanceM: 0,
+    offsetM: 0,
+  });
   const hasAbsoluteCompassRef = useRef<boolean>(false);
   const lastCompassAtRef = useRef<number>(0);
   const hasInitialGpsFixRef = useRef<boolean>(false);
@@ -931,6 +954,7 @@ function HomePageContent() {
       }
 
       if (debugGpsEnabledRef.current) {
+        const pdrDiag = filter.getPdrDiagnostics();
         setGpsDebugInfo({
           rawCoords: [rawLat, rawLng],
           rawAccuracy: roundedAccuracy,
@@ -943,6 +967,11 @@ function HomePageContent() {
           offPathM: result.distanceFromRouteMeters,
           reason: result.reason,
         });
+        setPdrDebugInfo((prev) => ({
+          ...prev,
+          unverifiedAdvanceM: pdrDiag.unverifiedAdvanceM,
+          offsetM: pdrDiag.offsetM,
+        }));
       }
 
       if (!result.accepted) {
@@ -1100,6 +1129,12 @@ function HomePageContent() {
           // Ignore if declined or not triggered from user gesture
         });
     }
+  }, []);
+
+  const requestMotionPermission = useCallback(() => {
+    void requestMotionPermissionIfNeeded().then((res) => {
+      setPdrPermissionState(res);
+    });
   }, []);
 
   const acquireGpsLocation = useCallback(
@@ -1528,6 +1563,123 @@ function HomePageContent() {
       );
     };
   }, [mockGpsEnabled, compassPermissionVersion]);
+
+  // Progressive-Enhancement Step-Detection PDR: active ONLY during Live Navigation (never in simulation/tour/mock)
+  useEffect(() => {
+    const shouldRunPdr =
+      isNavigating &&
+      !isSimulatingWalk &&
+      !isGuidedTourMode &&
+      !mockGpsEnabled &&
+      originMode === "gps";
+
+    if (!shouldRunPdr) {
+      pdrHasConfirmedWalkingRef.current = false;
+      mapControllerRef.current?.notifyPdrWalkingState({
+        isWalking: false,
+        hasConfirmedPdr: false,
+      });
+      if (debugGpsEnabledRef.current) {
+        setPdrDebugInfo((prev) => ({
+          ...prev,
+          status:
+            pdrPermissionState === "denied"
+              ? "denied"
+              : pdrPermissionState === "unsupported"
+                ? "unsupported"
+                : "idle",
+          isWalking: false,
+          stepCount: 0,
+          unverifiedAdvanceM: 0,
+          offsetM: 0,
+        }));
+      }
+      return;
+    }
+
+    pdrHasConfirmedWalkingRef.current = false;
+    const detector = createDeviceMotionStepDetector({
+      permissionState: pdrPermissionState,
+      onStatusChange: (status) => {
+        if (debugGpsEnabledRef.current) {
+          setPdrDebugInfo((prev) => ({ ...prev, status }));
+        }
+      },
+      onWalkingStateChange: (isWalking) => {
+        if (isWalking) {
+          pdrHasConfirmedWalkingRef.current = true;
+        }
+        mapControllerRef.current?.notifyPdrWalkingState({
+          isWalking,
+          hasConfirmedPdr: pdrHasConfirmedWalkingRef.current,
+        });
+        if (debugGpsEnabledRef.current) {
+          setPdrDebugInfo((prev) => ({ ...prev, isWalking }));
+        }
+      },
+      onStep: (ev) => {
+        const filter = gpsFilterRef.current;
+        if (!filter) return;
+        const pdrRes = filter.applyPdrStep(ev.stepLengthM, ev.timestampMs);
+        if (
+          pdrRes &&
+          pdrRes.accepted &&
+          routeLockStateRef.current === "ON_PATH_LOCKED"
+        ) {
+          const hasFreshCompass =
+            hasAbsoluteCompassRef.current &&
+            Date.now() - lastCompassAtRef.current < 4000;
+          mapControllerRef.current?.updateLockedRouteTarget({
+            routeLockState: "ON_PATH_LOCKED",
+            targetS: pdrRes.lockedProgressS,
+            rawCoords: liveCoordsRef.current,
+            displayCoords: pdrRes.displayCoords,
+            compassHeadingDeg: hasFreshCompass ? liveHeadingRef.current : null,
+            isStationary: false,
+            estimatedSpeedMps: pdrRes.estimatedSpeedMps,
+            followCamera: followUserRef.current,
+            accuracyMeters: lastGpsAccuracyRef.current,
+            signalTier: gpsSignalTierRef.current,
+          });
+        }
+        if (debugGpsEnabledRef.current) {
+          const diag = filter.getPdrDiagnostics();
+          setPdrDebugInfo((prev) => ({
+            ...prev,
+            stepCount: ev.stepCount,
+            unverifiedAdvanceM: diag.unverifiedAdvanceM,
+            offsetM: diag.offsetM,
+          }));
+        }
+      },
+    });
+
+    const initialStatus = detector.start();
+    if (debugGpsEnabledRef.current) {
+      setPdrDebugInfo((prev) => ({
+        ...prev,
+        status: initialStatus,
+        isWalking: false,
+        stepCount: 0,
+      }));
+    }
+
+    return () => {
+      detector.stop();
+      pdrHasConfirmedWalkingRef.current = false;
+      mapControllerRef.current?.notifyPdrWalkingState({
+        isWalking: false,
+        hasConfirmedPdr: false,
+      });
+    };
+  }, [
+    isNavigating,
+    isSimulatingWalk,
+    isGuidedTourMode,
+    mockGpsEnabled,
+    originMode,
+    pdrPermissionState,
+  ]);
 
   // Update heading automatically from walking movement vector (used in Mock GPS or devices without magnetometer)
   useEffect(() => {
@@ -2080,6 +2232,7 @@ function HomePageContent() {
   const handleStartNavigation = useCallback(() => {
     if (!routeData || !targetBuilding || targetBuilding.is_active === false) return;
     requestCompassPermission();
+    requestMotionPermission();
     if (voiceEnabled) unlockSpeechSynthesis();
     dismissedArrivalKeyRef.current = null;
     setShowArrivalModal(false);
@@ -2184,6 +2337,7 @@ function HomePageContent() {
     lang,
     t,
     requestCompassPermission,
+    requestMotionPermission,
   ]);
 
   // Secondary "3D Guided Tour" — separate walkthrough mode with 3D standing avatar, speed control, and step skipping
@@ -2241,6 +2395,7 @@ function HomePageContent() {
   const handleSwitchToRealNavigation = useCallback(() => {
     if (!routeData || !targetBuilding) return;
     requestCompassPermission();
+    requestMotionPermission();
     if (voiceEnabled) unlockSpeechSynthesis();
     stopThaiNavigationSpeech();
     spokenKeysRef.current.clear();
@@ -2299,7 +2454,7 @@ function HomePageContent() {
       voiceEnabled,
       lang
     );
-  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, requestCompassPermission]);
+  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, requestCompassPermission, requestMotionPermission]);
 
   const handleChangeTourSpeed = useCallback((nextSpeed: 1 | 2 | 3) => {
     setTourSpeed(nextSpeed);
@@ -3689,6 +3844,27 @@ function HomePageContent() {
                   <div>
                     <span className="text-slate-400">RAW→DSP: </span>
                     {rawToDispM !== null ? `${rawToDispM.toFixed(1)}m` : "n/a"}
+                  </div>
+                  <div>
+                    <span className="text-slate-400">PDR: </span>
+                    <span
+                      className={
+                        pdrDebugInfo.status === "active"
+                          ? "text-emerald-300"
+                          : pdrDebugInfo.status === "denied"
+                            ? "text-rose-300"
+                            : "text-slate-300"
+                      }
+                    >
+                      {pdrDebugInfo.status}
+                    </span>
+                    {" · "}
+                    <span>steps={pdrDebugInfo.stepCount}</span>
+                    {" · "}
+                    <span>{pdrDebugInfo.isWalking ? "walk" : "still"}</span>
+                    {pdrDebugInfo.offsetM > 0.05 && (
+                      <span>{` · +${pdrDebugInfo.offsetM.toFixed(1)}m`}</span>
+                    )}
                   </div>
                 </div>
               </div>
