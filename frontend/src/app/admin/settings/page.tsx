@@ -41,6 +41,7 @@ import { uploadCompressedImages } from "@/lib/imageUpload";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
+import SearchableNodeSelect from "@/components/admin/SearchableNodeSelect";
 
 type SettingsTab = "announcements" | "qrcode" | "backup" | "security";
 
@@ -87,26 +88,57 @@ function formatThaiShortDateTime(iso: string): string {
   });
 }
 
-const LEVEL_META: Record<
-  string,
-  { label: string; dotCls: string; textCls: string }
-> = {
-  info: {
+interface SeverityMeta {
+  value: "info" | "warning" | "urgent";
+  label: string;
+  publicLabel: string;
+  hint: string;
+  dotCls: string;
+  barCls: string;
+  textCls: string;
+  tintBgCls: string;
+  borderCls: string;
+}
+
+const SEVERITY_OPTIONS: SeverityMeta[] = [
+  {
+    value: "info",
     label: "ข้อมูลทั่วไป",
-    dotCls: "bg-sky-500",
-    textCls: "text-slate-600",
+    publicLabel: "ข้อมูลทั่วไป",
+    hint: "ประชาสัมพันธ์ทั่วไป",
+    dotCls: "bg-[#0284C7]",
+    barCls: "bg-[#0284C7]",
+    textCls: "text-[#0369A1]",
+    tintBgCls: "bg-[#F0F9FF]",
+    borderCls: "border-[#BAE6FD]",
   },
-  warning: {
+  {
+    value: "warning",
     label: "แจ้งเตือน / ปรับปรุง",
-    dotCls: "bg-amber-500",
-    textCls: "text-amber-700",
+    publicLabel: "แจ้งเตือน",
+    hint: "แจ้งย้ายจุดหรือปรับปรุง",
+    dotCls: "bg-[#D97706]",
+    barCls: "bg-[#D97706]",
+    textCls: "text-[#B45309]",
+    tintBgCls: "bg-[#FFFBEB]",
+    borderCls: "border-[#FDE68A]",
   },
-  urgent: {
+  {
+    value: "urgent",
     label: "ประกาศด่วน",
-    dotCls: "bg-rose-500",
-    textCls: "text-rose-700",
+    publicLabel: "ประกาศด่วน",
+    hint: "แจ้งเหตุหรือเปลี่ยนเส้นทางด่วน",
+    dotCls: "bg-[#DC2626]",
+    barCls: "bg-[#DC2626]",
+    textCls: "text-[#B91C1C]",
+    tintBgCls: "bg-[#FEF2F2]",
+    borderCls: "border-[#FECACA]",
   },
-};
+];
+
+const LEVEL_META: Record<string, SeverityMeta> = Object.fromEntries(
+  SEVERITY_OPTIONS.map((opt) => [opt.value, opt])
+);
 
 export default function AdminSettingsPage() {
   const confirm = useConfirm();
@@ -887,7 +919,7 @@ export default function AdminSettingsPage() {
 
         {/* Tab 2: QR Code Generator */}
         {activeTab === "qrcode" && (
-          <section className="bg-white border border-slate-200/80 rounded-xl overflow-hidden grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-100">
+          <section className="bg-white border border-slate-200/80 rounded-xl overflow-visible grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-slate-100">
             <div className="p-5 space-y-4">
               <div>
                 <h2 className="text-sm font-semibold text-slate-900">
@@ -899,21 +931,24 @@ export default function AdminSettingsPage() {
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-700">
+                <label
+                  htmlFor="qr-start-node-select"
+                  className="block text-xs font-medium text-slate-700"
+                >
                   เลือกอาคารหรือจุดทางเข้า
                 </label>
-                <select
+                <SearchableNodeSelect
+                  id="qr-start-node-select"
+                  nodes={nodes}
                   value={qrNodeId}
-                  onChange={(e) => setQrNodeId(e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                >
-                  {nodes.map((n) => (
-                    <option key={`qr-${n.id}`} value={String(n.id)}>
-                      #{n.id} {n.name || "(จุดแยกทางเดิน)"}{" "}
-                      {n.is_building ? "[อาคาร]" : "[ทางเข้า/จุดแยก]"}
-                    </option>
-                  ))}
-                </select>
+                  onChange={setQrNodeId}
+                  disabled={isLoading || nodes.length === 0}
+                  placeholder={
+                    isLoading
+                      ? "กำลังโหลดรายการจุดเริ่มต้น..."
+                      : "เลือกอาคารหรือจุดทางเข้า"
+                  }
+                />
               </div>
 
               <div className="space-y-1.5">
@@ -968,7 +1003,7 @@ export default function AdminSettingsPage() {
               </button>
             </div>
 
-            <div className="p-6 flex flex-col items-center justify-center text-center space-y-3 bg-slate-50/40">
+            <div className="p-6 flex flex-col items-center justify-center text-center space-y-3 bg-slate-50/40 rounded-b-xl lg:rounded-bl-none lg:rounded-r-xl">
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img
                 src="/sakon-hospital-logo.png"
@@ -1374,23 +1409,113 @@ export default function AdminSettingsPage() {
                 </p>
               </div>
 
-              {/* Level Selector */}
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-700">
-                  ระดับความสำคัญ
-                </label>
-                <select
-                  value={annModal.level}
-                  onChange={(e) =>
-                    setAnnModal({ ...annModal, level: e.target.value })
-                  }
-                  className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                >
-                  <option value="info">ข้อมูลทั่วไป</option>
-                  <option value="warning">แจ้งเตือน / ปรับปรุง</option>
-                  <option value="urgent">ประกาศด่วน</option>
-                </select>
-              </div>
+              {/* Visual Severity Picker & Live Public Preview */}
+              {(() => {
+                const selectedSeverity =
+                  LEVEL_META[annModal.level] || LEVEL_META.info;
+                const previewTitle =
+                  annModal.title.trim() || "หัวข้อประกาศโรงพยาบาล";
+                const previewMessage = annModal.message.trim();
+
+                return (
+                  <div className="space-y-2.5">
+                    <label className="block text-xs font-medium text-slate-700">
+                      ระดับความสำคัญ
+                    </label>
+
+                    <div
+                      role="radiogroup"
+                      aria-label="ระดับความสำคัญ"
+                      className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+                    >
+                      {SEVERITY_OPTIONS.map((opt) => {
+                        const isSelected = annModal.level === opt.value;
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            role="radio"
+                            aria-checked={isSelected}
+                            onClick={() =>
+                              setAnnModal({ ...annModal, level: opt.value })
+                            }
+                            className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
+                              isSelected
+                                ? `${opt.tintBgCls} ${opt.borderCls}`
+                                : "bg-white border-slate-200/80 hover:border-slate-300 hover:bg-slate-50/70"
+                            }`}
+                          >
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                className={`w-2 h-2 rounded-full shrink-0 ${opt.dotCls}`}
+                              />
+                              <span
+                                className={`text-xs font-semibold leading-tight ${
+                                  isSelected ? opt.textCls : "text-slate-800"
+                                }`}
+                              >
+                                {opt.label}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-500 mt-1 leading-snug">
+                              {opt.hint}
+                            </p>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {/* Compact Live Preview matching Public Announcement Card */}
+                    <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-2">
+                      <div className="flex items-center justify-between text-[11px]">
+                        <span className="font-medium text-slate-600">
+                          ตัวอย่างการแสดงผลหน้าผู้ใช้
+                        </span>
+                        <span className="text-slate-400">
+                          อัปเดตตามระดับและข้อความที่พิมพ์
+                        </span>
+                      </div>
+
+                      <div className="rounded-xl bg-white border border-slate-200/80 shadow-[0_2px_10px_rgba(15,23,42,0.06)] overflow-hidden">
+                        <div
+                          className={`h-[3px] w-full ${selectedSeverity.barCls}`}
+                        />
+                        <div className="px-3 pt-2 pb-1 flex items-center justify-between gap-2">
+                          <span
+                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-medium leading-tight ${selectedSeverity.tintBgCls} ${selectedSeverity.borderCls} ${selectedSeverity.textCls}`}
+                          >
+                            <span
+                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${selectedSeverity.dotCls}`}
+                            />
+                            <span>{selectedSeverity.publicLabel}</span>
+                          </span>
+                          <X size={13} className="text-slate-300 shrink-0" />
+                        </div>
+                        <div className="px-3 pb-2.5 space-y-0.5">
+                          <p
+                            className={`text-[13px] font-semibold leading-snug truncate ${
+                              annModal.title.trim()
+                                ? "text-slate-900"
+                                : "text-slate-400"
+                            }`}
+                          >
+                            {previewTitle}
+                          </p>
+                          {previewMessage ? (
+                            <p className="text-xs text-slate-600 leading-relaxed line-clamp-2 whitespace-pre-line">
+                              {previewMessage}
+                            </p>
+                          ) : (
+                            <p className="text-xs text-slate-400 leading-relaxed truncate">
+                              ข้อความรายละเอียดประกาศจะแสดงในส่วนนี้
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Permanent vs. Auto-Expiring Schedule Selector */}
               <div className="space-y-2.5 pt-1 border-t border-slate-100">

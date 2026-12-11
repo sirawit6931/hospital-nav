@@ -15,6 +15,7 @@ import {
   ArrowLeft,
   ArrowRight,
   ArrowUp,
+  ArrowUpDown,
   ArrowUpFromLine,
   Box,
   Building,
@@ -27,6 +28,7 @@ import {
   Copy,
   CopyPlus,
   Crosshair,
+  DoorOpen,
   ExternalLink,
   Footprints,
   GitBranch,
@@ -39,6 +41,7 @@ import {
   Loader2,
   Lock,
   MapPin,
+  MapPinPlus,
   Maximize2,
   Minimize2,
   MousePointer2,
@@ -197,12 +200,69 @@ interface EdgeFormState {
 
 type MapUndoAction =
   | { kind: "batch_path"; edgeIds: number[]; createdNodeIds: number[] }
+  | {
+      kind: "split_edge";
+      originalEdge: MapEdge;
+      createdNodeId: number;
+      createdEdgeIds: number[];
+    }
   | { kind: "create_edge"; edgeId: number }
   | { kind: "update_edge"; before: MapEdge }
   | { kind: "delete_edge"; before: MapEdge }
   | { kind: "create_node"; nodeId: number }
   | { kind: "update_node"; before: MapNode }
   | { kind: "delete_node"; before: MapNode };
+
+interface PlaceNodePopoverState {
+  lat: number;
+  lng: number;
+  x: number;
+  y: number;
+}
+
+const SINGLE_NODE_TYPE_OPTIONS: {
+  nodeType: string;
+  label: string;
+  description: string;
+  dotColor: string;
+  icon: typeof MapPin;
+}[] = [
+  {
+    nodeType: "junction",
+    label: "จุดทางเดิน",
+    description: "จุดเชื่อมต่อเส้นทางเดินปกติ",
+    dotColor: "#2563EB",
+    icon: MapPin,
+  },
+  {
+    nodeType: "building_entrance",
+    label: "จุดทางเข้าอาคาร",
+    description: "จุดหมายหน้าประตูอาคาร",
+    dotColor: "#F97316",
+    icon: DoorOpen,
+  },
+  {
+    nodeType: "indoor_walkway",
+    label: "ทางเดินในอาคาร",
+    description: "จุดเชื่อมต่อเส้นทางภายในอาคาร",
+    dotColor: "#7C3AED",
+    icon: Footprints,
+  },
+  {
+    nodeType: "elevator",
+    label: "ลิฟต์",
+    description: "จุดขึ้นลงลิฟต์ภายในอาคาร",
+    dotColor: "#9333EA",
+    icon: ArrowUpDown,
+  },
+  {
+    nodeType: "stairs",
+    label: "บันได",
+    description: "จุดขึ้นลงบันไดภายในอาคาร",
+    dotColor: "#6366F1",
+    icon: ArrowUp,
+  },
+];
 
 export default function AdminMapPage() {
   const router = useRouter();
@@ -250,6 +310,7 @@ export default function AdminMapPage() {
   // Re-lock LIVE editing whenever switching map versions
   useEffect(() => {
     setLiveEditUnlocked(false);
+    setPlaceNodePopover(null);
   }, [activeVersionId]);
 
   // Attach X-Allow-Live-Edit header ONLY while admin has explicitly unlocked LIVE editing
@@ -396,6 +457,10 @@ export default function AdminMapPage() {
   const [focusNodeApplied, setFocusNodeApplied] = useState(false);
   const [isSavingNode, setIsSavingNode] = useState(false);
   const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [placeNodePopover, setPlaceNodePopover] =
+    useState<PlaceNodePopoverState | null>(null);
+  const [isPlacingSingleNode, setIsPlacingSingleNode] = useState(false);
+  const mapWorkspaceRef = useRef<HTMLDivElement | null>(null);
 
   // Support /admin/map?focus_node=<id> deep-link from "ดูตำแหน่งบนแผนที่ 3D"
   useEffect(() => {
@@ -1265,6 +1330,7 @@ export default function AdminMapPage() {
     setSplitTrackId(null);
     setIsDrawingWalkway(false);
     setDraftWalkwayPoints([]);
+    setPlaceNodePopover(null);
     if (nextMode !== "draw_path") {
       setDraftPathPoints([]);
     }
@@ -1490,6 +1556,20 @@ export default function AdminMapPage() {
         for (const nid of last.createdNodeIds) {
           await api.delete(`/api/admin/nodes/${nid}`).catch(() => { });
         }
+      } else if (last.kind === "split_edge") {
+        for (const eid of last.createdEdgeIds) {
+          await api.delete(`/api/admin/edges/${eid}`).catch(() => { });
+        }
+        await api.delete(`/api/admin/nodes/${last.createdNodeId}`).catch(() => { });
+        await api.post("/api/admin/edges", {
+          from_node: last.originalEdge.from_node,
+          to_node: last.originalEdge.to_node,
+          instruction: last.originalEdge.instruction || "",
+          is_wheelchair_friendly: last.originalEdge.is_wheelchair_friendly,
+          is_covered: Boolean(last.originalEdge.is_covered),
+          is_indoor_passthrough: Boolean(last.originalEdge.is_indoor_passthrough),
+          closure_reason: last.originalEdge.closure_reason || "",
+        });
       } else if (last.kind === "create_edge") {
         await api.delete(`/api/admin/edges/${last.edgeId}`);
       } else if (last.kind === "update_edge") {
@@ -2930,7 +3010,8 @@ export default function AdminMapPage() {
       });
       return;
     }
-    if (mode === "select" || mode === "add_node") {
+    if (mode === "select" || mode === "add_node" || mode === "place_node") {
+      setPlaceNodePopover(null);
       setNodeModal({
         id: node.id,
         name: node.name || "",
@@ -3040,6 +3121,59 @@ export default function AdminMapPage() {
       });
     }
   };
+
+  // Single-Point Placement Tool: Priority 2 — Split clicked blue route edge atomically
+  const handleSplitEdgeAtPoint = useCallback(
+    async (edge: MapEdge, lat: number, lng: number) => {
+      if (isReadOnly || isPlacingSingleNode) return;
+      setPlaceNodePopover(null);
+      setIsPlacingSingleNode(true);
+      try {
+        const res = await api.post<{
+          deleted_edge_id: number;
+          node: MapNode;
+          edges: MapEdge[];
+        }>(`/api/admin/edges/${edge.id}/split`, { lat, lng });
+
+        const createdNode = res.data.node;
+        const createdEdges = Array.isArray(res.data.edges) ? res.data.edges : [];
+        setNodes((prev) => [...prev, createdNode]);
+        setEdges((prev) => [
+          ...prev.filter((item) => item.id !== res.data.deleted_edge_id),
+          ...createdEdges,
+        ]);
+        pushMapUndo({
+          kind: "split_edge",
+          originalEdge: edge,
+          createdNodeId: createdNode.id,
+          createdEdgeIds: createdEdges.map((e) => e.id),
+        });
+        showToast(
+          "success",
+          `แทรกจุดทางเดิน #${createdNode.id} และแบ่งเส้นทางแล้ว`
+        );
+      } catch (err) {
+        showToast("error", extractApiError(err, "ไม่สามารถแบ่งเส้นทางได้"));
+      } finally {
+        setIsPlacingSingleNode(false);
+      }
+    },
+    [isReadOnly, isPlacingSingleNode, pushMapUndo, showToast]
+  );
+
+  // Single-Point Placement Tool: Priority 3 — Open node-type picker popover on empty map click
+  const handlePlaceNodeEmptyClick = useCallback(
+    (lat: number, lng: number, screenPoint: { x: number; y: number }) => {
+      if (isReadOnly || isPlacingSingleNode) return;
+      setPlaceNodePopover({
+        lat,
+        lng,
+        x: screenPoint.x,
+        y: screenPoint.y,
+      });
+    },
+    [isReadOnly, isPlacingSingleNode]
+  );
 
   const handleSaveEdge = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -3236,6 +3370,58 @@ export default function AdminMapPage() {
     }
   };
 
+  // Single-Point Placement Tool: Priority 3 — Create single node immediately from popover selection
+  const handleCreateSingleNode = useCallback(
+    async (nodeType: string) => {
+      if (!placeNodePopover || isReadOnly || isPlacingSingleNode) return;
+      setIsPlacingSingleNode(true);
+      try {
+        const nearestBuilding =
+          nodeType === "building_entrance"
+            ? findNearestBuildingNode(placeNodePopover.lat, placeNodePopover.lng)
+            : null;
+        const res = await api.post<MapNode>(
+          "/api/admin/nodes",
+          {
+            name: "",
+            is_building: false,
+            node_type: nodeType,
+            floor: "",
+            building_node_id: nearestBuilding ? nearestBuilding.id : 0,
+            keywords: "",
+            indoor_guide: "",
+            image_url: "",
+            lat: placeNodePopover.lat,
+            lng: placeNodePopover.lng,
+          },
+          {
+            params: activeVersionId ? { version_id: activeVersionId } : undefined,
+          }
+        );
+        setNodes((prev) => [...prev, res.data]);
+        pushMapUndo({ kind: "create_node", nodeId: res.data.id });
+        setPlaceNodePopover(null);
+        const typeLabel =
+          SINGLE_NODE_TYPE_OPTIONS.find((opt) => opt.nodeType === nodeType)
+            ?.label || "จุดเส้นทาง";
+        showToast("success", `วาง${typeLabel} #${res.data.id} แล้ว`);
+      } catch (err) {
+        showToast("error", extractApiError(err, "ไม่สามารถวางจุดใหม่ได้"));
+      } finally {
+        setIsPlacingSingleNode(false);
+      }
+    },
+    [
+      placeNodePopover,
+      isReadOnly,
+      isPlacingSingleNode,
+      findNearestBuildingNode,
+      activeVersionId,
+      pushMapUndo,
+      showToast,
+    ]
+  );
+
   const requestDeleteTarget = async (target: DeleteConfirmState) => {
     await confirm({
       variant: "danger",
@@ -3341,6 +3527,7 @@ export default function AdminMapPage() {
     splitTrackId,
     nodeModal,
     edgeModal,
+    placeNodePopover,
     isDrawingWalkway,
     isPlacingDBBuilding,
     clickToPlace3D,
@@ -3385,6 +3572,7 @@ export default function AdminMapPage() {
     splitTrackId,
     nodeModal,
     edgeModal,
+    placeNodePopover,
     isDrawingWalkway,
     isPlacingDBBuilding,
     clickToPlace3D,
@@ -3510,6 +3698,11 @@ export default function AdminMapPage() {
         if (s.placePickerOpen) {
           e.preventDefault();
           setPlacePickerOpen(false);
+          return;
+        }
+        if (s.placeNodePopover) {
+          e.preventDefault();
+          setPlaceNodePopover(null);
           return;
         }
         if (s.splitTrackId !== null) {
@@ -3762,6 +3955,8 @@ export default function AdminMapPage() {
       "คลิกเลือกเพื่อแก้ไขได้ทุกวัตถุ (หมุด, เส้นเชื่อม, เส้นส้ม, อาคาร 3D, ต้นไม้, ลานจอดรถ, บ่อน้ำ) · ลากหมุดเพื่อย้าย · กด Delete เพื่อลบ · กด Esc เพื่อยกเลิก",
     add_node:
       "คลิกพื้นที่ว่างบนแผนที่เพื่อเพิ่มตึก/จุดแยกใหม่ หรือคลิกจุดเดิมเพื่อแก้ไขข้อมูล",
+    place_node:
+      "คลิกจุดเดิมเพื่อแก้ไขประเภทหรือสี · คลิกเส้นทางสีฟ้าเพื่อแทรกจุดและแบ่งเส้น · คลิกพื้นที่ว่างเพื่อเลือกประเภทจุดใหม่",
     connect_edge: selectedSourceNodeId
       ? `เลือกจุดเริ่มต้น #${selectedSourceNodeId} แล้ว — คลิกจุดที่ 2 เพื่อเชื่อมเส้นทาง (คำนวณระยะทาง PostGIS อัตโนมัติ)`
       : "คลิกจุดที่ 1 จากนั้นคลิกจุดที่ 2 เพื่อสร้างเส้นเชื่อมทางเดิน",
@@ -3780,6 +3975,7 @@ export default function AdminMapPage() {
   const modeLabel: Record<AdminEditorMode, string> = {
     select: "เลือก / แก้ไข",
     add_node: "เพิ่ม/แก้ไขจุด",
+    place_node: "วางจุด",
     draw_path: "วาดเส้นอิสระ",
     connect_edge: "เชื่อมเส้นทาง",
     toggle_edge: "เปิด/ปิดเส้นทาง",
@@ -3994,7 +4190,10 @@ export default function AdminMapPage() {
   return (
     <div className="relative flex-1 min-h-0 h-full w-full flex overflow-hidden bg-[#E6EDF4]">
       {/* ==================== LEFT / MAIN MAP WORKSPACE ==================== */}
-      <div className="relative flex-1 min-w-0 h-full overflow-hidden">
+      <div
+        ref={mapWorkspaceRef}
+        className="relative flex-1 min-w-0 h-full overflow-hidden"
+      >
         {/* 100% Full-Viewport Map Canvas */}
         <div className="absolute inset-0">
           {mapViewMode === "3d" ? (
@@ -4149,6 +4348,8 @@ export default function AdminMapPage() {
               onNodeClick={handleNodeClick}
               onDragNodeEnd={handleDragNodeEnd}
               onEdgeClick={handleEdgeClick}
+              onSplitEdgeClick={handleSplitEdgeAtPoint}
+              onPlaceNodeEmptyClick={handlePlaceNodeEmptyClick}
               selectedWalkway={selectedWalkway}
               onSelectWalkway={(wl) => {
                 setSelected3D(null);
@@ -4187,6 +4388,8 @@ export default function AdminMapPage() {
               onMapClick={handleMapClick}
               onNodeClick={handleNodeClick}
               onEdgeClick={handleEdgeClick}
+              onSplitEdgeClick={handleSplitEdgeAtPoint}
+              onPlaceNodeEmptyClick={handlePlaceNodeEmptyClick}
               splitTrackId={splitTrackId}
               onSplitTrackClick={handleSplitSurveyTrack}
               onRefresh={loadAllMapData}
@@ -4194,6 +4397,84 @@ export default function AdminMapPage() {
             />
           )}
         </div>
+
+        {/* Single-Point Placement Tool: Empty-Space Node-Type Picker Popover */}
+        {!isReadOnly && mode === "place_node" && placeNodePopover && (() => {
+          const rect = mapWorkspaceRef.current?.getBoundingClientRect();
+          const maxW = rect?.width ?? 960;
+          const maxH = rect?.height ?? 640;
+          const popoverW = 248;
+          const popoverH = 296;
+          const clampedLeft = Math.max(
+            12,
+            Math.min(placeNodePopover.x + 12, maxW - popoverW - 12)
+          );
+          const clampedTop = Math.max(
+            76,
+            Math.min(placeNodePopover.y + 12, maxH - popoverH - 12)
+          );
+          return (
+            <>
+              <div
+                aria-hidden="true"
+                onClick={() => setPlaceNodePopover(null)}
+                className="absolute inset-0 z-[440]"
+              />
+              <div
+                role="dialog"
+                aria-label="เลือกประเภทจุดที่ต้องการวาง"
+                style={{ left: clampedLeft, top: clampedTop, width: popoverW }}
+                className="absolute z-[445] rounded-2xl bg-white/95 backdrop-blur-md border border-slate-200 shadow-xl overflow-hidden"
+              >
+                <div className="px-3 py-2 border-b border-slate-100 bg-sky-50/80 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <MapPinPlus className="w-3.5 h-3.5 text-sky-600 shrink-0" />
+                    <span className="text-xs font-bold text-slate-800 truncate">
+                      เลือกประเภทจุดใหม่
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setPlaceNodePopover(null)}
+                    aria-label="ปิดตัวเลือกประเภทจุด"
+                    className="w-6 h-6 rounded-lg hover:bg-slate-200/70 text-slate-500 flex items-center justify-center cursor-pointer shrink-0"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+                <div className="p-1.5 space-y-1">
+                  {SINGLE_NODE_TYPE_OPTIONS.map((opt) => {
+                    const IconComp = opt.icon;
+                    return (
+                      <button
+                        key={opt.nodeType}
+                        type="button"
+                        disabled={isPlacingSingleNode}
+                        onClick={() => void handleCreateSingleNode(opt.nodeType)}
+                        className="w-full px-2.5 py-2 rounded-xl hover:bg-slate-50 active:bg-slate-100 disabled:opacity-50 text-left flex items-center gap-2.5 transition-colors cursor-pointer"
+                      >
+                        <span
+                          className="w-7 h-7 rounded-lg flex items-center justify-center text-white shrink-0 shadow-xs"
+                          style={{ backgroundColor: opt.dotColor }}
+                        >
+                          <IconComp className="w-3.5 h-3.5" />
+                        </span>
+                        <div className="min-w-0 flex-1">
+                          <span className="block text-xs font-bold text-[#0F172A] leading-tight">
+                            {opt.label}
+                          </span>
+                          <span className="block text-[11px] text-slate-500 leading-snug truncate">
+                            {opt.description}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </>
+          );
+        })()}
 
         {/* Unified 3-Mode Floating Top Bar + Contextual Sub-bar */}
         <div className="absolute top-3 left-3 right-3 z-[450] pointer-events-none flex flex-col gap-1.5">

@@ -110,6 +110,12 @@ interface Admin3DMapEditorProps {
   onNodeClick: (node: MapNode) => void;
   onDragNodeEnd?: (node: MapNode, newLat: number, newLng: number) => void;
   onEdgeClick: (edge: MapEdge) => void;
+  onSplitEdgeClick?: (edge: MapEdge, lat: number, lng: number) => void;
+  onPlaceNodeEmptyClick?: (
+    lat: number,
+    lng: number,
+    screenPoint: { x: number; y: number }
+  ) => void;
   selectedWalkway?: WalkwayLineOverride | null;
   onSelectWalkway?: (walkway: WalkwayLineOverride | null) => void;
   onLiveWalkwayCoordsChange?: (coords: [number, number][]) => void;
@@ -462,6 +468,8 @@ export default function Admin3DMapEditor({
   onNodeClick,
   onDragNodeEnd,
   onEdgeClick,
+  onSplitEdgeClick,
+  onPlaceNodeEmptyClick,
   selectedWalkway = null,
   onSelectWalkway,
   onLiveWalkwayCoordsChange,
@@ -598,6 +606,8 @@ export default function Admin3DMapEditor({
   const onMapClickRef = useRef(onMapClick);
   const onNodeClickRef = useRef(onNodeClick);
   const onEdgeClickRef = useRef(onEdgeClick);
+  const onSplitEdgeClickRef = useRef(onSplitEdgeClick);
+  const onPlaceNodeEmptyClickRef = useRef(onPlaceNodeEmptyClick);
   const onSelectBuilding3DRef = useRef(onSelectBuilding3D);
   const onBeginTransform3DRef = useRef(onBeginTransform3D);
   const onLiveTransform3DRef = useRef(onLiveTransform3D);
@@ -614,6 +624,8 @@ export default function Admin3DMapEditor({
   // Sync placement-critical refs immediately so MapLibre mousemove/click never see stale mode/tool state
   modeRef.current = mode;
   onMapClickRef.current = onMapClick;
+  onSplitEdgeClickRef.current = onSplitEdgeClick;
+  onPlaceNodeEmptyClickRef.current = onPlaceNodeEmptyClick;
   isPlacingBlock3DRef.current = isPlacingBlock3D;
   ghostBlockTemplateRef.current = ghostBlockTemplate;
 
@@ -853,6 +865,7 @@ export default function Admin3DMapEditor({
             data: dataset.labels as unknown as GeoJSON.FeatureCollection,
           },
           adminEdges: { type: "geojson", data: EMPTY_FC },
+          adminSplitEdgeHover: { type: "geojson", data: EMPTY_FC },
           adminArrivalLinks: { type: "geojson", data: EMPTY_FC },
           adminSurveys: { type: "geojson", data: EMPTY_FC },
           adminDraftPath: { type: "geojson", data: EMPTY_FC },
@@ -1098,6 +1111,31 @@ export default function Admin3DMapEditor({
               "line-color": "#000000",
               "line-width": 16,
               "line-opacity": 0,
+            },
+          },
+          // Place-Node Mode: Highlighted blue edge + projected split preview dot on hover
+          {
+            id: "admin-split-edge-highlight",
+            type: "line",
+            source: "adminSplitEdgeHover",
+            filter: ["==", ["geometry-type"], "LineString"],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: {
+              "line-color": "#38BDF8",
+              "line-width": 8.5,
+              "line-opacity": 0.9,
+            },
+          },
+          {
+            id: "admin-split-edge-dot",
+            type: "circle",
+            source: "adminSplitEdgeHover",
+            filter: ["==", ["geometry-type"], "Point"],
+            paint: {
+              "circle-radius": 6.5,
+              "circle-color": "#2563EB",
+              "circle-stroke-width": 2.5,
+              "circle-stroke-color": "#FFFFFF",
             },
           },
           // Freeform Draft Path Preview (orange live drawing line + vertex dots)
@@ -1456,7 +1494,9 @@ export default function Admin3DMapEditor({
 
     map.on("mouseleave", "admin-edges-hitbox", () => {
       map.getCanvas().style.cursor =
-        modeRef.current === "add_node" ? "crosshair" : "";
+        modeRef.current === "add_node" || modeRef.current === "place_node"
+          ? "crosshair"
+          : "";
     });
 
     map.on("click", "admin-edges-hitbox", (e) => {
@@ -1519,11 +1559,134 @@ export default function Admin3DMapEditor({
       });
     }
 
-    // Ghost 3D / Ground Shape Preview (rAF-throttled, zero React state lag) + Select Mode Hover Cursor Feedback
+    // Ghost 3D / Ground Shape Preview (rAF-throttled, zero React state lag) + Select & Place-Node Hover Feedback
     let lastSelectHoverAt = 0;
     let ghostRafId: number | null = null;
     let pendingGhostLat = 0;
     let pendingGhostLng = 0;
+    let splitHoverRafId: number | null = null;
+    let pendingSplitScreenPt: { x: number; y: number } | null = null;
+
+    const findNearestEdgeAtScreenPoint = (
+      screenPt: { x: number; y: number },
+      hitRadiusPx = 14
+    ): {
+      edge: MapEdge;
+      fromNode: MapNode;
+      toNode: MapNode;
+      projLat: number;
+      projLng: number;
+    } | null => {
+      const currentNodes = nodesListRef.current;
+      const currentEdges = edgesListRef.current;
+      if (!currentEdges.length || !currentNodes.length) return null;
+
+      const byId = new Map<number, MapNode>();
+      for (const n of currentNodes) byId.set(n.id, n);
+
+      let bestDistSq = hitRadiusPx * hitRadiusPx;
+      let bestMatch: {
+        edge: MapEdge;
+        fromNode: MapNode;
+        toNode: MapNode;
+        projLat: number;
+        projLng: number;
+      } | null = null;
+
+      for (const edge of currentEdges) {
+        const a = byId.get(edge.from_node);
+        const b = byId.get(edge.to_node);
+        if (!a || !b) continue;
+        const pA = map.project([a.lng, a.lat]);
+        const pB = map.project([b.lng, b.lat]);
+        const dx = pB.x - pA.x;
+        const dy = pB.y - pA.y;
+        const lenSq = dx * dx + dy * dy;
+        if (lenSq < 1e-4) continue;
+
+        let t = ((screenPt.x - pA.x) * dx + (screenPt.y - pA.y) * dy) / lenSq;
+        if (t < 0 || t > 1) {
+          const clampedT = Math.max(0, Math.min(1, t));
+          const cx = pA.x + clampedT * dx;
+          const cy = pA.y + clampedT * dy;
+          const dSq = (screenPt.x - cx) ** 2 + (screenPt.y - cy) ** 2;
+          if (dSq > bestDistSq) continue;
+          t = clampedT;
+        }
+        const clampedT = Math.max(0.02, Math.min(0.98, t));
+        const px = pA.x + t * dx;
+        const py = pA.y + t * dy;
+        const distSq = (screenPt.x - px) ** 2 + (screenPt.y - py) ** 2;
+        if (distSq <= bestDistSq) {
+          bestDistSq = distSq;
+          bestMatch = {
+            edge,
+            fromNode: a,
+            toNode: b,
+            projLat: Number((a.lat + clampedT * (b.lat - a.lat)).toFixed(7)),
+            projLng: Number((a.lng + clampedT * (b.lng - a.lng)).toFixed(7)),
+          };
+        }
+      }
+      return bestMatch;
+    };
+
+    const clearSplitEdgeHover = () => {
+      if (splitHoverRafId !== null) {
+        cancelAnimationFrame(splitHoverRafId);
+        splitHoverRafId = null;
+      }
+      pendingSplitScreenPt = null;
+      const hoverSrc = map.getSource("adminSplitEdgeHover") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      hoverSrc?.setData(EMPTY_FC);
+    };
+
+    const flushSplitEdgeHover = () => {
+      splitHoverRafId = null;
+      if (modeRef.current !== "place_node" || readOnlyRef.current || !pendingSplitScreenPt) {
+        clearSplitEdgeHover();
+        return;
+      }
+      const hoverSrc = map.getSource("adminSplitEdgeHover") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (!hoverSrc) return;
+
+      const hit = findNearestEdgeAtScreenPoint(pendingSplitScreenPt, 14);
+      if (!hit) {
+        hoverSrc.setData(EMPTY_FC);
+        map.getCanvas().style.cursor = "crosshair";
+        return;
+      }
+
+      map.getCanvas().style.cursor = "pointer";
+      hoverSrc.setData({
+        type: "FeatureCollection",
+        features: [
+          {
+            type: "Feature",
+            properties: { id: hit.edge.id },
+            geometry: {
+              type: "LineString",
+              coordinates: [
+                [hit.fromNode.lng, hit.fromNode.lat],
+                [hit.toNode.lng, hit.toNode.lat],
+              ],
+            },
+          },
+          {
+            type: "Feature",
+            properties: { id: hit.edge.id },
+            geometry: {
+              type: "Point",
+              coordinates: [hit.projLng, hit.projLat],
+            },
+          },
+        ],
+      });
+    };
 
     const flushGhostPreview = () => {
       ghostRafId = null;
@@ -1569,6 +1732,14 @@ export default function Admin3DMapEditor({
         return;
       }
 
+      if (modeRef.current === "place_node" && !readOnlyRef.current) {
+        pendingSplitScreenPt = { x: e.point.x, y: e.point.y };
+        if (splitHoverRafId === null) {
+          splitHoverRafId = requestAnimationFrame(flushSplitEdgeHover);
+        }
+        return;
+      }
+
       if (modeRef.current === "select" && !isDrawingWalkwayRef.current) {
         const now = performance.now();
         if (now - lastSelectHoverAt >= 60) {
@@ -1596,6 +1767,9 @@ export default function Admin3DMapEditor({
     const handleCanvasMouseLeave = () => {
       if (isPlacingBlock3DRef.current) {
         clearGhostPreview();
+      }
+      if (modeRef.current === "place_node") {
+        clearSplitEdgeHover();
       }
     };
     canvasEl.addEventListener("mouseleave", handleCanvasMouseLeave);
@@ -1634,6 +1808,29 @@ export default function Admin3DMapEditor({
         onMapClickRef.current(e.lngLat.lat, e.lngLat.lng, {
           shiftKey: Boolean(e.originalEvent?.shiftKey),
         });
+        return;
+      }
+
+      // === SINGLE-POINT PLACEMENT MODE (Priority 1: Node Marker above canvas; Priority 2: Split Blue Edge; Priority 3: Empty Space Picker) ===
+      if (modeRef.current === "place_node" && !readOnlyRef.current) {
+        const edgeHit = findNearestEdgeAtScreenPoint(
+          { x: e.point.x, y: e.point.y },
+          14
+        );
+        if (edgeHit) {
+          clearSplitEdgeHover();
+          onSplitEdgeClickRef.current?.(
+            edgeHit.edge,
+            edgeHit.projLat,
+            edgeHit.projLng
+          );
+          return;
+        }
+        onPlaceNodeEmptyClickRef.current?.(
+          Number(e.lngLat.lat.toFixed(7)),
+          Number(e.lngLat.lng.toFixed(7)),
+          { x: e.point.x, y: e.point.y }
+        );
         return;
       }
 
@@ -2685,16 +2882,23 @@ export default function Admin3DMapEditor({
     });
   }, [mode, selected3D, mapReady]);
 
-  // Update cursor for active editing mode
+  // Update cursor for active editing mode & clear split-edge hover when leaving place_node
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
     map.getCanvas().style.cursor =
       mode === "add_node" ||
+        mode === "place_node" ||
         mode === "customize_3d" ||
         Boolean(placingArrivalBuilding)
         ? "crosshair"
         : "";
+    if (mode !== "place_node") {
+      const hoverSrc = map.getSource("adminSplitEdgeHover") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      hoverSrc?.setData(EMPTY_FC);
+    }
   }, [mode, placingArrivalBuilding, mapReady]);
 
   // Sync 3D Buildings & Labels

@@ -47,6 +47,7 @@ let cachedAdminCampusDataset: SakonHospital3DDataset | null = null;
 export type AdminEditorMode =
   | "select"
   | "add_node"
+  | "place_node"
   | "draw_path"
   | "connect_edge"
   | "toggle_edge"
@@ -73,6 +74,12 @@ interface AdminMapEditorProps {
   onMapClick: (lat: number, lng: number) => void;
   onNodeClick: (node: MapNode) => void;
   onEdgeClick: (edge: MapEdge) => void;
+  onSplitEdgeClick?: (edge: MapEdge, lat: number, lng: number) => void;
+  onPlaceNodeEmptyClick?: (
+    lat: number,
+    lng: number,
+    screenPoint: { x: number; y: number }
+  ) => void;
   splitTrackId?: number | null;
   onSplitTrackClick?: (trackId: number, lat: number, lng: number) => void;
   onRefresh?: () => void;
@@ -115,12 +122,15 @@ function MapClickListener({
   onMapClick,
 }: {
   enabled: boolean;
-  onMapClick: (lat: number, lng: number) => void;
+  onMapClick: (lat: number, lng: number, containerPoint: { x: number; y: number }) => void;
 }) {
   useMapEvents({
     click(e) {
       if (enabled) {
-        onMapClick(e.latlng.lat, e.latlng.lng);
+        onMapClick(e.latlng.lat, e.latlng.lng, {
+          x: e.containerPoint.x,
+          y: e.containerPoint.y,
+        });
       }
     },
   });
@@ -162,6 +172,8 @@ export default function AdminMapEditor({
   onMapClick,
   onNodeClick,
   onEdgeClick,
+  onSplitEdgeClick,
+  onPlaceNodeEmptyClick,
   splitTrackId = null,
   onSplitTrackClick,
   onRefresh,
@@ -243,7 +255,9 @@ export default function AdminMapEditor({
         maxBoundsViscosity={1.0}
         style={{ background: CAMPUS_MASK_COLOR }}
         className={`w-full h-full z-0 ${
-          mode === "add_node" || mode === "draw_path" ? "cursor-crosshair" : ""
+          mode === "add_node" || mode === "draw_path" || mode === "place_node"
+            ? "cursor-crosshair"
+            : ""
         }`}
       >
         {isStreet ? (
@@ -292,11 +306,18 @@ export default function AdminMapEditor({
 
         <MapClickListener
           enabled={
-            mode === "add_node" || mode === "draw_path" || splitTrackId !== null
+            mode === "add_node" ||
+            mode === "draw_path" ||
+            mode === "place_node" ||
+            splitTrackId !== null
           }
-          onMapClick={(lat, lng) => {
+          onMapClick={(lat, lng, containerPoint) => {
             if (splitTrackId !== null) {
               onSplitTrackClick?.(splitTrackId, lat, lng);
+              return;
+            }
+            if (mode === "place_node") {
+              onPlaceNodeEmptyClick?.(lat, lng, containerPoint);
               return;
             }
             onMapClick(lat, lng);
@@ -405,6 +426,10 @@ export default function AdminMapEditor({
               eventHandlers={{
                 click: (e) => {
                   L.DomEvent.stopPropagation(e);
+                  if (mode === "place_node") {
+                    onSplitEdgeClick?.(edge, e.latlng.lat, e.latlng.lng);
+                    return;
+                  }
                   onEdgeClick(edge);
                 },
               }}

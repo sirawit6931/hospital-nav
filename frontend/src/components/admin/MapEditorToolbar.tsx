@@ -17,6 +17,7 @@ import {
   Layers,
   Loader2,
   MapPin,
+  MapPinPlus,
   Maximize2,
   Minimize2,
   MousePointer2,
@@ -37,7 +38,11 @@ import {
 import type { MapNode, MapVersion } from "@/lib/api";
 import type { AdminEditorMode } from "@/components/maps/AdminMapEditor";
 
-export type PrimaryEditorMode = "select" | "routing" | "place_building" | "model_3d";
+export type PrimaryEditorMode =
+  | "select"
+  | "routing"
+  | "place_building"
+  | "model_3d";
 
 export interface MapEditorToolbarProps {
   // Version & persistence
@@ -122,6 +127,7 @@ export interface MapEditorToolbarProps {
 const ROUTING_SUB_MODES: ReadonlySet<AdminEditorMode> = new Set([
   "draw_path",
   "connect_edge",
+  "place_node",
   "delete",
   "toggle_edge",
 ]);
@@ -487,7 +493,7 @@ export default function MapEditorToolbar({
                   role="tab"
                   aria-selected={primaryMode === "routing"}
                   onClick={() => handleSelectPrimaryMode("routing")}
-                  title="โหมดทำเส้นทาง: วาดเส้นต่อเนื่อง, เชื่อม 2 จุด และลบจุด/เส้น"
+                  title="โหมดทำเส้นทาง: วาดเส้นต่อเนื่อง, เชื่อม 2 จุด, วางจุด และลบจุด/เส้น"
                   className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
                     primaryMode === "routing"
                       ? mode === "delete"
@@ -682,7 +688,9 @@ export default function MapEditorToolbar({
               ? "bg-rose-50/95 border-rose-300"
               : placingArrivalBuilding
                 ? "bg-orange-50/95 border-orange-300"
-                : "bg-white/95 border-blue-200"
+                : mode === "place_node"
+                  ? "bg-sky-50/95 border-sky-300"
+                  : "bg-white/95 border-blue-200"
           }`}
         >
           {/* Row 1: 4 Sub-tools + Step-by-Step Guidance + Exit */}
@@ -724,6 +732,23 @@ export default function MapEditorToolbar({
                 type="button"
                 onClick={() => {
                   onCancelPlacingArrival();
+                  onModeChange("place_node");
+                }}
+                title="คลิกจุดเดิมเพื่อแก้ไข, คลิกเส้นทางสีฟ้าเพื่อแทรกจุดและแบ่งเส้น, คลิกพื้นที่ว่างเพื่อวางจุดใหม่"
+                className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                  mode === "place_node" && !placingArrivalBuilding
+                    ? "bg-sky-600 text-white shadow-xs"
+                    : "text-slate-600 hover:text-sky-700 hover:bg-white"
+                }`}
+              >
+                <MapPinPlus className="w-3.5 h-3.5 shrink-0" />
+                <span>วางจุด</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onCancelPlacingArrival();
                   onModeChange("delete");
                 }}
                 className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
@@ -755,6 +780,10 @@ export default function MapEditorToolbar({
                   {selectedSourceNodeId
                     ? `เลือกต้นทาง #${selectedSourceNodeId} แล้ว → คลิกจุดปลายทางเพื่อเชื่อมเส้น`
                     : "คลิกจุดที่ 1 → คลิกจุดที่ 2 เพื่อเชื่อมเส้นทาง"}
+                </span>
+              ) : mode === "place_node" ? (
+                <span className="font-medium text-sky-950/90">
+                  คลิกจุดเดิมเพื่อแก้ไขประเภทหรือสี • คลิกเส้นทางสีฟ้าเพื่อแทรกจุดและแบ่งเส้น • คลิกพื้นที่ว่างเพื่อเลือกประเภทจุดใหม่
                 </span>
               ) : mode === "delete" ? (
                 <span className="font-semibold text-rose-800">
