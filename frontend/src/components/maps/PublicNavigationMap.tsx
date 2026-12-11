@@ -45,7 +45,9 @@ import {
   OSM_STREET_ATTRIBUTION,
   OSM_STREET_URL,
   buildDirectionalUserMarkerHTML,
+  buildTeardropPinMarkerHTML,
   classifyBuilding,
+  getTeardropPinMetrics,
 } from "@/lib/hospital";
 import type { MapViewMode, SakonHospital3DDataset } from "@/lib/hospital3d";
 import type { ActiveNavigationProgress } from "@/lib/navigation";
@@ -108,22 +110,18 @@ interface PublicNavigationMapProps {
 }
 
 function createPinIcon(color: string, size = 28, isTarget = false) {
-  const ring = isTarget
-    ? `<span style="position:absolute;inset:-6px;border-radius:9999px;background:${color};opacity:0.25;"></span>`
-    : "";
+  const { width, height, ovalCenterX, ovalCenterY } =
+    getTeardropPinMetrics(size);
   return L.divIcon({
     className: "",
-    iconSize: [size, size],
-    iconAnchor: [size / 2, size / 2],
-    popupAnchor: [0, -size / 2],
-    html: `
-      <div style="position:relative;width:${size}px;height:${size}px;display:flex;align-items:center;justify-content:center;">
-        ${ring}
-        <span style="width:${size}px;height:${size}px;border-radius:9999px;background:${color};border:3px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.38);display:flex;align-items:center;justify-content:center;">
-          <span style="width:${Math.round(size * 0.34)}px;height:${Math.round(size * 0.34)}px;border-radius:9999px;background:#FFFFFF;"></span>
-        </span>
-      </div>
-    `,
+    iconSize: [width, height],
+    iconAnchor: [ovalCenterX, ovalCenterY],
+    popupAnchor: [0, -ovalCenterY],
+    html: buildTeardropPinMarkerHTML({
+      color,
+      width: size,
+      halo: isTarget ? "static" : "none",
+    }),
   });
 }
 
@@ -643,18 +641,23 @@ export default function PublicNavigationMap({
           const icon = isTarget
             ? targetIcon
             : isFocused
-            ? L.divIcon({
-                className: "",
-                html: `<div style="position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;">
-                  <span class="focus-ripple-ring" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:2px solid #0F766E;background:rgba(15,118,110,0.16);pointer-events:none;"></span>
-                  <span class="focus-ripple-ring-delayed" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:1.5px solid #14B8A6;background:rgba(20,184,166,0.10);pointer-events:none;"></span>
-                  <div class="focus-pin-bob" style="position:relative;width:22px;height:22px;border-radius:9999px;background:linear-gradient(145deg,#14B8A6 0%,#0F766E 100%);border:3px solid #FFFFFF;box-shadow:0 4px 12px rgba(15,118,110,0.45),0 2px 4px rgba(15,23,42,0.25);display:flex;align-items:center;justify-content:center;">
-                    <span style="width:7px;height:7px;border-radius:9999px;background:#FFFFFF;"></span>
-                  </div>
-                </div>`,
-                iconSize: [44, 44],
-                iconAnchor: [22, 22],
-              })
+            ? (() => {
+                const { width, height, ovalCenterX, ovalCenterY } =
+                  getTeardropPinMetrics(36);
+                return L.divIcon({
+                  className: "",
+                  html: buildTeardropPinMarkerHTML({
+                    color: "#0F766E",
+                    gradientColors: ["#14B8A6", "#0F766E"],
+                    width: 36,
+                    ripple: true,
+                    bob: true,
+                  }),
+                  iconSize: [width, height],
+                  iconAnchor: [ovalCenterX, ovalCenterY],
+                  popupAnchor: [0, -ovalCenterY],
+                });
+              })()
             : createPinIcon(pinColor, 26, false);
 
           return (

@@ -40,9 +40,11 @@ import type {
 import {
   build3DWalkingPersonMarkerHTML,
   buildDirectionalUserMarkerHTML,
+  buildTeardropPinMarkerHTML,
   calculateBearing,
   calculateDistanceMeters,
   createGeoJsonCircle,
+  getTeardropPinMetrics,
   smoothPathWithFillets,
 } from "@/lib/hospital";
 import {
@@ -195,14 +197,22 @@ interface Public3DMapProps {
   onResetMockWalk: () => void;
 }
 
+export type NavCameraView = "top" | "third_person";
+
 const DEFAULT_3D_CENTER: [number, number] = [104.1581, 17.1633]; // [lng, lat]
 const DEFAULT_3D_ZOOM = 15.5;
 const DEFAULT_3D_PITCH = 50;
-const CHASE_CAM_ZOOM_DESKTOP = 20.5;
-const CHASE_CAM_ZOOM_MOBILE = 20.0;
+const CHASE_CAM_ZOOM_DESKTOP = 20.0;
+const CHASE_CAM_ZOOM_MOBILE = 19.8;
 const CHASE_ZOOM_MIN = 17.5;
 const CHASE_ZOOM_MAX = 21.8;
 const CHASE_LOOKAHEAD_METERS = 4;
+const TOP_CAM_ZOOM_DESKTOP = 18.0;
+const TOP_CAM_ZOOM_MOBILE = 17.8;
+const TOP_ZOOM_MIN = 16.2;
+const TOP_ZOOM_MAX = 19.8;
+const TOP_CAM_PITCH_3D = 12;
+const TOP_LOOKAHEAD_METERS = 2;
 const CHASE_POS_DAMPING_SPEED = 9.0;
 const CHASE_BEARING_DAMPING_SPEED = 4.2;
 const CHASE_PITCH_DAMPING_SPEED = 5.0;
@@ -234,14 +244,23 @@ function clampChaseZoom(zoom: number): number {
   return Math.min(CHASE_ZOOM_MAX, Math.max(CHASE_ZOOM_MIN, zoom));
 }
 
+function getDefaultTopZoom(): number {
+  const isDesktop = typeof window !== "undefined" && window.innerWidth >= 768;
+  return isDesktop ? TOP_CAM_ZOOM_DESKTOP : TOP_CAM_ZOOM_MOBILE;
+}
+
+function clampTopZoom(zoom: number): number {
+  return Math.min(TOP_ZOOM_MAX, Math.max(TOP_ZOOM_MIN, zoom));
+}
+
 /**
- * Cinematic zoom-linked pitch curve:
- * - Closer zoom (~21.0+) tilts down to a dramatic eye-level game angle (68°)
+ * Cinematic zoom-linked pitch curve for 3rd-person chase camera:
+ * - At default street-level zoom (~19.8–20.0), pitch sits cleanly around ~58°–59°
  * - Zooming out (~18.0) raises smoothly toward a comfortable overview angle (47°)
  */
 function getChasePitchForZoom(zoom: number): number {
   const t = Math.min(1, Math.max(0, (zoom - 18.0) / (21.0 - 18.0)));
-  return 47 + (68 - 47) * t;
+  return 47 + (65 - 47) * t;
 }
 
 /**
@@ -266,6 +285,43 @@ function getChaseCameraConfig(overrideZoom?: number): {
     padding: isDesktop
       ? { top: 170, bottom: 0, left: 0, right: 0 }
       : { top: 130, bottom: 70, left: 0, right: 0 },
+  };
+}
+
+/**
+ * Unified active navigation camera preset for both Top-Down Overview ("top")
+ * and 3rd-Person Chase View ("third_person").
+ */
+function getActiveNavCameraConfig(
+  view: NavCameraView,
+  overrideZoom?: number,
+  mapViewMode: MapViewMode = "3d"
+): {
+  zoom: number;
+  pitch: number;
+  padding: maplibregl.PaddingOptions;
+  lookAheadMeters: number;
+} {
+  if (view === "top") {
+    const isDesktop = typeof window !== "undefined" && window.innerWidth >= 768;
+    const zoom = clampTopZoom(
+      typeof overrideZoom === "number" && Number.isFinite(overrideZoom)
+        ? overrideZoom
+        : getDefaultTopZoom()
+    );
+    return {
+      zoom,
+      pitch: mapViewMode === "3d" ? TOP_CAM_PITCH_3D : 0,
+      padding: isDesktop
+        ? { top: 110, bottom: 80, left: 0, right: 0 }
+        : { top: 110, bottom: 95, left: 0, right: 0 },
+      lookAheadMeters: TOP_LOOKAHEAD_METERS,
+    };
+  }
+  const chase = getChaseCameraConfig(overrideZoom);
+  return {
+    ...chase,
+    lookAheadMeters: CHASE_LOOKAHEAD_METERS,
   };
 }
 
@@ -768,6 +824,7 @@ function Public3DMap({
   const [forceTranslucent, setForceTranslucent] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
   const [legendOpen, setLegendOpen] = useState(false);
+  const [navCameraView, setNavCameraView] = useState<NavCameraView>("top");
 
   // Memoize Admin-created routing network edges into a single static GeoJSON FeatureCollection (zero per-frame allocations)
   const walkwayNetworkGeoJson = useMemo<GeoJSON.FeatureCollection>(() => {
@@ -915,7 +972,9 @@ function Public3DMap({
   const followUserRef = useRef(followUser);
   const headingUpModeRef = useRef(headingUpMode);
   const isSimulatingWalkRef = useRef(isSimulatingWalk);
+  const navCameraViewRef = useRef<NavCameraView>(navCameraView);
   const chaseZoomRef = useRef<number>(getDefaultChaseZoom());
+  const topZoomRef = useRef<number>(getDefaultTopZoom());
   const avatarGroundMarkerRef = useRef<maplibregl.Marker | null>(null);
   const activeOpacityBucketsRef = useRef<Set<number>>(new Set());
   const forceTranslucentRef = useRef(forceTranslucent);
@@ -956,6 +1015,10 @@ function Public3DMap({
   useEffect(() => {
     isSimulatingWalkRef.current = isSimulatingWalk;
   }, [isSimulatingWalk]);
+
+  useEffect(() => {
+    navCameraViewRef.current = navCameraView;
+  }, [navCameraView]);
 
   useEffect(() => {
     mapViewModeRef.current = mapViewMode;
@@ -1624,19 +1687,27 @@ function Public3DMap({
           applyGhostRef.current(pt, headingDeg);
         }
 
-        // 7. Critically-damped 60 FPS chase camera follow
+        // 7. Critically-damped 60 FPS navigation camera follow (supports both Top-Down & 3rd-Person)
         if (
           state.followCamera &&
           followUserRef.current &&
           !isPreviewingRouteRef.current &&
           now >= recenterEasingUntilRef.current
         ) {
-          const targetZoom = clampChaseZoom(chaseZoomRef.current);
-          const chase = getChaseCameraConfig(targetZoom);
+          const activeView = navCameraViewRef.current;
+          const activeZoom =
+            activeView === "top"
+              ? clampTopZoom(topZoomRef.current)
+              : clampChaseZoom(chaseZoomRef.current);
+          const navCam = getActiveNavCameraConfig(
+            activeView,
+            activeZoom,
+            mapViewModeRef.current
+          );
           const lookAhead = offsetCoordsAlongBearing(
             pt,
             headingDeg,
-            CHASE_LOOKAHEAD_METERS
+            navCam.lookAheadMeters
           );
           const curCenter = map.getCenter();
           const posAlpha = 1 - Math.exp(-CHASE_POS_DAMPING_SPEED * dt);
@@ -1652,15 +1723,15 @@ function Public3DMap({
           const zoomAlpha = 1 - Math.exp(-CHASE_ZOOM_DAMPING_SPEED * dt);
           const curZoom = map.getZoom();
           const curPitch = map.getPitch();
-          const smoothZoom = curZoom + (chase.zoom - curZoom) * zoomAlpha;
-          const smoothPitch = curPitch + (chase.pitch - curPitch) * pitchAlpha;
+          const smoothZoom = curZoom + (navCam.zoom - curZoom) * zoomAlpha;
+          const smoothPitch = curPitch + (navCam.pitch - curPitch) * pitchAlpha;
 
           map.jumpTo({
             center: [nextLng, nextLat],
             bearing: smoothBearing,
             pitch: smoothPitch,
             zoom: smoothZoom,
-            padding: chase.padding,
+            padding: navCam.padding,
           });
         }
 
@@ -1803,8 +1874,16 @@ function Public3DMap({
         }
 
         if (options?.followCamera && !isPreviewingRouteRef.current) {
-          const targetZoom = clampChaseZoom(chaseZoomRef.current);
-          const chase = getChaseCameraConfig(targetZoom);
+          const activeView = navCameraViewRef.current;
+          const activeZoom =
+            activeView === "top"
+              ? clampTopZoom(topZoomRef.current)
+              : clampChaseZoom(chaseZoomRef.current);
+          const navCam = getActiveNavCameraConfig(
+            activeView,
+            activeZoom,
+            mapViewModeRef.current
+          );
           const desiredBearing =
             typeof options.cameraBearing === "number" &&
               Number.isFinite(options.cameraBearing)
@@ -1813,7 +1892,7 @@ function Public3DMap({
           const lookAhead = offsetCoordsAlongBearing(
             coords,
             desiredBearing,
-            CHASE_LOOKAHEAD_METERS
+            navCam.lookAheadMeters
           );
           const now = performance.now();
           if (options.useJumpTo) {
@@ -1828,7 +1907,7 @@ function Public3DMap({
               const dt = Math.min(0.1, Math.max(0.001, rawDt));
               lastChaseFrameAtRef.current = now;
 
-              // Critically-damped, frame-rate-independent chase camera (zero React setState in loop)
+              // Critically-damped, frame-rate-independent navigation camera (zero React setState in loop)
               const curCenter = map.getCenter();
               const posAlpha = 1 - Math.exp(-CHASE_POS_DAMPING_SPEED * dt);
               const nextLng =
@@ -1845,15 +1924,15 @@ function Public3DMap({
               const zoomAlpha = 1 - Math.exp(-CHASE_ZOOM_DAMPING_SPEED * dt);
               const curZoom = map.getZoom();
               const curPitch = map.getPitch();
-              const smoothZoom = curZoom + (chase.zoom - curZoom) * zoomAlpha;
-              const smoothPitch = curPitch + (chase.pitch - curPitch) * pitchAlpha;
+              const smoothZoom = curZoom + (navCam.zoom - curZoom) * zoomAlpha;
+              const smoothPitch = curPitch + (navCam.pitch - curPitch) * pitchAlpha;
 
               map.jumpTo({
                 center: [nextLng, nextLat],
                 bearing: smoothBearing,
                 pitch: smoothPitch,
                 zoom: smoothZoom,
-                padding: chase.padding,
+                padding: navCam.padding,
               });
               updateCharacterWorldScaleRef.current(
                 smoothZoom,
@@ -1874,9 +1953,9 @@ function Public3DMap({
             map.easeTo({
               center: [lookAhead[1], lookAhead[0]],
               bearing: desiredBearing,
-              pitch: chase.pitch,
-              zoom: chase.zoom,
-              padding: chase.padding,
+              pitch: navCam.pitch,
+              zoom: navCam.zoom,
+              padding: navCam.padding,
               duration: 280,
               essential: true,
             });
@@ -3043,7 +3122,7 @@ function Public3DMap({
       setMapReady(true);
     });
 
-    // Keep 3D character world-scaled on every zoom frame & keep pinch-zoom synced with locked chaseZoomRef
+    // Keep 3D character world-scaled on every zoom frame & keep pinch-zoom synced with active nav zoom ref
     map.on("zoom", (e) => {
       const z = map.getZoom();
       updateCharacterWorldScaleRef.current(z);
@@ -3053,7 +3132,11 @@ function Public3DMap({
         followUserRef.current &&
         !isPreviewingRouteRef.current
       ) {
-        chaseZoomRef.current = clampChaseZoom(z);
+        if (navCameraViewRef.current === "top") {
+          topZoomRef.current = clampTopZoom(z);
+        } else {
+          chaseZoomRef.current = clampChaseZoom(z);
+        }
       }
     });
 
@@ -3103,25 +3186,36 @@ function Public3DMap({
       onChangeFollowUserRef.current(false);
     });
 
-    // Game-style locked zoom control: mouse wheel & +/- buttons adjust chaseZoomRef + zoom-linked pitch without unlocking follow-cam
+    // Locked zoom control: mouse wheel & +/- buttons adjust active perspective zoom without unlocking follow-cam
     const applyLockedChaseZoomDelta = (deltaZoom: number) => {
-      const nextZoom = clampChaseZoom(chaseZoomRef.current + deltaZoom);
-      chaseZoomRef.current = nextZoom;
+      const activeView = navCameraViewRef.current;
+      let nextZoom: number;
+      if (activeView === "top") {
+        nextZoom = clampTopZoom(topZoomRef.current + deltaZoom);
+        topZoomRef.current = nextZoom;
+      } else {
+        nextZoom = clampChaseZoom(chaseZoomRef.current + deltaZoom);
+        chaseZoomRef.current = nextZoom;
+      }
       if (!isSimulatingWalkRef.current) {
         const pose = latestLivePoseRef.current;
         const targetCoords = pose?.coords ?? displayOriginCoordsRef.current;
         const targetHeading = pose?.headingDeg ?? userHeadingDegRef.current;
-        const chase = getChaseCameraConfig(nextZoom);
+        const navCam = getActiveNavCameraConfig(
+          activeView,
+          nextZoom,
+          mapViewModeRef.current
+        );
         const lookAhead = offsetCoordsAlongBearing(
           targetCoords,
           targetHeading,
-          CHASE_LOOKAHEAD_METERS
+          navCam.lookAheadMeters
         );
         map.easeTo({
           center: [lookAhead[1], lookAhead[0]],
-          zoom: chase.zoom,
-          pitch: chase.pitch,
-          padding: chase.padding,
+          zoom: navCam.zoom,
+          pitch: navCam.pitch,
+          padding: navCam.padding,
           duration: 220,
           essential: true,
         });
@@ -3904,27 +3998,32 @@ function Public3DMap({
       }
     }
 
-    if (targetMarkerRef.current) {
+    if (
+      targetMarkerRef.current &&
+      targetMarkerRef.current.getElement().dataset.markerVersion ===
+        "teardrop-v1"
+    ) {
       targetMarkerRef.current.setLngLat([pinLng, pinLat]);
       return;
     }
+    targetMarkerRef.current?.remove();
+    targetMarkerRef.current = null;
 
+    const targetPinWidth = 38;
+    const { ovalOffsetFromBottom } = getTeardropPinMetrics(targetPinWidth);
     const el = document.createElement("div");
     el.className = "pointer-events-none";
-    // Elevated teardrop pin so it floats cleanly above the building's 3D roof & text label without overlapping
-    el.innerHTML = `
-      <div style="display:flex;flex-direction:column;align-items:center;">
-        <div style="position:relative;width:28px;height:28px;border-radius:9999px;background:#BE123C;border:3px solid #FFFFFF;box-shadow:0 4px 10px rgba(15,23,42,0.38);display:flex;align-items:center;justify-content:center;">
-          <span style="width:8px;height:8px;border-radius:9999px;background:#FFFFFF;"></span>
-        </div>
-        <div style="width:0;height:0;border-left:6px solid transparent;border-right:6px solid transparent;border-top:8px solid #BE123C;margin-top:-2px;"></div>
-      </div>
-    `;
+    el.dataset.markerVersion = "teardrop-v1";
+    el.innerHTML = buildTeardropPinMarkerHTML({
+      color: "#BE123C",
+      width: targetPinWidth,
+      halo: "static",
+    });
 
     targetMarkerRef.current = new maplibregl.Marker({
       element: el,
       anchor: "bottom",
-      offset: [0, -24],
+      offset: [0, ovalOffsetFromBottom],
     })
       .setLngLat([pinLng, pinLat])
       .addTo(map);
@@ -3945,27 +4044,34 @@ function Public3DMap({
       return;
     }
 
-    if (focusedMarkerRef.current) {
+    if (
+      focusedMarkerRef.current &&
+      focusedMarkerRef.current.getElement().dataset.markerVersion ===
+        "teardrop-v1"
+    ) {
       focusedMarkerRef.current.setLngLat([focusedNode.lng, focusedNode.lat]);
       return;
     }
+    focusedMarkerRef.current?.remove();
+    focusedMarkerRef.current = null;
 
+    const focusedPinWidth = 36;
+    const { ovalOffsetFromBottom } = getTeardropPinMetrics(focusedPinWidth);
     const el = document.createElement("div");
     el.className = "pointer-events-none";
-    el.innerHTML = `
-      <div style="position:relative;width:44px;height:44px;display:flex;align-items:center;justify-content:center;">
-        <span class="focus-ripple-ring" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:2px solid #0F766E;background:rgba(15,118,110,0.16);pointer-events:none;"></span>
-        <span class="focus-ripple-ring-delayed" style="position:absolute;width:28px;height:28px;border-radius:9999px;border:1.5px solid #14B8A6;background:rgba(20,184,166,0.10);pointer-events:none;"></span>
-        <span style="position:absolute;bottom:11px;width:16px;height:6px;border-radius:9999px;background:rgba(15,23,42,0.22);"></span>
-        <div class="focus-pin-bob" style="position:relative;width:22px;height:22px;border-radius:9999px;background:linear-gradient(145deg,#14B8A6 0%,#0F766E 100%);border:3px solid #FFFFFF;box-shadow:0 4px 12px rgba(15,118,110,0.45),0 2px 4px rgba(15,23,42,0.25);display:flex;align-items:center;justify-content:center;">
-          <span style="width:7px;height:7px;border-radius:9999px;background:#FFFFFF;box-shadow:0 0 4px rgba(255,255,255,0.9);"></span>
-        </div>
-      </div>
-    `;
+    el.dataset.markerVersion = "teardrop-v1";
+    el.innerHTML = buildTeardropPinMarkerHTML({
+      color: "#0F766E",
+      gradientColors: ["#14B8A6", "#0F766E"],
+      width: focusedPinWidth,
+      ripple: true,
+      bob: true,
+    });
 
     focusedMarkerRef.current = new maplibregl.Marker({
       element: el,
-      anchor: "center",
+      anchor: "bottom",
+      offset: [0, ovalOffsetFromBottom],
     })
       .setLngLat([focusedNode.lng, focusedNode.lat])
       .addTo(map);
@@ -4460,47 +4566,75 @@ function Public3DMap({
     };
   }, []);
 
-  // Active Navigation 3D Camera Transitions (Enter = zoom 18.7, pitch 46, heading-up; 1400ms right after preview, 750ms otherwise)
-  const prevIsNavigatingRef = useRef(false);
+  // Active Navigation / 3D Simulation Camera Session Lifecycle & Mode-Specific Defaults:
+  // - Live Navigation -> defaults to "top" (Top-Down Overview)
+  // - 3D Walk Simulation / Guided Tour -> defaults to "third_person" (3rd-Person Chase View)
+  // - Switching between Simulation and Live Navigation resets cleanly to that mode's default perspective
+  const isSimulatingSession = isGuidedTourMode || isSimulatingWalk;
+  const prevNavSessionModeRef = useRef<"none" | "live" | "sim">("none");
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    if (isNavigating && !prevIsNavigatingRef.current) {
+    const nextMode: "none" | "live" | "sim" = !isNavigating
+      ? "none"
+      : isSimulatingSession
+        ? "sim"
+        : "live";
+    const prevMode = prevNavSessionModeRef.current;
+    if (nextMode === prevMode) return;
+    prevNavSessionModeRef.current = nextMode;
+
+    if (nextMode === "live" || nextMode === "sim") {
+      const defaultView: NavCameraView =
+        nextMode === "sim" ? "third_person" : "top";
+      navCameraViewRef.current = defaultView;
+      setNavCameraView(defaultView);
+
       const livePose = latestLivePoseRef.current;
       const startCoords = livePose?.coords ?? displayOriginCoords;
       const navBearing =
         livePose?.headingDeg ??
-        (isSimulatingWalk
+        (nextMode === "sim"
           ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
           : userHeadingDeg);
       const enterDuration = justFinishedPreviewRef.current ? 1200 : 550;
       justFinishedPreviewRef.current = false;
+
       chaseZoomRef.current = getDefaultChaseZoom();
-      const chase = getChaseCameraConfig(chaseZoomRef.current);
+      topZoomRef.current = getDefaultTopZoom();
+      const navCam = getActiveNavCameraConfig(
+        defaultView,
+        defaultView === "top" ? topZoomRef.current : chaseZoomRef.current,
+        mapViewModeRef.current
+      );
       const lookAhead = offsetCoordsAlongBearing(
         startCoords,
         navBearing,
-        CHASE_LOOKAHEAD_METERS
+        navCam.lookAheadMeters
       );
       recenterEasingUntilRef.current = performance.now() + enterDuration + 10;
       lastChaseFrameAtRef.current = 0;
       map.stop();
       map.easeTo({
         center: [lookAhead[1], lookAhead[0]],
-        zoom: chase.zoom,
-        pitch: chase.pitch,
+        zoom: navCam.zoom,
+        pitch: navCam.pitch,
         bearing: navBearing,
-        padding: chase.padding,
+        padding: navCam.padding,
         duration: enterDuration,
+        easing: CUBIC_EASE_OUT,
         essential: true,
       });
-    } else if (!isNavigating && prevIsNavigatingRef.current) {
+    } else {
       justFinishedPreviewRef.current = false;
       latestLivePoseRef.current = null;
       recenterEasingUntilRef.current = 0;
       lastChaseFrameAtRef.current = 0;
+      navCameraViewRef.current = "top";
+      setNavCameraView("top");
       chaseZoomRef.current = getDefaultChaseZoom();
+      topZoomRef.current = getDefaultTopZoom();
       syncAvatarGroundHalo(map, null);
       map.easeTo({
         zoom: 17.5,
@@ -4511,11 +4645,64 @@ function Public3DMap({
         essential: true,
       });
     }
-    prevIsNavigatingRef.current = isNavigating;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isNavigating, mapReady]);
+  }, [isNavigating, isSimulatingSession, mapReady]);
 
-  // Recenter button tap during Active Navigation
+  // Smoothly switch between Top-Down Overview ("top") and 3rd-Person Chase ("third_person") during navigation/simulation
+  const handleChangeNavCameraView = useCallback(
+    (nextView: NavCameraView) => {
+      navCameraViewRef.current = nextView;
+      setNavCameraView(nextView);
+      onChangeFollowUserRef.current(true);
+      liveGlideRef.current.followCamera = true;
+
+      const map = mapRef.current;
+      if (!map || !mapReady || !isNavigatingRef.current || isPreviewingRouteRef.current) {
+        return;
+      }
+
+      const livePose = latestLivePoseRef.current;
+      const targetCoords = livePose?.coords ?? displayOriginCoordsRef.current;
+      const targetBearing =
+        livePose?.headingDeg ??
+        (isSimulatingWalkRef.current
+          ? navProgress?.currentSegmentBearingDeg ?? userHeadingDegRef.current
+          : userHeadingDegRef.current);
+
+      const targetZoom =
+        nextView === "top"
+          ? clampTopZoom(topZoomRef.current)
+          : clampChaseZoom(chaseZoomRef.current);
+      const navCam = getActiveNavCameraConfig(
+        nextView,
+        targetZoom,
+        mapViewModeRef.current
+      );
+      const lookAhead = offsetCoordsAlongBearing(
+        targetCoords,
+        targetBearing,
+        navCam.lookAheadMeters
+      );
+
+      recenterEasingUntilRef.current = performance.now() + 560;
+      lastChaseFrameAtRef.current = 0;
+      map.stop();
+      map.easeTo({
+        center: [lookAhead[1], lookAhead[0]],
+        zoom: navCam.zoom,
+        pitch: navCam.pitch,
+        bearing: targetBearing,
+        padding: navCam.padding,
+        duration: 550,
+        easing: CUBIC_EASE_OUT,
+        essential: true,
+      });
+      applyGhostRef.current(targetCoords, targetBearing, true);
+    },
+    [mapReady, navProgress?.currentSegmentBearingDeg]
+  );
+
+  // Recenter button tap during Active Navigation (resumes tracking in whichever navCameraView is currently active)
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady || !isNavigating || isPreviewingRoute || recenterTrigger <= 0) return;
@@ -4526,23 +4713,33 @@ function Public3DMap({
       (isSimulatingWalk
         ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg
         : userHeadingDeg);
-    chaseZoomRef.current = getDefaultChaseZoom();
-    const chase = getChaseCameraConfig(chaseZoomRef.current);
+    const activeView = navCameraViewRef.current;
+    if (activeView === "top") {
+      topZoomRef.current = getDefaultTopZoom();
+    } else {
+      chaseZoomRef.current = getDefaultChaseZoom();
+    }
+    const navCam = getActiveNavCameraConfig(
+      activeView,
+      activeView === "top" ? topZoomRef.current : chaseZoomRef.current,
+      mapViewModeRef.current
+    );
     const lookAhead = offsetCoordsAlongBearing(
       targetCoords,
       targetBearing,
-      CHASE_LOOKAHEAD_METERS
+      navCam.lookAheadMeters
     );
     recenterEasingUntilRef.current = performance.now() + 560;
     lastChaseFrameAtRef.current = 0;
     map.stop();
     map.easeTo({
       center: [lookAhead[1], lookAhead[0]],
-      zoom: chase.zoom,
-      pitch: chase.pitch,
+      zoom: navCam.zoom,
+      pitch: navCam.pitch,
       bearing: targetBearing,
-      padding: chase.padding,
+      padding: navCam.padding,
       duration: 550,
+      easing: CUBIC_EASE_OUT,
       essential: true,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4563,18 +4760,23 @@ function Public3DMap({
         return;
       }
       lastNavCameraAtRef.current = now;
-      const chase = getChaseCameraConfig(chaseZoomRef.current);
+      const activeView = navCameraViewRef.current;
+      const navCam = getActiveNavCameraConfig(
+        activeView,
+        activeView === "top" ? topZoomRef.current : chaseZoomRef.current,
+        mapViewModeRef.current
+      );
       const lookAhead = offsetCoordsAlongBearing(
         displayOriginCoords,
         userHeadingDeg,
-        CHASE_LOOKAHEAD_METERS
+        navCam.lookAheadMeters
       );
       map.easeTo({
         center: [lookAhead[1], lookAhead[0]],
         bearing: userHeadingDeg,
-        pitch: chase.pitch,
-        zoom: chase.zoom,
-        padding: chase.padding,
+        pitch: navCam.pitch,
+        zoom: navCam.zoom,
+        padding: navCam.padding,
         duration: 280,
         essential: true,
       });
@@ -4651,7 +4853,10 @@ function Public3DMap({
     const matched = buildings.filter((b) => idSet.has(b.id));
     if (matched.length === 0) return;
 
-    // Render pulsing teal pin markers on each highlighted building
+    // Render pulsing teal teardrop pin markers on each highlighted building
+    const highlightPinWidth = 30;
+    const { ovalOffsetFromBottom: highlightOffsetY } =
+      getTeardropPinMetrics(highlightPinWidth);
     for (const b of matched) {
       if (targetBuilding?.id === b.id || focusedNode?.id === b.id) continue;
       const el = document.createElement("button");
@@ -4659,15 +4864,12 @@ function Public3DMap({
       el.title = getBuildingName(b, lang);
       el.setAttribute("aria-label", getBuildingName(b, lang));
       el.style.cssText =
-        "position:relative;width:30px;height:30px;display:flex;align-items:center;justify-content:center;cursor:pointer;background:transparent;border:0;padding:0;";
-      const pulse = document.createElement("span");
-      pulse.style.cssText =
-        "position:absolute;inset:0;border-radius:9999px;background:rgba(15,118,110,0.34);animation:ping 1.8s cubic-bezier(0,0,0.2,1) infinite;";
-      const core = document.createElement("span");
-      core.style.cssText =
-        "position:relative;width:16px;height:16px;border-radius:9999px;background:#0F766E;border:3px solid #FFFFFF;box-shadow:0 3px 10px rgba(15,23,42,0.35);";
-      el.appendChild(pulse);
-      el.appendChild(core);
+        "position:relative;display:block;cursor:pointer;background:transparent;border:0;padding:0;overflow:visible;";
+      el.innerHTML = buildTeardropPinMarkerHTML({
+        color: "#0F766E",
+        width: highlightPinWidth,
+        halo: "pulse",
+      });
       el.addEventListener("click", (ev) => {
         ev.stopPropagation();
         onSelectBuildingRef.current(b);
@@ -4675,7 +4877,8 @@ function Public3DMap({
 
       const marker = new maplibregl.Marker({
         element: el,
-        anchor: "center",
+        anchor: "bottom",
+        offset: [0, highlightOffsetY],
       })
         .setLngLat([b.lng, b.lat])
         .addTo(map);
@@ -5112,7 +5315,7 @@ function Public3DMap({
         </div>
       )}
 
-      {/* Top-Right Language Toggle + Apple Maps Style Frosted Glass Control Stack */}
+      {/* Top-Right Language Toggle + Navigation Camera View Toggle + Apple Maps Style Frosted Glass Control Stack */}
       <div
         ref={controlsPopoverRef}
         className={`pointer-events-none absolute right-3 md:right-3.5 z-[410] flex flex-col items-end gap-2.5 ${isNavigating ? "top-40 sm:top-36" : "top-[120px] md:top-3.5"
@@ -5120,6 +5323,44 @@ function Public3DMap({
       >
         {!isNavigating && (
           <LanguageToggle isDarkBackground={mapViewMode === "satellite"} />
+        )}
+
+        {/* Navigation Camera Perspective Toggle (Top-Down Overview vs. 3rd-Person Chase View) */}
+        {isNavigating && !isPreviewingRoute && (
+          <div
+            role="group"
+            aria-label={t("มุมมองกล้องนำทาง", "Navigation camera perspective")}
+            className="pointer-events-auto rounded-2xl border border-black/[0.08] bg-white/96 shadow-[0_4px_18px_rgba(15,23,42,0.14)] p-1 flex flex-col gap-1"
+          >
+            <button
+              type="button"
+              onClick={() => handleChangeNavCameraView("top")}
+              aria-pressed={navCameraView === "top"}
+              title={t("มุมมองด้านบน (ภาพรวมเส้นทาง)", "Top-down overview")}
+              aria-label={t("สลับเป็นมุมมองด้านบน", "Switch to top-down overview")}
+              className={`min-h-[34px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E] ${navCameraView === "top"
+                ? "bg-[#0F766E] text-white shadow-xs"
+                : "text-slate-700 hover:bg-slate-100/80"
+                }`}
+            >
+              <MapIcon className="w-3.5 h-3.5 shrink-0" />
+              <span>{t("มุมบน", "Top")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleChangeNavCameraView("third_person")}
+              aria-pressed={navCameraView === "third_person"}
+              title={t("มุมมองบุคคลที่ 3 (ตามหลัง)", "3rd-person chase view")}
+              aria-label={t("สลับเป็นมุมมองบุคคลที่ 3", "Switch to 3rd-person view")}
+              className={`min-h-[34px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E] ${navCameraView === "third_person"
+                ? "bg-[#0F766E] text-white shadow-xs"
+                : "text-slate-700 hover:bg-slate-100/80"
+                }`}
+            >
+              <Navigation className="w-3.5 h-3.5 shrink-0" />
+              <span>{t("บุคคลที่ 3", "3rd")}</span>
+            </button>
+          </div>
         )}
 
         <div

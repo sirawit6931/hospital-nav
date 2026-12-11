@@ -897,6 +897,122 @@ export function build3DWalkingPersonMarkerHTML(isPaused = false): string {
   `;
 }
 
+export interface TeardropPinOptions {
+  /** Primary fill color for teardrop body and bottom oval ground pad */
+  color: string;
+  /** Optional [topColor, bottomColor] linear gradient for the teardrop body */
+  gradientColors?: [string, string];
+  /** Rendered width in pixels (height derives from 48:56 viewBox ratio) */
+  width?: number;
+  /** Animated sonar ripple rings centered on the bottom oval base */
+  ripple?: boolean;
+  /** Translucent halo ring centered on the bottom oval base */
+  halo?: "none" | "static" | "pulse";
+  /** Gently bob the teardrop body while keeping the oval ground pad planted */
+  bob?: boolean;
+}
+
+export interface TeardropPinMetrics {
+  width: number;
+  height: number;
+  ovalCenterX: number;
+  ovalCenterY: number;
+  /** Positive Y offset (px) for MapLibre anchor="bottom" so the oval pad center sits exactly on [lng, lat] */
+  ovalOffsetFromBottom: number;
+}
+
+export function getTeardropPinMetrics(width = 36): TeardropPinMetrics {
+  const height = Math.round((width * 56) / 48);
+  const ovalCenterX = width / 2;
+  const ovalCenterY = Math.round((width * 48.5) / 48);
+  return {
+    width,
+    height,
+    ovalCenterX,
+    ovalCenterY,
+    ovalOffsetFromBottom: height - ovalCenterY,
+  };
+}
+
+/**
+ * Builds a crisp inline SVG teardrop map pin with a circular center cutout,
+ * a separated elliptical ground pad underneath the tip, a white separator stroke,
+ * and an optional subtle translucent radar/pulse ring centered on the oval base.
+ */
+export function buildTeardropPinMarkerHTML({
+  color,
+  gradientColors,
+  width = 36,
+  ripple = false,
+  halo = "none",
+  bob = false,
+}: TeardropPinOptions): string {
+  const { height, ovalCenterY } = getTeardropPinMetrics(width);
+  const accentColor = gradientColors?.[0] ?? color;
+  const gradId = gradientColors
+    ? `pin-grad-${gradientColors[0].replace(/[^a-zA-Z0-9]/g, "")}-${gradientColors[1].replace(/[^a-zA-Z0-9]/g, "")}`
+    : null;
+  const defsHtml = gradId
+    ? `<defs><linearGradient id="${gradId}" x1="15%" y1="10%" x2="85%" y2="90%"><stop offset="0%" stop-color="${gradientColors![0]}" /><stop offset="100%" stop-color="${gradientColors![1]}" /></linearGradient></defs>`
+    : "";
+  const bodyFill = gradId ? `url(#${gradId})` : color;
+
+  const haloWidth = Math.round(width * 0.86);
+  const haloHeight = Math.round(width * 0.36);
+  let baseRingHtml = "";
+  if (ripple) {
+    baseRingHtml = `
+      <div style="position:absolute;left:50%;top:${ovalCenterY}px;width:${haloWidth}px;height:${haloHeight}px;transform:translate(-50%,-50%);pointer-events:none;display:flex;align-items:center;justify-content:center;">
+        <span class="focus-ripple-ring" style="position:absolute;inset:0;border-radius:9999px;border:2px solid ${color};background:${color}29;pointer-events:none;"></span>
+        <span class="focus-ripple-ring-delayed" style="position:absolute;inset:0;border-radius:9999px;border:1.5px solid ${accentColor};background:${accentColor}1A;pointer-events:none;"></span>
+      </div>
+    `;
+  } else if (halo === "static") {
+    baseRingHtml = `
+      <span style="position:absolute;left:50%;top:${ovalCenterY}px;width:${Math.round(width * 0.92)}px;height:${Math.round(width * 0.38)}px;transform:translate(-50%,-50%);border-radius:9999px;background:${color};opacity:0.24;pointer-events:none;"></span>
+    `;
+  } else if (halo === "pulse") {
+    baseRingHtml = `
+      <div style="position:absolute;left:50%;top:${ovalCenterY}px;width:${haloWidth}px;height:${haloHeight}px;transform:translate(-50%,-50%);pointer-events:none;">
+        <span style="position:absolute;inset:0;border-radius:9999px;background:${color};opacity:0.34;animation:ping 1.8s cubic-bezier(0,0,0.2,1) infinite;"></span>
+      </div>
+    `;
+  }
+
+  return `
+    <div style="position:relative;width:${width}px;height:${height}px;overflow:visible;">
+      ${baseRingHtml}
+      <svg
+        xmlns="http://www.w3.org/2000/svg"
+        width="${width}"
+        height="${height}"
+        viewBox="0 0 48 56"
+        fill="none"
+        style="display:block;overflow:visible;filter:drop-shadow(0 3px 6px rgba(15,23,42,0.32));"
+        aria-hidden="true"
+      >
+        ${defsHtml}
+        <ellipse cx="24" cy="48.5" rx="12.5" ry="4.5" fill="${color}" stroke="#FFFFFF" stroke-width="1.6" />
+        <g${bob ? ' class="focus-pin-bob"' : ""}>
+          <path
+            d="M24 4.5C15.99 4.5 9.5 10.99 9.5 19C9.5 29.8 24 47.2 24 47.2C24 47.2 38.5 29.8 38.5 19C38.5 10.99 32.01 4.5 24 4.5Z"
+            fill="#FFFFFF"
+            stroke="#FFFFFF"
+            stroke-width="5"
+            stroke-linejoin="round"
+            stroke-linecap="round"
+          />
+          <path
+            d="M24 4.5C15.99 4.5 9.5 10.99 9.5 19C9.5 29.8 24 47.2 24 47.2C24 47.2 38.5 29.8 38.5 19C38.5 10.99 32.01 4.5 24 4.5Z"
+            fill="${bodyFill}"
+          />
+          <circle cx="24" cy="19" r="5.6" fill="#FFFFFF" />
+        </g>
+      </svg>
+    </div>
+  `;
+}
+
 function getBearing(
   lat1: number,
   lng1: number,

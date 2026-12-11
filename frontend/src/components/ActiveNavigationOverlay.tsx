@@ -633,22 +633,22 @@ function ActiveNavigationOverlay({
               type="button"
               onClick={onRecenter}
               title={
-                isGuidedTourMode
+                isGuidedTourMode || isSimulatingWalk
                   ? t("ตามตัวละครต่อ", "Follow avatar")
-                  : t("ปรับกึ่งกลาง", "Recenter")
+                  : t("ตามตำแหน่งต่อ", "Follow location")
               }
               aria-label={
-                isGuidedTourMode
+                isGuidedTourMode || isSimulatingWalk
                   ? t("ตามตัวละครต่อ", "Follow avatar")
-                  : t("ปรับกึ่งกลาง", "Recenter")
+                  : t("ตามตำแหน่งต่อ", "Follow location")
               }
               className="min-h-[36px] md:min-h-[34px] px-3 py-1.5 rounded-full bg-white/96 border border-slate-200/90 shadow-md hover:bg-white text-slate-800 text-xs font-medium inline-flex items-center gap-1.5 cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-1"
             >
               <LocateFixed className="w-3.5 h-3.5 text-teal-700 shrink-0" />
               <span className="whitespace-nowrap">
-                {isGuidedTourMode
+                {isGuidedTourMode || isSimulatingWalk
                   ? t("ตามตัวละครต่อ", "Follow avatar")
-                  : t("ปรับกึ่งกลาง", "Recenter")}
+                  : t("ตามตำแหน่งต่อ", "Follow location")}
               </span>
             </button>
           </div>

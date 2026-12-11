@@ -11,6 +11,7 @@ import {
   Link2,
   Loader2,
   Plus,
+  RefreshCw,
   Search,
   X,
 } from "lucide-react";
@@ -29,6 +30,9 @@ interface BuildingPicker3DProps {
   isBlank?: boolean;
   blockCenter: { lat: number; lng: number };
   versionId?: number | null;
+  canSyncFromLive?: boolean;
+  isSyncingFromLive?: boolean;
+  onSyncFromLive?: () => Promise<void> | void;
   onSelectBuilding: (building: MapNode | null, categoryColor?: string) => void;
   onBuildingCreated: (created: MapNode, categoryColor?: string) => void;
   showToast: (type: "success" | "error", text: string) => void;
@@ -42,6 +46,9 @@ export default function BuildingPicker3D({
   isBlank = false,
   blockCenter,
   versionId,
+  canSyncFromLive = false,
+  isSyncingFromLive = false,
+  onSyncFromLive,
   onSelectBuilding,
   onBuildingCreated,
   showToast,
@@ -117,22 +124,27 @@ export default function BuildingPicker3D({
     }
     setIsCreating(true);
     try {
-      const res = await api.post<MapNode>("/api/admin/nodes", {
-        version_id: versionId || undefined,
-        name: trimmed,
-        is_building: true,
-        node_type: "building",
-        badge_label: "",
-        floor_range: newFloorRange.trim(),
-        service_status: "open",
-        category_id: newCategoryId,
-        keywords: "",
-        indoor_guide: "",
-        image_url: "",
-        image_urls: [],
-        lat: Number(blockCenter.lat.toFixed(6)),
-        lng: Number(blockCenter.lng.toFixed(6)),
-      });
+      const res = await api.post<MapNode>(
+        "/api/admin/nodes",
+        {
+          name: trimmed,
+          is_building: true,
+          node_type: "building",
+          badge_label: "",
+          floor_range: newFloorRange.trim(),
+          service_status: "open",
+          category_id: newCategoryId,
+          keywords: "",
+          indoor_guide: "",
+          image_url: "",
+          image_urls: [],
+          lat: Number(blockCenter.lat.toFixed(6)),
+          lng: Number(blockCenter.lng.toFixed(6)),
+        },
+        {
+          params: versionId ? { version_id: versionId } : undefined,
+        }
+      );
       const created = res.data;
       const catColor = created.category_id
         ? categoryById.get(created.category_id)?.color_hex
@@ -202,19 +214,37 @@ export default function BuildingPicker3D({
       </button>
 
       {/* Quick Actions Row under trigger */}
-      <div className="flex items-center justify-between gap-2 pt-0.5">
-        <button
-          type="button"
-          onClick={() => {
-            setNewCategoryId(categories[0]?.id ?? null);
-            setCreateOpen(true);
-            setOpen(false);
-          }}
-          className="text-[11px] font-bold text-[#0F766E] hover:underline inline-flex items-center gap-1 cursor-pointer"
-        >
-          <Plus className="w-3 h-3" />
-          <span>สร้างข้อมูลตึกใหม่</span>
-        </button>
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+        <div className="flex items-center gap-3">
+          <button
+            type="button"
+            onClick={() => {
+              setNewCategoryId(categories[0]?.id ?? null);
+              setCreateOpen(true);
+              setOpen(false);
+            }}
+            className="text-[11px] font-bold text-[#0F766E] hover:underline inline-flex items-center gap-1 cursor-pointer"
+          >
+            <Plus className="w-3 h-3" />
+            <span>สร้างข้อมูลตึกใหม่</span>
+          </button>
+
+          {canSyncFromLive && onSyncFromLive && (
+            <button
+              type="button"
+              disabled={isSyncingFromLive}
+              onClick={() => void onSyncFromLive()}
+              className="text-[11px] font-bold text-amber-700 hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`w-3 h-3 ${isSyncingFromLive ? "animate-spin" : ""}`}
+              />
+              <span>
+                {isSyncingFromLive ? "กำลังดึงตึก..." : "ดึงตึกใหม่จาก LIVE"}
+              </span>
+            </button>
+          )}
+        </div>
 
         {linkedBuilding && (
           <Link
@@ -278,8 +308,27 @@ export default function BuildingPicker3D({
             </button>
 
             {filteredBuildings.length === 0 ? (
-              <div className="px-3 py-4 text-center text-xs text-slate-500">
-                ไม่พบอาคารที่ตรงกับคำค้นหา
+              <div className="px-3 py-4 text-center space-y-2">
+                <p className="text-xs text-slate-500">
+                  ไม่พบอาคารที่ตรงกับคำค้นหา
+                </p>
+                {canSyncFromLive && onSyncFromLive && (
+                  <button
+                    type="button"
+                    disabled={isSyncingFromLive}
+                    onClick={() => void onSyncFromLive()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] transition-colors cursor-pointer disabled:opacity-60"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${isSyncingFromLive ? "animate-spin" : ""}`}
+                    />
+                    <span>
+                      {isSyncingFromLive
+                        ? "กำลังดึงตึกใหม่จาก LIVE..."
+                        : "ดึงตึกใหม่จาก LIVE"}
+                    </span>
+                  </button>
+                )}
               </div>
             ) : (
               filteredBuildings.map((b) => {

@@ -377,6 +377,17 @@ func CreateNode(c *gin.Context) {
 		created.Keywords = autoKw
 	}
 
+	// When a new building is created in the LIVE version (e.g. from /admin directory),
+	// immediately mirror it into existing DRAFT versions that don't yet have it.
+	if created.IsBuilding {
+		if isLive, liveErr := isMapVersionLive(versionID); liveErr == nil && isLive {
+			if mirrorErr := syncNewLiveBuildingToDrafts(config.DB, created); mirrorErr != nil {
+				// Non-fatal: admin can still trigger manual sync in /admin/map
+				fmt.Printf("[Nodes] Warning: failed to mirror new LIVE building #%d to drafts: %v\n", created.ID, mirrorErr)
+			}
+		}
+	}
+
 	actionLabel := "อัปเดตแผนที่ 3D"
 	badge := "MAP 3D"
 	title := created.Name

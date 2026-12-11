@@ -237,6 +237,7 @@ export default function AdminMapPage() {
   // Map Versioning state (Live / Clone Draft / Switch Live)
   const [versions, setVersions] = useState<MapVersion[]>([]);
   const [activeVersionId, setActiveVersionId] = useState<number | null>(null);
+  const [isSyncingBuildings, setIsSyncingBuildings] = useState(false);
   const activeVersion = useMemo(
     () => versions.find((v) => v.id === activeVersionId) ?? versions[0] ?? null,
     [versions, activeVersionId]
@@ -540,10 +541,75 @@ export default function AdminMapPage() {
   // Toast feedback (shared enterprise bottom-right stack)
   const { showToast } = useAdminToast();
 
+  const syncBuildingsFromLive = useCallback(
+    async (
+      targetVersionId: number,
+      options?: { silentWhenZero?: boolean; refreshNodesOnly?: boolean }
+    ): Promise<number> => {
+      setIsSyncingBuildings(true);
+      try {
+        const res = await api.post<{
+          synced_count?: number;
+          synced_buildings?: MapNode[];
+          version?: MapVersion;
+          message?: string;
+        }>(`/api/admin/map-versions/${targetVersionId}/sync-buildings`);
+        const syncedCount = res.data?.synced_count ?? 0;
+        const updatedVersion = res.data?.version;
+        if (updatedVersion) {
+          setVersions((prev) =>
+            prev.map((v) => (v.id === updatedVersion.id ? updatedVersion : v))
+          );
+        }
+        if (options?.refreshNodesOnly && syncedCount > 0) {
+          const nodesRes = await api.get<MapNode[]>("/api/admin/nodes", {
+            params: { version_id: targetVersionId },
+          });
+          setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
+        }
+        if (syncedCount > 0) {
+          showToast(
+            "success",
+            res.data?.message ||
+              `ดึงตึกใหม่จาก LIVE เข้าสู่ฉบับร่างแล้ว ${syncedCount} อาคาร`
+          );
+        } else if (!options?.silentWhenZero) {
+          showToast(
+            "success",
+            res.data?.message || "ข้อมูลอาคารในฉบับร่างนี้ครบตรงกับ LIVE แล้ว"
+          );
+        }
+        return syncedCount;
+      } catch (err) {
+        if (!options?.silentWhenZero) {
+          showToast(
+            "error",
+            extractApiError(err, "ไม่สามารถดึงตึกใหม่จาก LIVE ได้")
+          );
+        }
+        return 0;
+      } finally {
+        setIsSyncingBuildings(false);
+      }
+    },
+    [showToast]
+  );
+
+  const handleManualSyncBuildingsFromLive = useCallback(async () => {
+    if (!activeVersionId || !activeVersion || activeVersion.is_live) return;
+    await syncBuildingsFromLive(activeVersionId, {
+      silentWhenZero: false,
+      refreshNodesOnly: true,
+    });
+  }, [activeVersionId, activeVersion, syncBuildingsFromLive]);
+
   const loadVersionData = useCallback(
-    async (versionId: number) => {
+    async (versionId: number, options?: { autoSyncDraft?: boolean }) => {
       setIsLoadingData(true);
       try {
+        if (options?.autoSyncDraft) {
+          await syncBuildingsFromLive(versionId, { silentWhenZero: true });
+        }
         const [nodesRes, edgesRes, surveysRes, overridesRes] = await Promise.all([
           api.get<MapNode[]>("/api/admin/nodes", {
             params: { version_id: versionId },
@@ -602,7 +668,7 @@ export default function AdminMapPage() {
         setIsLoadingData(false);
       }
     },
-    [showToast]
+    [showToast, syncBuildingsFromLive]
   );
 
   const loadVersionsAndMap = useCallback(
@@ -623,7 +689,9 @@ export default function AdminMapPage() {
 
         if (targetVer) {
           setActiveVersionId(targetVer.id);
-          await loadVersionData(targetVer.id);
+          await loadVersionData(targetVer.id, {
+            autoSyncDraft: !targetVer.is_live,
+          });
         } else {
           setIsLoadingData(false);
         }
@@ -737,7 +805,10 @@ export default function AdminMapPage() {
     }
     setActiveVersionId(nextVersionId);
     setLiveWarningDismissed(false);
-    await loadVersionData(nextVersionId);
+    const nextVer = versions.find((v) => v.id === nextVersionId);
+    await loadVersionData(nextVersionId, {
+      autoSyncDraft: Boolean(nextVer && !nextVer.is_live),
+    });
   };
 
   // One-click "สร้างฉบับร่างเพื่อแก้ไข" directly from the LIVE Read-Only banner
@@ -5253,6 +5324,11 @@ export default function AdminMapPage() {
                             lng: selected3D.center_lng,
                           }}
                           versionId={activeVersionId}
+                          canSyncFromLive={Boolean(
+                            activeVersion && !activeVersion.is_live
+                          )}
+                          isSyncingFromLive={isSyncingBuildings}
+                          onSyncFromLive={handleManualSyncBuildingsFromLive}
                           showToast={showToast}
                           onSelectBuilding={(building, categoryColor) => {
                             if (!building) {
@@ -6811,6 +6887,11 @@ export default function AdminMapPage() {
                             referenceLat={nodeModal.lat}
                             referenceLng={nodeModal.lng}
                             placeholder="พิมพ์ชื่ออาคาร เช่น ตึก 8 ชั้น, ฉุกเฉิน, รังสี..."
+                            canSyncFromLive={Boolean(
+                              activeVersion && !activeVersion.is_live
+                            )}
+                            isSyncingFromLive={isSyncingBuildings}
+                            onSyncFromLive={handleManualSyncBuildingsFromLive}
                             onChange={(nextId) => {
                               void handleQuickSwitchPathNodeRole("orange", nextId);
                             }}

@@ -646,3 +646,287 @@ func ClearVersionPaths(c *gin.Context) {
 		"version": buildVersionSummary(target),
 	})
 }
+
+func normalizeBuildingMatchKey(name, nameEn string) string {
+	raw := strings.TrimSpace(name)
+	if raw == "" {
+		raw = strings.TrimSpace(nameEn)
+	}
+	if raw == "" {
+		return ""
+	}
+	return strings.ToLower(strings.Join(strings.Fields(raw), " "))
+}
+
+// findMissingLiveBuildings returns buildings present in LIVE that do not yet exist in the target DRAFT,
+// matching by normalized building name so existing draft buildings and 3D overrides remain untouched.
+func findMissingLiveBuildings(liveBuildings, draftBuildings []models.MapNode) []models.MapNode {
+	existingKeys := make(map[string]struct{}, len(draftBuildings))
+	for _, b := range draftBuildings {
+		key := normalizeBuildingMatchKey(b.Name, b.NameEn)
+		if key != "" {
+			existingKeys[key] = struct{}{}
+		}
+	}
+
+	missing := make([]models.MapNode, 0)
+	seenNew := make(map[string]struct{})
+	for _, b := range liveBuildings {
+		key := normalizeBuildingMatchKey(b.Name, b.NameEn)
+		if key == "" {
+			continue
+		}
+		if _, exists := existingKeys[key]; exists {
+			continue
+		}
+		if _, dup := seenNew[key]; dup {
+			continue
+		}
+		seenNew[key] = struct{}{}
+		missing = append(missing, b)
+	}
+	return missing
+}
+
+// SyncBuildingsFromLive safely copies any building present in the active LIVE version
+// that does not yet exist in the target DRAFT version (along with its departments),
+// leaving all existing draft buildings, edits, paths, and 3D overrides untouched.
+func SyncBuildingsFromLive(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "รหัสเวอร์ชันไม่ถูกต้อง"})
+		return
+	}
+
+	var target models.MapVersion
+	if err := config.DB.First(&target, uint(id)).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบเวอร์ชันแผนที่ที่ต้องการซิงค์"})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถตรวจสอบเวอร์ชันแผนที่ได้"})
+		return
+	}
+	if target.IsLive {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "เวอร์ชันนี้คือเวอร์ชันใช้งานจริง (LIVE) อยู่แล้ว ไม่จำเป็นต้องซิงค์"})
+		return
+	}
+
+	liveVersionID, err := ResolveLiveVersionID()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่พบเวอร์ชันใช้งานจริง (LIVE) ในระบบ"})
+		return
+	}
+	if liveVersionID == target.ID {
+		c.JSON(http.StatusOK, gin.H{
+			"synced_count":     0,
+			"synced_buildings": []models.MapNode{},
+			"version":          buildVersionSummary(target),
+			"message":          "ข้อมูลอาคารในฉบับร่างนี้ครบตรงกับ LIVE แล้ว",
+		})
+		return
+	}
+
+	syncedBuildings := make([]models.MapNode, 0)
+	syncedNames := make([]string, 0)
+
+	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
+		var liveBuildings []models.MapNode
+		if err := tx.Where("version_id = ? AND is_building = ?", liveVersionID, true).
+			Order("id ASC").
+			Find(&liveBuildings).Error; err != nil {
+			return err
+		}
+
+		var draftBuildings []models.MapNode
+		if err := tx.Where("version_id = ? AND is_building = ?", target.ID, true).
+			Find(&draftBuildings).Error; err != nil {
+			return err
+		}
+
+		missing := findMissingLiveBuildings(liveBuildings, draftBuildings)
+		if len(missing) == 0 {
+			return nil
+		}
+
+		oldToNewNodeID := make(map[uint]uint, len(missing))
+		srcNodeIDs := make([]uint, 0, len(missing))
+
+		for _, n := range missing {
+			imgJSON := string(n.ImageURLs)
+			if strings.TrimSpace(imgJSON) == "" || strings.TrimSpace(imgJSON) == "null" {
+				imgJSON = "[]"
+			}
+			var created models.MapNode
+			if err := tx.Raw(`
+				INSERT INTO map_nodes (version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				RETURNING id, version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+			`,
+				target.ID,
+				n.Name,
+				n.NameEn,
+				true,
+				n.IsActive,
+				n.NodeType,
+				n.Floor,
+				n.BadgeLabel,
+				n.FloorRange,
+				n.ServiceStatus,
+				n.StatusColor,
+				n.CategoryID,
+				n.Keywords,
+				n.IndoorGuide,
+				n.ImageURL,
+				imgJSON,
+				n.Lat,
+				n.Lng,
+				n.Lng,
+				n.Lat,
+			).Scan(&created).Error; err != nil {
+				return err
+			}
+			oldToNewNodeID[n.ID] = created.ID
+			srcNodeIDs = append(srcNodeIDs, n.ID)
+			syncedBuildings = append(syncedBuildings, created)
+			syncedNames = append(syncedNames, created.Name)
+		}
+
+		// Clone departments attached to the newly synced buildings
+		if len(srcNodeIDs) > 0 {
+			var srcDepts []models.Department
+			if err := tx.Where("node_id IN ?", srcNodeIDs).Order("id ASC").Find(&srcDepts).Error; err != nil {
+				return err
+			}
+			if len(srcDepts) > 0 {
+				clonedDepts := make([]models.Department, 0, len(srcDepts))
+				for _, d := range srcDepts {
+					if mappedNodeID, ok := oldToNewNodeID[d.NodeID]; ok {
+						clonedDepts = append(clonedDepts, models.Department{
+							NodeID:         mappedNodeID,
+							Name:           d.Name,
+							Floor:          d.Floor,
+							OperatingHours: d.OperatingHours,
+							Phone:          d.Phone,
+							Keywords:       d.Keywords,
+						})
+					}
+				}
+				if len(clonedDepts) > 0 {
+					if err := tx.Create(&clonedDepts).Error; err != nil {
+						return err
+					}
+				}
+			}
+		}
+
+		return nil
+	})
+	if txErr != nil {
+		log.Printf("[Versions] Failed to sync buildings from LIVE #%d into DRAFT #%d: %v", liveVersionID, target.ID, txErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงข้อมูลตึกใหม่จาก LIVE ได้"})
+		return
+	}
+
+	syncedCount := len(syncedBuildings)
+	message := "ข้อมูลอาคารในฉบับร่างนี้ครบตรงกับ LIVE แล้ว"
+	if syncedCount > 0 {
+		message = fmt.Sprintf("ดึงตึกใหม่จาก LIVE เข้าสู่ฉบับร่างแล้ว %d อาคาร", syncedCount)
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "version_sync_buildings",
+			ActionLabel: "ซิงค์ตึกใหม่จาก LIVE",
+			EntityType:  "map_version",
+			EntityID:    target.ID,
+			BadgeText:   "VERSION",
+			TargetTitle: target.Name,
+			Summary:     fmt.Sprintf("ซิงค์อาคารใหม่จาก LIVE (#%d) เข้าสู่ฉบับร่าง #%d จำนวน %d อาคาร (%s)", liveVersionID, target.ID, syncedCount, strings.Join(syncedNames, ", ")),
+			Before:      nil,
+			After:       gin.H{"target_version_id": target.ID, "live_version_id": liveVersionID, "synced_count": syncedCount, "synced_names": syncedNames},
+		})
+	}
+
+	c.JSON(http.StatusOK, gin.H{
+		"synced_count":     syncedCount,
+		"synced_buildings": syncedBuildings,
+		"version":          buildVersionSummary(target),
+		"message":          message,
+	})
+}
+
+// syncNewLiveBuildingToDrafts mirrors a newly created building from the active LIVE version
+// into all existing non-live DRAFT versions that do not yet contain a building with the same
+// normalized name. Edits and deletes are never propagated so draft version isolation stays intact.
+func syncNewLiveBuildingToDrafts(db *gorm.DB, created models.MapNode) error {
+	if db == nil || !created.IsBuilding {
+		return nil
+	}
+	targetKey := normalizeBuildingMatchKey(created.Name, created.NameEn)
+	if targetKey == "" {
+		return nil
+	}
+
+	var draftVersions []models.MapVersion
+	if err := db.Where("is_live = ? AND id <> ?", false, created.VersionID).
+		Order("id ASC").
+		Find(&draftVersions).Error; err != nil {
+		return err
+	}
+	if len(draftVersions) == 0 {
+		return nil
+	}
+
+	imgJSON := string(created.ImageURLs)
+	if strings.TrimSpace(imgJSON) == "" || strings.TrimSpace(imgJSON) == "null" {
+		imgJSON = "[]"
+	}
+
+	return db.Transaction(func(tx *gorm.DB) error {
+		for _, draft := range draftVersions {
+			var draftBuildings []models.MapNode
+			if err := tx.Select("id, name, name_en").
+				Where("version_id = ? AND is_building = ?", draft.ID, true).
+				Find(&draftBuildings).Error; err != nil {
+				return err
+			}
+			exists := false
+			for _, b := range draftBuildings {
+				if normalizeBuildingMatchKey(b.Name, b.NameEn) == targetKey {
+					exists = true
+					break
+				}
+			}
+			if exists {
+				continue
+			}
+
+			if err := tx.Exec(`
+				INSERT INTO map_nodes (version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+				VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+			`,
+				draft.ID,
+				created.Name,
+				created.NameEn,
+				true,
+				created.IsActive,
+				created.NodeType,
+				created.Floor,
+				created.BadgeLabel,
+				created.FloorRange,
+				created.ServiceStatus,
+				created.StatusColor,
+				created.CategoryID,
+				created.Keywords,
+				created.IndoorGuide,
+				created.ImageURL,
+				imgJSON,
+				created.Lat,
+				created.Lng,
+				created.Lng,
+				created.Lat,
+			).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}

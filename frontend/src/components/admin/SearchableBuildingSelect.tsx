@@ -1,7 +1,15 @@
 "use client";
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { Building2, Check, ChevronDown, MapPin, Search, X } from "lucide-react";
+import {
+  Building2,
+  Check,
+  ChevronDown,
+  MapPin,
+  RefreshCw,
+  Search,
+  X,
+} from "lucide-react";
 import type { MapNode } from "@/lib/api";
 
 export interface SearchableBuildingSelectProps {
@@ -12,6 +20,9 @@ export interface SearchableBuildingSelectProps {
   referenceLat?: number;
   referenceLng?: number;
   placeholder?: string;
+  canSyncFromLive?: boolean;
+  isSyncingFromLive?: boolean;
+  onSyncFromLive?: () => Promise<void> | void;
 }
 
 function haversineMeters(
@@ -38,6 +49,9 @@ export default function SearchableBuildingSelect({
   referenceLat,
   referenceLng,
   placeholder = "พิมพ์ชื่ออาคารหรือคำค้นหา...",
+  canSyncFromLive = false,
+  isSyncingFromLive = false,
+  onSyncFromLive,
 }: SearchableBuildingSelectProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
@@ -227,39 +241,73 @@ export default function SearchableBuildingSelect({
           role="listbox"
           className="absolute left-0 right-0 top-[calc(100%+6px)] z-50 rounded-xl bg-white border border-slate-200 shadow-xl overflow-hidden"
         >
-          <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between text-[11px] font-semibold text-slate-500">
+          <div className="px-3 py-1.5 bg-slate-50 border-b border-slate-100 flex items-center justify-between gap-2 text-[11px] font-semibold text-slate-500">
             <span>
               {query.trim()
                 ? `พบ ${filtered.length} อาคาร`
                 : `อาคารทั้งหมด (${filtered.length}) — เรียงจากใกล้จุดนี้ที่สุด`}
             </span>
-            {value > 0 && (
-              <button
-                type="button"
-                onClick={() => handleSelect(0)}
-                className="text-rose-600 hover:underline cursor-pointer"
-              >
-                ล้างการเลือก
-              </button>
-            )}
+            <div className="flex items-center gap-2 shrink-0">
+              {canSyncFromLive && onSyncFromLive && (
+                <button
+                  type="button"
+                  disabled={isSyncingFromLive}
+                  onClick={() => void onSyncFromLive()}
+                  className="text-[#0F766E] hover:underline inline-flex items-center gap-1 cursor-pointer disabled:opacity-50"
+                >
+                  <RefreshCw
+                    className={`w-3 h-3 ${isSyncingFromLive ? "animate-spin" : ""}`}
+                  />
+                  <span>ดึงตึกใหม่จาก LIVE</span>
+                </button>
+              )}
+              {value > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleSelect(0)}
+                  className="text-rose-600 hover:underline cursor-pointer"
+                >
+                  ล้างการเลือก
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="max-h-56 overflow-y-auto divide-y divide-slate-100">
             {filtered.length === 0 ? (
-              <div className="px-4 py-6 text-center space-y-1.5">
+              <div className="px-4 py-6 text-center space-y-2.5">
                 <p className="text-xs font-semibold text-slate-600">
                   ไม่พบอาคารที่ตรงกับ &ldquo;{query}&rdquo;
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setQuery("");
-                    inputRef.current?.focus();
-                  }}
-                  className="text-xs font-bold text-orange-600 hover:underline cursor-pointer"
-                >
-                  แสดงอาคารทั้งหมด
-                </button>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  {canSyncFromLive && onSyncFromLive && (
+                    <button
+                      type="button"
+                      disabled={isSyncingFromLive}
+                      onClick={() => void onSyncFromLive()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-teal-50 hover:bg-teal-100 border border-teal-200 text-xs font-bold text-[#0F766E] transition-colors cursor-pointer disabled:opacity-60"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${isSyncingFromLive ? "animate-spin" : ""}`}
+                      />
+                      <span>
+                        {isSyncingFromLive
+                          ? "กำลังดึงตึกใหม่จาก LIVE..."
+                          : "ดึงตึกใหม่จาก LIVE"}
+                      </span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setQuery("");
+                      inputRef.current?.focus();
+                    }}
+                    className="text-xs font-bold text-orange-600 hover:underline cursor-pointer px-2 py-1"
+                  >
+                    แสดงอาคารทั้งหมด
+                  </button>
+                </div>
               </div>
             ) : (
               filtered.map(({ node, displayName, distanceM }, idx) => {

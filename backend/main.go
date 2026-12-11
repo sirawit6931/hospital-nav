@@ -224,6 +224,7 @@ func main() {
 			admin.PUT("/map-versions/:id", handlers.UpdateMapVersion)
 			admin.POST("/map-versions/:id/publish", handlers.PublishMapVersion)
 			admin.POST("/map-versions/:id/clear-paths", handlers.ClearVersionPaths)
+			admin.POST("/map-versions/:id/sync-buildings", handlers.SyncBuildingsFromLive)
 			admin.DELETE("/map-versions/:id", handlers.DeleteMapVersion)
 
 			// Map Nodes
