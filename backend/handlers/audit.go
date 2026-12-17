@@ -225,6 +225,7 @@ func RollbackAuditLog(c *gin.Context) {
 	isCreate := strings.HasSuffix(logRow.ActionType, "_create")
 	isDelete := strings.HasSuffix(logRow.ActionType, "_delete")
 	var deletedNodeForPostCleanup *models.MapNode
+	var restoredLiveVersionID uint
 
 	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
 		switch logRow.EntityType {
@@ -434,6 +435,7 @@ func RollbackAuditLog(c *gin.Context) {
 					_ = tx.First(&current, logRow.EntityID).Error
 					if err := tx.Model(&models.Department{}).Where("id = ?", logRow.EntityID).Updates(map[string]any{
 						"node_id":         before.NodeID,
+						"category_id":     before.CategoryID,
 						"name":            before.Name,
 						"floor":           before.Floor,
 						"operating_hours": before.OperatingHours,
@@ -502,6 +504,54 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 			}
 
+		case "map_version":
+			if logRow.ActionType != "version_publish" {
+				return errors.New("รายการเวอร์ชันแผนที่ประเภทนี้ไม่รองรับการย้อนกลับอัตโนมัติ")
+			}
+			if isNullJSONB(logRow.BeforeJSON) {
+				return errors.New("ไม่มีข้อมูลเวอร์ชัน LIVE ก่อนหน้าสำหรับย้อนกลับ")
+			}
+			var beforeMeta struct {
+				PreviousLiveVersionID uint `json:"previous_live_version_id"`
+			}
+			if err := json.Unmarshal(logRow.BeforeJSON, &beforeMeta); err != nil || beforeMeta.PreviousLiveVersionID == 0 {
+				return errors.New("ข้อมูลเวอร์ชัน LIVE ก่อนหน้าไม่ถูกต้องหรือไม่ครบถ้วน")
+			}
+			allVersions, lockErr := lockAllMapVersionsTx(tx)
+			if lockErr != nil {
+				return lockErr
+			}
+			var prevVer models.MapVersion
+			foundPrev := false
+			var currentLiveID uint
+			for _, v := range allVersions {
+				if v.IsLive && currentLiveID == 0 {
+					currentLiveID = v.ID
+				}
+				if v.ID == beforeMeta.PreviousLiveVersionID {
+					prevVer = v
+					foundPrev = true
+				}
+			}
+			if !foundPrev {
+				return errors.New("ไม่พบเวอร์ชัน LIVE เดิมในระบบแล้ว (อาจถูกลบไปแล้ว)")
+			}
+			if err := tx.Model(&models.MapVersion{}).Where("is_live = ?", true).Update("is_live", false).Error; err != nil {
+				return err
+			}
+			if err := tx.Model(&models.MapVersion{}).Where("id = ?", prevVer.ID).Updates(map[string]any{
+				"is_live":    true,
+				"updated_at": time.Now(),
+			}).Error; err != nil {
+				return err
+			}
+			if currentLiveID > 0 && currentLiveID != prevVer.ID {
+				if err := remapCrossVersionReferencesTx(tx, currentLiveID, prevVer.ID, nil, nil); err != nil {
+					return err
+				}
+			}
+			restoredLiveVersionID = prevVer.ID
+
 		default:
 			return errors.New("ประเภทข้อมูลนี้ยังไม่รองรับการย้อนกลับอัตโนมัติ")
 		}
@@ -536,8 +586,15 @@ func RollbackAuditLog(c *gin.Context) {
 		return
 	}
 
+	if logRow.EntityType == "node" || logRow.EntityType == "edge" || logRow.EntityType == "map_version" {
+		InvalidateAllRouteGraphCache()
+	}
+
 	if deletedNodeForPostCleanup != nil {
 		cleanupNodePostDelete(*deletedNodeForPostCleanup)
+	}
+	if restoredLiveVersionID > 0 {
+		syncLiveMap3DLegacyFile(restoredLiveVersionID)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

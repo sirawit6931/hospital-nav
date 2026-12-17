@@ -12,6 +12,7 @@ import {
   EyeOff,
   History,
   KeyRound,
+  LayoutDashboard,
   Loader2,
   LogOut,
   Megaphone,
@@ -46,6 +47,12 @@ interface AdminNavItem {
 }
 
 const ADMIN_NAV_ITEMS: AdminNavItem[] = [
+  {
+    href: "/admin/dashboard",
+    label: "แดชบอร์ด",
+    shortLabel: "แดชบอร์ด",
+    icon: LayoutDashboard,
+  },
   {
     href: "/admin",
     label: "ข้อมูลตึก & แผนก",
@@ -86,10 +93,10 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
 ];
 
 const MOBILE_BOTTOM_TABS: AdminNavItem[] = [
-  ADMIN_NAV_ITEMS[0], // ข้อมูลตึก
-  ADMIN_NAV_ITEMS[1], // เก็บพิกัด
-  ADMIN_NAV_ITEMS[2], // แผนที่ 3D
-  ADMIN_NAV_ITEMS[4], // ประวัติ
+  ADMIN_NAV_ITEMS[0], // แดชบอร์ด
+  ADMIN_NAV_ITEMS[1], // ข้อมูลตึก
+  ADMIN_NAV_ITEMS[2], // เก็บพิกัด
+  ADMIN_NAV_ITEMS[3], // แผนที่ 3D
 ];
 
 export default function AdminLayout({

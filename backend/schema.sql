@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS map_nodes (
     node_type VARCHAR(40) NOT NULL DEFAULT 'junction',
     floor VARCHAR(40) NOT NULL DEFAULT '',
     building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL,
+    source_node_id INTEGER NULL,
     keywords TEXT DEFAULT '',
     indoor_guide TEXT DEFAULT '',
     image_url TEXT DEFAULT '',
@@ -73,6 +74,7 @@ ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS name_en TEXT NOT NULL DEFAULT '';
 ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS node_type VARCHAR(40) NOT NULL DEFAULT 'junction';
 ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor VARCHAR(40) NOT NULL DEFAULT '';
 ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL;
+ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS source_node_id INTEGER NULL;
 ALTER TABLE map_edges ADD COLUMN IF NOT EXISTS version_id INTEGER;
 ALTER TABLE map_edges ADD COLUMN IF NOT EXISTS is_covered BOOLEAN DEFAULT FALSE;
 ALTER TABLE map_edges ADD COLUMN IF NOT EXISTS is_indoor_passthrough BOOLEAN DEFAULT FALSE;
@@ -157,10 +159,37 @@ CREATE TABLE IF NOT EXISTS system_migrations (
 CREATE INDEX IF NOT EXISTS idx_map_nodes_geom ON map_nodes USING GIST (geom);
 CREATE INDEX IF NOT EXISTS idx_map_nodes_version_id ON map_nodes (version_id);
 CREATE INDEX IF NOT EXISTS idx_map_nodes_building_node_id ON map_nodes (building_node_id);
+CREATE INDEX IF NOT EXISTS idx_map_nodes_source_node_id ON map_nodes (source_node_id);
 CREATE INDEX IF NOT EXISTS idx_map_edges_geom ON map_edges USING GIST (geom);
 CREATE INDEX IF NOT EXISTS idx_map_edges_version_id ON map_edges (version_id);
 CREATE INDEX IF NOT EXISTS idx_map_edges_from_to ON map_edges (from_node, to_node);
 CREATE INDEX IF NOT EXISTS idx_map_versions_is_live ON map_versions (is_live);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_map_versions_single_live ON map_versions (is_live) WHERE is_live = true;
+
+CREATE TABLE IF NOT EXISTS node_id_aliases (
+    old_node_id INTEGER PRIMARY KEY,
+    current_node_id INTEGER NOT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_node_id_aliases_current_node_id ON node_id_aliases (current_node_id);
 CREATE INDEX IF NOT EXISTS idx_departments_node_id ON departments (node_id);
 CREATE INDEX IF NOT EXISTS idx_service_points_node_id ON service_points (node_id);
 CREATE INDEX IF NOT EXISTS idx_announcements_active ON announcements (is_active);
+
+CREATE TABLE IF NOT EXISTS analytics_events (
+    id SERIAL PRIMARY KEY,
+    event_type VARCHAR(32) NOT NULL,
+    session_id VARCHAR(64) NOT NULL DEFAULT '',
+    target_node_id INTEGER NULL,
+    origin_node_id INTEGER NULL,
+    search_query VARCHAR(120) NOT NULL DEFAULT '',
+    device_os VARCHAR(24) NOT NULL DEFAULT 'other',
+    browser_context VARCHAR(24) NOT NULL DEFAULT 'other',
+    map_view_mode VARCHAR(24) NOT NULL DEFAULT '',
+    created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_analytics_events_event_type ON analytics_events (event_type);
+CREATE INDEX IF NOT EXISTS idx_analytics_events_session_id ON analytics_events (session_id);
+CREATE INDEX IF NOT EXISTS idx_analytics_events_created_at ON analytics_events (created_at);
+CREATE INDEX IF NOT EXISTS idx_analytics_events_created_type ON analytics_events (created_at, event_type);

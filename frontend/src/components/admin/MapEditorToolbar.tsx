@@ -12,6 +12,7 @@ import {
   Copy,
   ExternalLink,
   GitBranch,
+  Group,
   Info,
   Keyboard,
   Layers,
@@ -32,6 +33,7 @@ import {
   Trash2,
   Umbrella,
   Undo2,
+  Ungroup,
   UploadCloud,
   X,
 } from "lucide-react";
@@ -78,6 +80,15 @@ export interface MapEditorToolbarProps {
   onActivateFreeformBlock3D: () => void;
   onToggle3DPanel: () => void;
   onCancelPlacingArrival: () => void;
+
+  // 3D Grouping controls
+  multiSelectedCount?: number;
+  selectedGroupId?: string | null;
+  selectedGroupName?: string | null;
+  editingGroupChild?: boolean;
+  onGroupSelected?: () => void;
+  onUngroupSelected?: () => void;
+  onReturnToParentGroup?: () => void;
 
   // Routing sub-bar states
   nodes: MapNode[];
@@ -188,6 +199,13 @@ export default function MapEditorToolbar({
   onActivateFreeformBlock3D,
   onToggle3DPanel,
   onCancelPlacingArrival,
+  multiSelectedCount = 0,
+  selectedGroupId = null,
+  selectedGroupName = null,
+  editingGroupChild = false,
+  onGroupSelected,
+  onUngroupSelected,
+  onReturnToParentGroup,
   nodes,
   draftPathPointsCount,
   canSaveDraftPath,
@@ -1018,10 +1036,48 @@ export default function MapEditorToolbar({
             <span>{panel3DCollapsed ? "เปิดแผง 3D Studio" : "พับแผง 3D Studio"}</span>
           </button>
 
+          {multiSelectedCount >= 2 && onGroupSelected && (
+            <button
+              type="button"
+              onClick={onGroupSelected}
+              title="รวมชิ้นส่วนที่เลือกเป็นกลุ่มเดียว (Ctrl+G)"
+              className="h-7 px-2.5 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+            >
+              <Group className="w-3.5 h-3.5 shrink-0" />
+              <span>รวมกลุ่ม {multiSelectedCount} ชิ้น (Ctrl+G)</span>
+            </button>
+          )}
+
+          {selectedGroupId && !editingGroupChild && onUngroupSelected && (
+            <button
+              type="button"
+              onClick={onUngroupSelected}
+              title="แยกกลุ่มกลับเป็นชิ้นอิสระโดยคงตำแหน่งล่าสุดไว้ (Ctrl+Shift+G)"
+              className="h-7 px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Ungroup className="w-3.5 h-3.5 shrink-0" />
+              <span>แยกกลุ่ม (Ctrl+Shift+G)</span>
+            </button>
+          )}
+
+          {selectedGroupId && editingGroupChild && onReturnToParentGroup && (
+            <button
+              type="button"
+              onClick={onReturnToParentGroup}
+              title="ออกจากโหมดแก้ชิ้นส่วนย่อยเพื่อกลับไปควบคุมทั้งกลุ่ม (Esc)"
+              className="h-7 px-2.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <Group className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                กลับไปทั้งกลุ่ม{selectedGroupName ? `: ${selectedGroupName}` : ""} (Esc)
+              </span>
+            </button>
+          )}
+
           <span className="text-[11px] font-medium text-slate-500 hidden lg:inline">
             {isDrawingWalkway
               ? "คลิกวางแนวหลังคา 3D บนแผนที่ (ไม่เกี่ยวกับเส้นนำทางสีฟ้า)"
-              : "คลิกที่อาคาร 3D เพื่อปรับขนาด หมุน หรือวางจุดถึงอาคารในแผงด้านขวา"}
+              : "คลิกเลือกบล็อก · Shift+คลิก หลายชิ้นเพื่อรวมกลุ่ม (Ctrl+G) · ดับเบิลคลิกกลุ่มเพื่อแก้เฉพาะชั้น"}
           </span>
 
           <button
@@ -1035,6 +1091,46 @@ export default function MapEditorToolbar({
           </button>
         </div>
       )}
+
+      {/* Contextual Group Action Pill when in Select mode */}
+      {!isReadOnly &&
+        primaryMode === "select" &&
+        (multiSelectedCount >= 2 || selectedGroupId) && (
+          <div className="pointer-events-auto self-start max-w-full bg-white/95 backdrop-blur-md border border-teal-200 shadow-md rounded-xl px-3 py-1.5 flex flex-wrap items-center gap-2">
+            {multiSelectedCount >= 2 && onGroupSelected && (
+              <button
+                type="button"
+                onClick={onGroupSelected}
+                className="h-7 px-2.5 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <Group className="w-3.5 h-3.5 shrink-0" />
+                <span>รวมกลุ่ม {multiSelectedCount} ชิ้น (Ctrl+G)</span>
+              </button>
+            )}
+            {selectedGroupId && !editingGroupChild && onUngroupSelected && (
+              <button
+                type="button"
+                onClick={onUngroupSelected}
+                className="h-7 px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Ungroup className="w-3.5 h-3.5 shrink-0" />
+                <span>แยกกลุ่ม (Ctrl+Shift+G)</span>
+              </button>
+            )}
+            {selectedGroupId && editingGroupChild && onReturnToParentGroup && (
+              <button
+                type="button"
+                onClick={onReturnToParentGroup}
+                className="h-7 px-2.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Group className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  กลับไปทั้งกลุ่ม{selectedGroupName ? `: ${selectedGroupName}` : ""} (Esc)
+                </span>
+              </button>
+            )}
+          </div>
+        )}
     </div>
   );
 }

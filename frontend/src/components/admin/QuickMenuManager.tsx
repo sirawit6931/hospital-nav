@@ -2,6 +2,7 @@
 
 import { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Building2,
   Check,
   ChevronDown,
@@ -42,6 +43,9 @@ interface QuickMenuFormState {
 interface QuickMenuManagerProps {
   buildings: MapNode[];
   quickMenus: QuickMenuButton[];
+  onQuickMenusChange?: (
+    updater: (prev: QuickMenuButton[]) => QuickMenuButton[]
+  ) => void;
   onReload: () => Promise<void> | void;
   showToast: (type: "success" | "error", text: string) => void;
 }
@@ -49,6 +53,7 @@ interface QuickMenuManagerProps {
 export default function QuickMenuManager({
   buildings,
   quickMenus,
+  onQuickMenusChange,
   onReload,
   showToast,
 }: QuickMenuManagerProps) {
@@ -113,7 +118,9 @@ export default function QuickMenuManager({
       icon: item.icon || "Building2",
       icon_color: item.icon_color || "#0F766E",
       building_ids: Array.isArray(item.building_ids)
-        ? item.building_ids.filter((id) => typeof id === "number")
+        ? item.building_ids.filter(
+            (id) => typeof id === "number" && buildingById.has(id)
+          )
         : [],
       sort_order: item.sort_order ?? 0,
       is_active: item.is_active !== false,
@@ -154,10 +161,25 @@ export default function QuickMenuManager({
         is_active: modal.is_active,
       };
       if (modal.id === null) {
-        await api.post("/api/admin/quick-menus", payload);
+        const res = await api.post<QuickMenuButton>(
+          "/api/admin/quick-menus",
+          payload
+        );
+        if (res.data) {
+          onQuickMenusChange?.((prev) => [...prev, res.data]);
+        }
         showToast("success", `เพิ่มปุ่มลัด "${trimmedLabel}" เรียบร้อยแล้ว`);
       } else {
-        await api.put(`/api/admin/quick-menus/${modal.id}`, payload);
+        const editingId = modal.id;
+        const res = await api.put<QuickMenuButton>(
+          `/api/admin/quick-menus/${editingId}`,
+          payload
+        );
+        if (res.data) {
+          onQuickMenusChange?.((prev) =>
+            prev.map((m) => (m.id === editingId ? res.data : m))
+          );
+        }
         showToast("success", `บันทึกการแก้ไข "${trimmedLabel}" เรียบร้อยแล้ว`);
       }
       setModal(null);
@@ -175,15 +197,25 @@ export default function QuickMenuManager({
   const handleToggleActive = async (item: QuickMenuButton) => {
     setBusyId(item.id);
     try {
-      await api.put(`/api/admin/quick-menus/${item.id}`, {
-        label: item.label,
-        label_en: item.label_en || "",
-        icon: item.icon || "Building2",
-        icon_color: item.icon_color || "#0F766E",
-        building_ids: Array.isArray(item.building_ids) ? item.building_ids : [],
-        sort_order: item.sort_order,
-        is_active: !item.is_active,
-      });
+      const res = await api.put<QuickMenuButton>(
+        `/api/admin/quick-menus/${item.id}`,
+        {
+          label: item.label,
+          label_en: item.label_en || "",
+          icon: item.icon || "Building2",
+          icon_color: item.icon_color || "#0F766E",
+          building_ids: Array.isArray(item.building_ids)
+            ? item.building_ids
+            : [],
+          sort_order: item.sort_order,
+          is_active: !item.is_active,
+        }
+      );
+      if (res.data) {
+        onQuickMenusChange?.((prev) =>
+          prev.map((m) => (m.id === item.id ? res.data : m))
+        );
+      }
       showToast(
         "success",
         !item.is_active
@@ -219,8 +251,8 @@ export default function QuickMenuManager({
 
     setBusyId(current.id);
     try {
-      await Promise.all([
-        api.put(`/api/admin/quick-menus/${current.id}`, {
+      const [currentRes, neighborRes] = await Promise.all([
+        api.put<QuickMenuButton>(`/api/admin/quick-menus/${current.id}`, {
           label: current.label,
           label_en: current.label_en || "",
           icon: current.icon || "Building2",
@@ -231,7 +263,7 @@ export default function QuickMenuManager({
           sort_order: nextCurrentOrder,
           is_active: current.is_active,
         }),
-        api.put(`/api/admin/quick-menus/${neighbor.id}`, {
+        api.put<QuickMenuButton>(`/api/admin/quick-menus/${neighbor.id}`, {
           label: neighbor.label,
           label_en: neighbor.label_en || "",
           icon: neighbor.icon || "Building2",
@@ -243,6 +275,13 @@ export default function QuickMenuManager({
           is_active: neighbor.is_active,
         }),
       ]);
+      onQuickMenusChange?.((prev) =>
+        prev.map((m) => {
+          if (m.id === current.id && currentRes.data) return currentRes.data;
+          if (m.id === neighbor.id && neighborRes.data) return neighborRes.data;
+          return m;
+        })
+      );
       await onReload();
     } catch (err) {
       showToast(
@@ -268,6 +307,7 @@ export default function QuickMenuManager({
     setBusyId(item.id);
     try {
       await api.delete(`/api/admin/quick-menus/${item.id}`);
+      onQuickMenusChange?.((prev) => prev.filter((m) => m.id !== item.id));
       showToast("success", `ลบปุ่มลัด "${item.label}" เรียบร้อยแล้ว`);
       await onReload();
     } catch (err) {
@@ -281,22 +321,23 @@ export default function QuickMenuManager({
 
   return (
     <section className="space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto pb-6">
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl bg-white border border-slate-200 p-4 shadow-xs">
-        <div className="space-y-0.5">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl bg-white border border-slate-200 p-4 shadow-xs">
+        <div className="space-y-0.5 min-w-0">
           <h2 className="font-heading text-sm font-bold text-[#0F172A]">
-            ปุ่มลัดด้านบน (Quick Menu)
+            ปุ่มเมนูลัดด้านบน (หน้าแผนที่ผู้ใช้)
           </h2>
-          <p className="text-xs text-slate-600">
-            กำหนดปุ่มหมวดหมู่ด่วนที่แสดงใต้ช่องค้นหาหน้าผู้ใช้ เลือกอาคารที่จะแสดงเมื่อกดปุ่ม
-            และจัดลำดับได้ตามต้องการ (ปุ่ม &ldquo;ตึกทั้งหมด&rdquo; และ &ldquo;จุดบริการ&rdquo; เป็นปุ่มระบบ)
+          <p className="text-xs text-slate-600 leading-relaxed">
+            กำหนดปุ่มเมนูลัดที่แสดงใต้ช่องค้นหาบนหน้าผู้ใช้ เลือกผูกได้หลายตึกต่อ 1 ปุ่ม
+            และจัดลำดับได้ตามต้องการ — ไม่กระทบหมวดหมู่หลักของอาคารในแท็บ &ldquo;รายชื่อตึก&rdquo;
+            (ปุ่ม &ldquo;ตึกทั้งหมด&rdquo; และ &ldquo;จุดบริการ&rdquo; เป็นปุ่มระบบ)
           </p>
         </div>
         <button
           type="button"
           onClick={openCreateModal}
-          className="min-h-[40px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0 shadow-xs"
+          className="w-full sm:w-auto justify-center min-h-[40px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0 shadow-xs"
         >
-          <Plus className="w-4 h-4" />
+          <Plus className="w-4 h-4 shrink-0" />
           <span>เพิ่มปุ่มใหม่</span>
         </button>
       </div>
@@ -331,36 +372,38 @@ export default function QuickMenuManager({
                     : "border-slate-200/70 bg-slate-50/70 opacity-80"
                 }`}
               >
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  {/* Left: Sort controls + Chip Preview + Metadata */}
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <div className="flex flex-col gap-0.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => handleMoveOrder(idx, -1)}
-                        disabled={idx === 0 || isBusy}
-                        title="เลื่อนขึ้น"
-                        aria-label={`เลื่อนปุ่ม ${item.label} ขึ้น`}
-                        className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-35 text-slate-600 flex items-center justify-center cursor-pointer"
-                      >
-                        <ChevronUp className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleMoveOrder(idx, 1)}
-                        disabled={idx === sortedMenus.length - 1 || isBusy}
-                        title="เลื่อนลง"
-                        aria-label={`เลื่อนปุ่ม ${item.label} ลง`}
-                        className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-35 text-slate-600 flex items-center justify-center cursor-pointer"
-                      >
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-3 sm:gap-4">
+                  {/* Desktop: Far-left vertical sort controls */}
+                  <div className="hidden sm:flex flex-col gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleMoveOrder(idx, -1)}
+                      disabled={idx === 0 || isBusy}
+                      title="เลื่อนขึ้น"
+                      aria-label={`เลื่อนปุ่ม ${item.label} ขึ้น`}
+                      className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-35 text-slate-600 flex items-center justify-center cursor-pointer"
+                    >
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleMoveOrder(idx, 1)}
+                      disabled={idx === sortedMenus.length - 1 || isBusy}
+                      title="เลื่อนลง"
+                      aria-label={`เลื่อนปุ่ม ${item.label} ลง`}
+                      className="w-7 h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-35 text-slate-600 flex items-center justify-center cursor-pointer"
+                    >
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
 
-                    <div className="min-w-0 flex-1 space-y-2">
-                      <div className="flex flex-wrap items-center gap-2.5">
+                  {/* Center / Mobile Top + Middle Content */}
+                  <div className="w-full min-w-0 flex-1 space-y-2">
+                    {/* Mobile Top Row (Pill + Count on left, Reorder on right) / Desktop Header Row */}
+                    <div className="flex items-start justify-between gap-2 sm:items-center">
+                      <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
                         {/* Live Public Chip Preview */}
-                        <span className="h-9 px-3.5 rounded-full bg-white border border-slate-200/90 shadow-xs text-[12.5px] font-semibold text-slate-800 inline-flex items-center gap-1.5">
+                        <span className="h-9 px-3.5 rounded-full bg-white border border-slate-200/90 shadow-xs text-[12.5px] font-semibold text-slate-800 inline-flex items-center gap-1.5 whitespace-nowrap shrink-0">
                           <Icon
                             className="w-3.5 h-3.5 shrink-0"
                             style={{ color: item.icon_color || "#0F766E" }}
@@ -368,21 +411,77 @@ export default function QuickMenuManager({
                           <span>{item.label}</span>
                         </span>
 
-                        {item.label_en ? (
-                          <span className="text-xs font-medium text-slate-500">
-                            EN: {item.label_en}
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-slate-400 italic">
-                            EN: แปลอัตโนมัติ
-                          </span>
-                        )}
+                        {/* Desktop inline EN label */}
+                        <span className="hidden sm:inline">
+                          {item.label_en ? (
+                            <span className="text-xs font-medium text-slate-500">
+                              EN: {item.label_en}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-400 italic">
+                              EN: แปลอัตโนมัติ
+                            </span>
+                          )}
+                        </span>
 
-                        <span className="px-2.5 py-0.5 rounded-full bg-teal-50 text-[#0F766E] border border-teal-200/70 text-[11px] font-bold">
+                        <span
+                          className={`px-2.5 py-0.5 rounded-full border text-[11px] font-bold whitespace-nowrap shrink-0 ${
+                            boundBuildings.length > 0
+                              ? "bg-teal-50 text-[#0F766E] border-teal-200/70"
+                              : "bg-slate-100 text-slate-600 border-slate-200"
+                          }`}
+                        >
                           เลือกไว้ {boundBuildings.length} ตึก
                         </span>
+
+                        {item.is_active && boundBuildings.length === 0 && (
+                          <span className="px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
+                            <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
+                            <span>เปิดแสดงอยู่แต่ยังไม่ผูกตึก</span>
+                          </span>
+                        )}
                       </div>
 
+                      {/* Mobile-only top-right compact horizontal sort controls */}
+                      <div className="flex sm:hidden flex-row items-center gap-1 shrink-0 pt-0.5">
+                        <button
+                          type="button"
+                          onClick={() => handleMoveOrder(idx, -1)}
+                          disabled={idx === 0 || isBusy}
+                          title="เลื่อนขึ้น"
+                          aria-label={`เลื่อนปุ่ม ${item.label} ขึ้น`}
+                          className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-35 text-slate-600 flex items-center justify-center cursor-pointer"
+                        >
+                          <ChevronUp className="w-4 h-4" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleMoveOrder(idx, 1)}
+                          disabled={idx === sortedMenus.length - 1 || isBusy}
+                          title="เลื่อนลง"
+                          aria-label={`เลื่อนปุ่ม ${item.label} ลง`}
+                          className="w-8 h-8 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-35 text-slate-600 flex items-center justify-center cursor-pointer"
+                        >
+                          <ChevronDown className="w-4 h-4" />
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Mobile full-width EN label */}
+                    <div className="sm:hidden w-full min-w-0">
+                      {item.label_en ? (
+                        <p className="text-xs font-medium text-slate-500 break-words">
+                          EN: {item.label_en}
+                        </p>
+                      ) : (
+                        <p className="text-[11px] text-slate-400 italic">
+                          EN: แปลอัตโนมัติ
+                        </p>
+                      )}
+                    </div>
+
+                    {/* Full-width selected buildings / empty state helper */}
+                    <div className="w-full min-w-0">
                       {boundBuildings.length > 0 ? (
                         <div className="flex flex-wrap gap-1.5">
                           {boundBuildings.slice(0, 6).map((b) => (
@@ -395,21 +494,26 @@ export default function QuickMenuManager({
                             </span>
                           ))}
                           {boundBuildings.length > 6 && (
-                            <span className="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-500 text-[11px] font-semibold">
+                            <span className="px-2 py-0.5 rounded-lg bg-slate-100 text-slate-500 text-[11px] font-semibold whitespace-nowrap">
                               +{boundBuildings.length - 6} ตึก
                             </span>
                           )}
                         </div>
                       ) : (
-                        <p className="text-[11px] text-amber-700">
-                          ยังไม่ได้เลือกตึก — กด &ldquo;แก้ไข&rdquo; เพื่อเลือกอาคารที่จะให้แสดงเมื่อกดปุ่มนี้
+                        <p className="text-[11px] text-amber-700 leading-relaxed inline-flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
+                          <span>
+                            {item.is_active
+                              ? "ยังไม่ได้ผูกตึกแต่ปุ่มยังเปิดแสดงอยู่ — กด \"แก้ไข\" เพื่อเลือกตึก หรือกด \"แสดงอยู่\" เพื่อซ่อนปุ่มชั่วคราว"
+                              : "ยังไม่ได้เลือกตึก — กด \"แก้ไข\" เพื่อเลือกอาคารที่จะให้แสดงเมื่อกดปุ่มนี้"}
+                          </span>
                         </p>
                       )}
                     </div>
                   </div>
 
-                  {/* Right: Active toggle + Edit + Delete */}
-                  <div className="flex items-center gap-2 shrink-0">
+                  {/* Mobile Bottom Action Bar / Desktop Right Actions */}
+                  <div className="grid grid-cols-3 sm:flex sm:items-center gap-2 pt-3 border-t border-slate-100 sm:pt-0 sm:border-t-0 sm:shrink-0">
                     <button
                       type="button"
                       onClick={() => handleToggleActive(item)}
@@ -419,29 +523,29 @@ export default function QuickMenuManager({
                           ? `ปิดแสดงปุ่ม ${item.label}`
                           : `เปิดแสดงปุ่ม ${item.label}`
                       }
-                      className={`h-9 px-3 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                      className={`h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
                         item.is_active
                           ? "bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100"
                           : "bg-slate-100 border-slate-200 text-slate-500 hover:bg-slate-200"
                       }`}
                     >
                       {isBusy ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
                       ) : item.is_active ? (
-                        <Eye className="w-3.5 h-3.5" />
+                        <Eye className="w-3.5 h-3.5 shrink-0" />
                       ) : (
-                        <EyeOff className="w-3.5 h-3.5" />
+                        <EyeOff className="w-3.5 h-3.5 shrink-0" />
                       )}
-                      <span>{item.is_active ? "แสดงอยู่" : "ซ่อนไว้"}</span>
+                      <span>{item.is_active ? "แสดงอยู่" : "ซ่อนอยู่"}</span>
                     </button>
 
                     <button
                       type="button"
                       onClick={() => openEditModal(item)}
                       disabled={isBusy}
-                      className="h-9 px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-9 px-2.5 sm:px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                     >
-                      <Pencil className="w-3.5 h-3.5" />
+                      <Pencil className="w-3.5 h-3.5 shrink-0" />
                       <span>แก้ไข</span>
                     </button>
 
@@ -449,9 +553,9 @@ export default function QuickMenuManager({
                       type="button"
                       onClick={() => handleDelete(item)}
                       disabled={isBusy}
-                      className="h-9 px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[#BE123C] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      className="h-9 px-2.5 sm:px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-[#BE123C] text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
                       <span>ลบ</span>
                     </button>
                   </div>
@@ -465,14 +569,14 @@ export default function QuickMenuManager({
       {/* ==================== ADD / EDIT QUICK MENU MODAL ==================== */}
       {modal && (
         <div
-          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          className="fixed inset-0 z-[800] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label={
             modal.id === null ? "เพิ่มปุ่มเมนูลัดใหม่" : "แก้ไขปุ่มเมนูลัด"
           }
         >
-          <div className="w-full max-w-2xl max-h-[92vh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+          <div className="w-full max-w-2xl max-h-[90dvh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
             {/* Modal Header */}
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/80 shrink-0">
               <div className="min-w-0">
@@ -482,13 +586,13 @@ export default function QuickMenuManager({
                     : "แก้ไขปุ่มเมนูลัด"}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  ตั้งชื่อปุ่ม เลือกไอคอน/สี และเลือกอาคารที่จะให้แสดงบนหน้าผู้ใช้
+                  ตั้งชื่อปุ่ม เลือกไอคอน/สี และเลือกอาคารที่จะให้แสดงบนหน้าผู้ใช้ (แยกจากหมวดหมู่หลักของอาคารในแท็บรายชื่อตึก)
                 </p>
               </div>
               <button
                 type="button"
                 onClick={() => setModal(null)}
-                className="w-9 h-9 rounded-xl hover:bg-slate-200/70 text-slate-500 flex items-center justify-center cursor-pointer"
+                className="w-9 h-9 rounded-xl hover:bg-slate-200/70 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer"
                 aria-label="ปิดหน้าต่าง"
               >
                 <X className="w-4 h-4" />
@@ -499,7 +603,7 @@ export default function QuickMenuManager({
               onSubmit={handleSubmit}
               className="flex-1 min-h-0 flex flex-col overflow-hidden"
             >
-              <div className="flex-1 overflow-y-auto p-5 space-y-5">
+              <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-5">
                 {/* Live Preview */}
                 <div className="rounded-xl bg-slate-50 border border-slate-200 px-4 py-3 flex items-center justify-between gap-3">
                   <span className="text-xs font-bold text-slate-600">
@@ -555,7 +659,7 @@ export default function QuickMenuManager({
                 {/* Icon Picker */}
                 <div className="space-y-2">
                   <label className="block text-xs font-bold text-slate-700">
-                    เลือกไอคอน (lucide-react)
+                    เลือกไอคอน
                   </label>
                   <div className="grid grid-cols-3 sm:grid-cols-5 gap-2">
                     {QUICK_MENU_ICON_OPTIONS.map((opt) => {
@@ -622,21 +726,52 @@ export default function QuickMenuManager({
                         </button>
                       );
                     })}
-                    <label className="h-8 px-2.5 rounded-lg border border-slate-200 bg-white inline-flex items-center gap-1.5 text-xs font-semibold text-slate-600 cursor-pointer">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <label
+                        aria-label="เลือกสีไอคอนแบบกำหนดเอง"
+                        className="relative w-10 h-10 shrink-0 rounded-xl border border-slate-300 shadow-sm cursor-pointer overflow-hidden"
+                        style={{
+                          backgroundColor: /^#[0-9A-Fa-f]{6}$/.test(
+                            modal.icon_color
+                          )
+                            ? modal.icon_color
+                            : "#0F766E",
+                        }}
+                      >
+                        <input
+                          type="color"
+                          value={
+                            /^#[0-9A-Fa-f]{6}$/.test(modal.icon_color)
+                              ? modal.icon_color
+                              : "#0F766E"
+                          }
+                          onChange={(e) =>
+                            setModal((prev) =>
+                              prev
+                                ? {
+                                    ...prev,
+                                    icon_color: e.target.value.toUpperCase(),
+                                  }
+                                : prev
+                            )
+                          }
+                          className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                        />
+                      </label>
                       <input
-                        type="color"
+                        type="text"
                         value={modal.icon_color}
                         onChange={(e) =>
                           setModal((prev) =>
                             prev ? { ...prev, icon_color: e.target.value } : prev
                           )
                         }
-                        className="w-5 h-5 rounded border-0 cursor-pointer bg-transparent"
+                        maxLength={7}
+                        placeholder="#0F766E"
+                        aria-label="รหัสสีไอคอน"
+                        className="min-w-0 flex-1 w-24 h-10 px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-mono uppercase tabular-nums text-slate-700 focus:outline-none focus:border-[#0F766E]"
                       />
-                      <span className="uppercase tabular-nums text-[11px]">
-                        {modal.icon_color}
-                      </span>
-                    </label>
+                    </div>
                   </div>
                 </div>
 
@@ -662,8 +797,8 @@ export default function QuickMenuManager({
                     )}
                   </div>
 
-                  {/* Selected Building Pills */}
-                  {modal.building_ids.length > 0 && (
+                  {/* Selected Building Pills or Empty-Selection Notice */}
+                  {modal.building_ids.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5 p-2.5 rounded-xl bg-teal-50/70 border border-teal-200/80">
                       {modal.building_ids.map((id) => {
                         const b = buildingById.get(id);
@@ -686,6 +821,16 @@ export default function QuickMenuManager({
                           </span>
                         );
                       })}
+                    </div>
+                  ) : (
+                    <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-[11px] text-amber-800 leading-relaxed">
+                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
+                      <span>
+                        หากบันทึกแบบ <strong>0 ตึก</strong> เมื่อผู้ใช้กดปุ่มนี้จะไม่แสดงรายการตึก
+                        — แนะนำให้เลือกอย่างน้อย 1 ตึก หรือปิดสวิตช์{" "}
+                        <strong>&ldquo;เปิดแสดงปุ่มนี้บนหน้าผู้ใช้&rdquo;</strong>{" "}
+                        ด้านล่างเพื่อซ่อนปุ่มชั่วคราว (การนำตึกออกจากปุ่มนี้จะไม่เปลี่ยนหมวดหมู่หลักของตึก)
+                      </span>
                     </div>
                   )}
 
@@ -764,7 +909,7 @@ export default function QuickMenuManager({
               </div>
 
               {/* Modal Footer */}
-              <div className="px-5 py-3.5 border-t border-slate-200 bg-slate-50/80 flex items-center justify-end gap-2 shrink-0">
+              <div className="px-5 pt-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))] border-t border-slate-200 bg-slate-50/80 flex items-center justify-end gap-2 shrink-0">
                 <button
                   type="button"
                   onClick={() => setModal(null)}

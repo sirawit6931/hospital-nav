@@ -2,8 +2,10 @@ import { calculateBearing, calculateDistanceMeters } from "../lib/hospital";
 import {
   computeCumulativeDistances,
   projectPointOntoPolyline,
+  projectPointOntoPolylineWithContinuity,
   samplePointAndBearingAtDistance,
   shortestAngleDeltaDeg,
+  type RouteEdgeInterval,
 } from "../lib/navigation";
 
 // =============================================================================
@@ -49,8 +51,15 @@ export function isWithinHospitalBounds(lat: number, lng: number): boolean {
 /** Show gentle manual-start helper chip if starting navigation above this accuracy. */
 export const START_GUARD_ACCURACY_M = 25;
 
-/** Maximum GPS accuracy allowed to evaluate Auto-Reroute (never reroute on noisy >30m signals). */
-export const REROUTE_MAX_ACCURACY_M = 30;
+/** Maximum GPS accuracy allowed to evaluate Auto-Reroute (never reroute on noisy >25m signals). */
+export const REROUTE_MAX_ACCURACY_M = 25;
+
+/** Good-GPS (<= 15m) OFF_PATH cross-track distance threshold for Auto-Reroute (meters). */
+export const REROUTE_GOOD_DIST_M = 14;
+
+/** Moderate-GPS (15-25m) minimum OFF_PATH distance threshold: Math.max(18, accuracy * 0.85). */
+export const REROUTE_MODERATE_MIN_DIST_M = 18;
+export const REROUTE_MODERATE_ACC_FACTOR = 0.85;
 
 /** Distance off the active route polyline required for immediate Auto-Reroute once OFF_PATH. */
 export const REROUTE_DISTANCE_M = 16;
@@ -64,8 +73,17 @@ export const REROUTE_CONFIRM_DURATION_MS = 4500;
 /** Minimum cooldown (ms) between consecutive Auto-Reroutes. */
 export const REROUTE_COOLDOWN_MS = 8000;
 
-/** Anti-teleport maximum plausible pedestrian speed (m/s). */
-export const MAX_WALKING_SPEED_MPS = 9;
+/** Anti-teleport maximum plausible pedestrian speed during normal tracking (m/s). */
+export const MAX_WALKING_SPEED_MPS = 4.5;
+
+/** Relaxed pedestrian speed ceiling after screen wake or signal gap > 6s (m/s). */
+export const MAX_WAKE_WALKING_SPEED_MPS = 6.0;
+
+/** Gap duration (s) above which the relaxed wake speed ceiling applies. */
+export const WAKE_SPEED_GAP_SEC = 6;
+
+/** Maximum age (ms) of a GPS reading accepted during active navigation before rejecting as stale. */
+export const MAX_GPS_READING_AGE_MS = 8000;
 
 /** Sudden jump distance (meters) above which the anti-teleport speed gate applies. */
 export const TELEPORT_DISTANCE_M = 25;
@@ -170,10 +188,18 @@ export const FORWARD_WALK_MAX_SPEED_MPS = 2.2;
 /** Covered-walkway poor-tier partial forward acceptance thresholds. */
 export const COVERED_WALKWAY_MIN_ACC_M = 35;
 export const COVERED_WALKWAY_MAX_ACC_M = 55;
+/** Relaxed poor-tier accuracy ceiling when route metadata confirms covered/indoor-passthrough segment. */
+export const COVERED_INTERVAL_MAX_ACC_M = 65;
 export const COVERED_WALKWAY_MIN_DELTA_M = 1.5;
 export const COVERED_WALKWAY_MAX_DELTA_M = 7.0;
 export const COVERED_WALKWAY_ALPHA = 0.25;
 export const COVERED_WALKWAY_MAX_STEP_M = 1.6;
+
+/** Continuity-aware map-matching local search window bounds (meters). */
+export const CONTINUITY_SEARCH_BACK_M = 18;
+export const CONTINUITY_SEARCH_FORWARD_MIN_M = 25;
+export const CONTINUITY_SEARCH_FORWARD_MAX_M = 60;
+export const CONTINUITY_SEARCH_SPEED_FACTOR = 3.5;
 
 /** Bounded velocity lead compensation while walking steadily forward. */
 export const VELOCITY_LEAD_MIN_SPEED_MPS = 0.5;
@@ -202,6 +228,9 @@ export const PDR_STEP_LENGTH_M = 0.65;
 /** Hard cap on unverified cumulative PDR advance without a fresh plausible GPS update (meters). */
 export const PDR_MAX_UNVERIFIED_ADVANCE_M = 15.0;
 
+/** Slightly expanded PDR unverified budget when route metadata confirms covered/indoor passthrough (meters). */
+export const PDR_MAX_UNVERIFIED_ADVANCE_COVERED_M = 18.0;
+
 /** Sharp turn angle threshold (deg) that PDR must never step past blindly. */
 export const PDR_TURN_ANGLE_DEG = 35;
 
@@ -217,6 +246,36 @@ export const PDR_HEADING_GATE_ANGLE_DEG = 65;
 /** Consecutive misaligned steps required before pausing 1D PDR forward advancement. */
 export const PDR_HEADING_GATE_CONSECUTIVE_STEPS = 2;
 
+/** Accuracy ceiling (meters) required to fully reset unverified PDR distance budget. */
+export const PDR_RESET_TRUSTED_ACC_M = 20;
+
+/** Accuracy ceiling (meters) for proportional PDR budget decay (no reset above this). */
+export const PDR_DECAY_MAX_ACC_M = 30;
+
+// =============================================================================
+// Strict Arrival Detection & Latching Constants
+// =============================================================================
+
+/** Strict OFF_PATH arrival radius (meters) measured to the red destination pin. */
+export const ARRIVAL_DISTANCE_M = 5;
+
+/** Never trigger locked arrival while remaining distance along the route exceeds this (back-wall guard). */
+export const ARRIVAL_BACKWALL_GUARD_M = 15;
+
+/** Normal GPS (<= 40m) locked arrival thresholds: requires BOTH route progress and proximity. */
+export const ARRIVAL_LOCKED_REMAINING_M = 8;
+export const ARRIVAL_LOCKED_EUCLIDEAN_M = 12;
+
+/** Weak canopy GPS (> 40m) locked arrival thresholds: tighter route progress, relaxed euclidean radius. */
+export const ARRIVAL_CANOPY_REMAINING_M = 6;
+export const ARRIVAL_CANOPY_EUCLIDEAN_M = 15;
+
+/** Consecutive confirming GPS samples required before latching arrival. */
+export const ARRIVAL_CONFIRM_COUNT = 2;
+
+/** Maximum GPS accuracy (meters) allowed to confirm arrival while OFF_PATH. */
+export const ARRIVAL_OFF_PATH_MAX_ACC_M = GOOD_ACCURACY_M;
+
 export type GpsSignalTier = "good" | "medium" | "weak";
 
 export type RouteLockState = "OFF_PATH" | "ON_PATH_LOCKED";
@@ -226,6 +285,7 @@ export type GpsFilterStatusReason =
   | "cold_start_temporary"
   | "cold_start_rejected"
   | "weak_held"
+  | "stale_timestamp"
   | "anti_teleport_ignored"
   | "invalid_coords"
   | "mock_bypass";
@@ -242,10 +302,16 @@ export interface GpsFilterProcessOptions {
   isNavigating?: boolean;
   /** When true, bypasses all snapping so Mock GPS markers stay at exact clicked coordinates. */
   isMockGps?: boolean;
+  /** Optional wall-clock reference (epoch ms) for deterministic stale-timestamp rejection. */
+  nowMs?: number;
   /** Optional nearby Admin walkway edge polylines for non-navigating OFF_PATH gentle snapping. */
   nearbyWalkwaySegments?: [number, number][][] | null;
   /** Optional live smoothed compass heading (0-360 deg true North) for heading-gated 1D PDR. */
   compassHeadingDeg?: number | null;
+  /** Optional exact red destination pin coordinates [lat, lng] (defaults to final route vertex). */
+  destinationCoords?: [number, number] | null;
+  /** Optional route edge metadata intervals (covered walkways / indoor passthrough segments). */
+  routeIntervals?: RouteEdgeInterval[] | null;
 }
 
 export interface GpsFilterResult {
@@ -279,6 +345,10 @@ export interface GpsFilterResult {
   shouldReroute: boolean;
   /** True when 1D PDR is currently paused because user is facing > 65 deg off the active route segment. */
   pdrGatedByHeading: boolean;
+  /** Latched arrival flag for the active navigation session (never reverts to false on GPS drift). */
+  hasArrived: boolean;
+  /** Distance (meters) to the red destination pin (capped to <= ARRIVAL_DISTANCE_M once latched). */
+  distanceToDestinationMeters: number | null;
   jumpMeters: number;
   timestamp: number;
 }
@@ -294,6 +364,8 @@ export interface PdrStepResult {
   cappedByTurn: boolean;
   cappedByMaxDistance: boolean;
   gatedByHeading: boolean;
+  hasArrived: boolean;
+  distanceToDestinationMeters: number | null;
 }
 
 export interface HospitalGpsFilter {
@@ -315,6 +387,11 @@ export interface HospitalGpsFilter {
   };
   /** Resets EMA, anti-teleport, route-lock progress, and hysteresis state. */
   reset: (seedCoord?: [number, number] | null) => void;
+  /** Smoothly releases a QR starting-point anchor without wiping ON_PATH_LOCKED, currentS, or PDR progress. */
+  releaseQrAnchorWithBlend: (
+    reading: GpsReadingInput,
+    options?: GpsFilterProcessOptions
+  ) => GpsFilterResult;
   /** Clears route-specific lock, progress s, & reroute hysteresis when a new route is loaded. */
   notifyRouteChanged: () => void;
   /** Clears reroute & unlock counters during stale GPS roof silence WITHOUT losing ON_PATH_LOCKED or s. */
@@ -338,6 +415,10 @@ export interface HospitalGpsFilter {
   getLastCoords: () => [number, number] | null;
   /** Returns the current route-lock state. */
   getRouteLockState: () => RouteLockState;
+  /** Returns whether arrival has been latched for the current navigation session. */
+  isArrived: () => boolean;
+  /** Explicitly clears the arrival latch (also cleared on reset / notifyRouteChanged). */
+  clearArrival: () => void;
 }
 
 export function classifyGpsTier(accuracyMeters: number): GpsSignalTier {
@@ -346,26 +427,52 @@ export function classifyGpsTier(accuracyMeters: number): GpsSignalTier {
   return "weak";
 }
 
+/**
+ * Computes accuracy-scaled OFF_PATH cross-track distance threshold (meters) for Auto-Reroute:
+ * - accuracy <= 15m: > 14m
+ * - 15m < accuracy <= 25m: > Math.max(18, accuracy * 0.85)
+ * - accuracy > 25m: Infinity (auto-reroute suppressed)
+ */
+export function getOffPathRerouteThresholdM(accuracyMeters: number): number {
+  if (!Number.isFinite(accuracyMeters) || accuracyMeters > REROUTE_MAX_ACCURACY_M) {
+    return Infinity;
+  }
+  if (accuracyMeters <= GOOD_ACCURACY_M) {
+    return REROUTE_GOOD_DIST_M;
+  }
+  return Math.max(
+    REROUTE_MODERATE_MIN_DIST_M,
+    accuracyMeters * REROUTE_MODERATE_ACC_FACTOR
+  );
+}
+
 function computeDynamicEmaAlpha(
   tier: GpsSignalTier,
   accuracy: number,
-  jumpMeters: number
+  jumpMeters: number,
+  dtSec = 1.0
 ): number {
+  const safeDt =
+    typeof dtSec === "number" && Number.isFinite(dtSec)
+      ? Math.max(0.1, Math.min(10, dtSec))
+      : 1.0;
+
   if (tier === "good") {
     const clampedAcc = Math.max(5, Math.min(GOOD_ACCURACY_M, accuracy));
     const ratio = (clampedAcc - 5) / (GOOD_ACCURACY_M - 5);
-    const baseAlpha = 0.75 - ratio * 0.15;
+    let tauSec = 0.72 + ratio * 0.37; // ~0.72s (5m) -> ~1.09s (15m)
     if (jumpMeters < 1.2 && accuracy > 8) {
-      return Math.min(baseAlpha, 0.35);
+      tauSec = Math.max(tauSec, 2.3);
     }
-    return baseAlpha;
+    return 1 - Math.exp(-safeDt / tauSec);
   }
 
   if (tier === "medium") {
     const clampedAcc = Math.max(GOOD_ACCURACY_M, Math.min(MEDIUM_ACCURACY_M, accuracy));
     const ratio =
       (clampedAcc - GOOD_ACCURACY_M) / (MEDIUM_ACCURACY_M - GOOD_ACCURACY_M);
-    return 0.35 - ratio * 0.15;
+    const tauSec = 2.32 + ratio * 2.16; // ~2.32s (15m) -> ~4.48s (40m)
+    return 1 - Math.exp(-safeDt / tauSec);
   }
 
   return 0;
@@ -444,6 +551,25 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   let cachedRouteRef: [number, number][] | null = null;
   let cachedRouteCum: number[] = [];
   let cachedTurnDistancesM: number[] = [];
+  let cachedRouteIntervals: RouteEdgeInterval[] = [];
+
+  const getActiveIntervalFlags = (
+    s: number | null
+  ): { isCovered: boolean; isIndoorPassthrough: boolean } => {
+    if (s === null || !Number.isFinite(s) || cachedRouteIntervals.length === 0) {
+      return { isCovered: false, isIndoorPassthrough: false };
+    }
+    let isCovered = false;
+    let isIndoorPassthrough = false;
+    for (let i = 0; i < cachedRouteIntervals.length; i++) {
+      const iv = cachedRouteIntervals[i];
+      if (s >= iv.startS - 5 && s <= iv.endS + 5) {
+        if (iv.isCovered) isCovered = true;
+        if (iv.isIndoorPassthrough) isIndoorPassthrough = true;
+      }
+    }
+    return { isCovered, isIndoorPassthrough };
+  };
 
   // Assisted 1D PDR fusion state (strictly assistive; 0 when no PDR steps applied)
   let pdrUnverifiedAdvanceM = 0;
@@ -457,6 +583,167 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   let offRouteCount = 0;
   let offRouteSinceMs: number | null = null;
   let lastRerouteAtMs = 0;
+
+  // Latched arrival state (requires route progress + proximity + 2 confirming samples; never reverts on drift)
+  let arrivedLatched = false;
+  let arrivedDistanceM: number | null = null;
+  let arrivalConfirmCount = 0;
+  let cachedDestinationCoords: [number, number] | null = null;
+
+  const resolveDestinationPin = (
+    routePath: [number, number][] | null,
+    explicitDest?: [number, number] | null
+  ): [number, number] | null => {
+    if (
+      explicitDest &&
+      Number.isFinite(explicitDest[0]) &&
+      Number.isFinite(explicitDest[1])
+    ) {
+      cachedDestinationCoords = [explicitDest[0], explicitDest[1]];
+      return cachedDestinationCoords;
+    }
+    if (cachedDestinationCoords) {
+      return cachedDestinationCoords;
+    }
+    if (routePath && routePath.length >= 2) {
+      return routePath[routePath.length - 1];
+    }
+    return null;
+  };
+
+  const evaluateLockedArrival = (
+    isNavigating: boolean,
+    displayPoint: [number, number],
+    remainingAlongRouteM: number,
+    destPin: [number, number] | null,
+    accuracy = GOOD_ACCURACY_M,
+    isPdrOnly = false
+  ): { hasArrived: boolean; distanceToDestinationMeters: number | null } => {
+    if (!destPin) {
+      return {
+        hasArrived: isNavigating ? arrivedLatched : false,
+        distanceToDestinationMeters: isNavigating ? arrivedDistanceM : null,
+      };
+    }
+    const safeRemainingM = Math.max(0, remainingAlongRouteM);
+    const euclideanM = calculateDistanceMeters(
+      displayPoint[0],
+      displayPoint[1],
+      destPin[0],
+      destPin[1]
+    );
+    const reportedDistM =
+      safeRemainingM > ARRIVAL_BACKWALL_GUARD_M
+        ? Math.max(safeRemainingM, euclideanM)
+        : Math.min(safeRemainingM, euclideanM);
+
+    if (!isNavigating) {
+      return { hasArrived: false, distanceToDestinationMeters: reportedDistM };
+    }
+    if (arrivedLatched) {
+      return {
+        hasArrived: true,
+        distanceToDestinationMeters:
+          arrivedDistanceM !== null
+            ? arrivedDistanceM
+            : Math.min(ARRIVAL_LOCKED_REMAINING_M, reportedDistM),
+      };
+    }
+    // Unverified PDR-only steps must never trigger or confirm arrival on their own
+    if (isPdrOnly) {
+      return { hasArrived: false, distanceToDestinationMeters: reportedDistM };
+    }
+    // Back-of-building wall guard: never trigger arrival while > 15m of route remains
+    if (safeRemainingM > ARRIVAL_BACKWALL_GUARD_M) {
+      arrivalConfirmCount = 0;
+      return { hasArrived: false, distanceToDestinationMeters: reportedDistM };
+    }
+
+    const isWeakCanopy = accuracy > MEDIUM_ACCURACY_M;
+    const qualifies = isWeakCanopy
+      ? safeRemainingM <= ARRIVAL_CANOPY_REMAINING_M &&
+        euclideanM <= ARRIVAL_CANOPY_EUCLIDEAN_M
+      : safeRemainingM <= ARRIVAL_LOCKED_REMAINING_M &&
+        euclideanM <= ARRIVAL_LOCKED_EUCLIDEAN_M;
+
+    if (qualifies) {
+      arrivalConfirmCount += 1;
+      if (arrivalConfirmCount >= ARRIVAL_CONFIRM_COUNT) {
+        arrivedLatched = true;
+        arrivedDistanceM = Math.min(
+          isWeakCanopy ? ARRIVAL_CANOPY_REMAINING_M : ARRIVAL_LOCKED_REMAINING_M,
+          Math.max(0, Math.min(safeRemainingM, euclideanM))
+        );
+        clearRerouteHysteresis();
+        clearUnlockStreak();
+        return {
+          hasArrived: true,
+          distanceToDestinationMeters: arrivedDistanceM,
+        };
+      }
+      return { hasArrived: false, distanceToDestinationMeters: reportedDistM };
+    }
+
+    arrivalConfirmCount = 0;
+    return { hasArrived: false, distanceToDestinationMeters: reportedDistM };
+  };
+
+  const evaluateOffPathArrival = (
+    isNavigating: boolean,
+    coord: [number, number],
+    accuracy: number,
+    destPin: [number, number] | null,
+    eligibleForTrigger: boolean,
+    immediateConfirm = false
+  ): { hasArrived: boolean; distanceToDestinationMeters: number | null } => {
+    if (!destPin) {
+      return {
+        hasArrived: isNavigating ? arrivedLatched : false,
+        distanceToDestinationMeters: isNavigating ? arrivedDistanceM : null,
+      };
+    }
+    const distM = calculateDistanceMeters(
+      coord[0],
+      coord[1],
+      destPin[0],
+      destPin[1]
+    );
+    if (!isNavigating) {
+      return { hasArrived: false, distanceToDestinationMeters: distM };
+    }
+    if (arrivedLatched) {
+      return {
+        hasArrived: true,
+        distanceToDestinationMeters:
+          arrivedDistanceM !== null
+            ? arrivedDistanceM
+            : Math.min(ARRIVAL_DISTANCE_M, distM),
+      };
+    }
+    if (
+      eligibleForTrigger &&
+      distM <= ARRIVAL_DISTANCE_M &&
+      accuracy <= ARRIVAL_OFF_PATH_MAX_ACC_M
+    ) {
+      arrivalConfirmCount = immediateConfirm
+        ? ARRIVAL_CONFIRM_COUNT
+        : arrivalConfirmCount + 1;
+      if (arrivalConfirmCount >= ARRIVAL_CONFIRM_COUNT) {
+        arrivedLatched = true;
+        arrivedDistanceM = Math.min(ARRIVAL_DISTANCE_M, Math.max(0, distM));
+        clearRerouteHysteresis();
+        return {
+          hasArrived: true,
+          distanceToDestinationMeters: arrivedDistanceM,
+        };
+      }
+      return { hasArrived: false, distanceToDestinationMeters: distM };
+    }
+    if (eligibleForTrigger) {
+      arrivalConfirmCount = 0;
+    }
+    return { hasArrived: false, distanceToDestinationMeters: distM };
+  };
 
   const getRouteCum = (routePath: [number, number][]): number[] => {
     if (cachedRouteRef === routePath && cachedRouteCum.length === routePath.length) {
@@ -517,6 +804,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     lastPdrStepAtMs = 0;
     pdrMisalignedSteps = 0;
     pdrGatedByHeading = false;
+    arrivedLatched = false;
+    arrivedDistanceM = null;
+    arrivalConfirmCount = 0;
+    cachedDestinationCoords = null;
   };
 
   const reset = (seedCoord?: [number, number] | null) => {
@@ -547,6 +838,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     cachedRouteRef = null;
     cachedRouteCum = [];
     cachedTurnDistancesM = [];
+    cachedRouteIntervals = [];
   };
 
   const markSignalStale = () => {
@@ -554,6 +846,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     clearUnlockStreak();
     relockConfirmCount = 0;
     backwardConfidentCount = 0;
+    arrivalConfirmCount = 0;
     estimatedSpeedMps = 0;
     steadyForwardCount = 0;
   };
@@ -571,6 +864,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
   };
 
   const getRouteLockState = (): RouteLockState => routeLockState;
+
+  const isArrived = (): boolean => arrivedLatched;
+
+  const clearArrival = () => {
+    arrivedLatched = false;
+    arrivedDistanceM = null;
+    arrivalConfirmCount = 0;
+  };
 
   const getPdrDiagnostics = () => ({
     unverifiedAdvanceM: pdrUnverifiedAdvanceM,
@@ -637,6 +938,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             cappedByTurn: false,
             cappedByMaxDistance: false,
             gatedByHeading: true,
+            hasArrived: arrivedLatched,
+            distanceToDestinationMeters: arrivedDistanceM,
           };
         }
       } else {
@@ -662,9 +965,15 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       }
     }
 
+    const activeFlags = getActiveIntervalFlags(currentS);
+    const effectivePdrBudgetM =
+      activeFlags.isCovered || activeFlags.isIndoorPassthrough
+        ? PDR_MAX_UNVERIFIED_ADVANCE_COVERED_M
+        : PDR_MAX_UNVERIFIED_ADVANCE_M;
+
     const remainingBudgetM = Math.max(
       0,
-      PDR_MAX_UNVERIFIED_ADVANCE_M - pdrUnverifiedAdvanceM
+      effectivePdrBudgetM - pdrUnverifiedAdvanceM
     );
     const requestedStep = Math.max(
       0,
@@ -713,6 +1022,15 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     }
 
     const pose = samplePointAndBearingAtDistance(cachedRouteRef, cum, currentS);
+    const destPin = resolveDestinationPin(cachedRouteRef, null);
+    const arrivalEval = evaluateLockedArrival(
+      true,
+      pose.point,
+      Math.max(0, totalLen - currentS),
+      destPin,
+      GOOD_ACCURACY_M,
+      true
+    );
     return {
       accepted: effectiveStep > 0.001,
       lockedProgressS: currentS,
@@ -724,6 +1042,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       cappedByTurn,
       cappedByMaxDistance,
       gatedByHeading: false,
+      hasArrived: arrivalEval.hasArrived,
+      distanceToDestinationMeters: arrivalEval.distanceToDestinationMeters,
     };
   };
 
@@ -771,7 +1091,20 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     }
 
     const cum = getRouteCum(routePath);
-    const proj = projectPointOntoPolyline(coord, routePath, cum);
+    // Bias initial projection near s ≈ 0 so U-shaped routes never falsely lock near the destination end;
+    // fall back to global projection if user is genuinely starting mid-route on a later segment.
+    const nearStartProj = projectPointOntoPolylineWithContinuity(
+      coord,
+      routePath,
+      cum,
+      { biasNearStart: true, searchWindowForwardM: 35 }
+    );
+    const globalProj = projectPointOntoPolyline(coord, routePath, cum);
+    const proj =
+      nearStartProj.distanceFromRouteMeters <= ROUTE_LOCK_ON_DIST_M ||
+      nearStartProj.distanceFromRouteMeters <= globalProj.distanceFromRouteMeters + 6
+        ? nearStartProj
+        : globalProj;
     hasEvaluatedRouteStart = true;
 
     // Navigation start exception: confident open-sky fix > 14m from route starts OFF_PATH
@@ -869,6 +1202,12 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     const hasRoute = Boolean(routePath && routePath.length >= 2);
     const isNavigating = Boolean(options?.isNavigating);
     const isMockGps = Boolean(options?.isMockGps);
+    const destPin = resolveDestinationPin(routePath, options?.destinationCoords);
+    if (options?.routeIntervals !== undefined) {
+      cachedRouteIntervals = Array.isArray(options.routeIntervals)
+        ? options.routeIntervals
+        : [];
+    }
     if (options?.compassHeadingDeg !== undefined) {
       lastKnownCompassHeadingDeg =
         typeof options.compassHeadingDeg === "number" &&
@@ -902,6 +1241,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         distanceFromRouteMeters: 0,
         shouldReroute: false,
         pdrGatedByHeading,
+        hasArrived: isNavigating ? arrivedLatched : false,
+        distanceToDestinationMeters: isNavigating ? arrivedDistanceM : null,
         jumpMeters: 0,
         timestamp: now,
       };
@@ -923,6 +1264,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         projS = proj.alongDistanceMeters;
         totalLen = proj.totalLengthMeters;
       }
+      const mockArrival = evaluateOffPathArrival(
+        isNavigating,
+        incomingCoord,
+        0,
+        destPin,
+        true,
+        true
+      );
       return {
         accepted: true,
         reason: "mock_bypass",
@@ -945,6 +1294,73 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         distanceFromRouteMeters: distFromRoute,
         shouldReroute: false,
         pdrGatedByHeading: false,
+        hasArrived: mockArrival.hasArrived,
+        distanceToDestinationMeters: mockArrival.distanceToDestinationMeters,
+        jumpMeters: 0,
+        timestamp: now,
+      };
+    }
+
+    // 0.5. Stale / Out-of-Order Timestamp Gate (never blocks Mock GPS above)
+    const isOutOfOrderTimestamp =
+      lastAcceptedTimestamp > 0 && now <= lastAcceptedTimestamp;
+    const isStaleDuringNav =
+      isNavigating &&
+      typeof options?.nowMs === "number" &&
+      Number.isFinite(options.nowMs) &&
+      options.nowMs - now > MAX_GPS_READING_AGE_MS;
+
+    if (isOutOfOrderTimestamp || isStaleDuringNav) {
+      const heldRaw = smoothedCoords ?? incomingCoord;
+      let heldDisplay: [number, number] = heldRaw;
+      let heldBearing: number | null = null;
+      let heldTotalLen = 0;
+      let heldClosest: [number, number] | null = null;
+      if (hasRoute && routePath) {
+        const cum = getRouteCum(routePath);
+        heldTotalLen = cum[cum.length - 1] || 0;
+        if (routeLockState === "ON_PATH_LOCKED" && currentS !== null) {
+          const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
+          heldDisplay = pose.point;
+          heldBearing = pose.bearingDeg;
+          heldClosest = pose.point;
+        }
+      }
+      const heldDistToDest =
+        arrivedLatched && arrivedDistanceM !== null
+          ? arrivedDistanceM
+          : destPin
+            ? calculateDistanceMeters(
+                heldDisplay[0],
+                heldDisplay[1],
+                destPin[0],
+                destPin[1]
+              )
+            : null;
+      return {
+        accepted: false,
+        reason: "stale_timestamp",
+        tier,
+        accuracy,
+        rawCoords: heldRaw,
+        displayCoords: heldDisplay,
+        isHeld: true,
+        isTeleportRejected: false,
+        isColdStartTemporary: isColdStartTemp,
+        isSnappedToRoute: routeLockState === "ON_PATH_LOCKED",
+        routeLockState,
+        lockedProgressS: currentS,
+        projectedS: currentS,
+        totalRouteLengthM: heldTotalLen,
+        segmentBearingDeg: heldBearing,
+        isStationary: true,
+        estimatedSpeedMps: 0,
+        closestPointOnRoute: heldClosest,
+        distanceFromRouteMeters: 0,
+        shouldReroute: false,
+        pdrGatedByHeading,
+        hasArrived: isNavigating ? arrivedLatched : false,
+        distanceToDestinationMeters: heldDistToDest,
         jumpMeters: 0,
         timestamp: now,
       };
@@ -975,6 +1391,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           distanceFromRouteMeters: 0,
           shouldReroute: false,
           pdrGatedByHeading: false,
+          hasArrived: false,
+          distanceToDestinationMeters: null,
           jumpMeters: 0,
           timestamp: now,
         };
@@ -990,6 +1408,23 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         const cum = getRouteCum(routePath);
         const totalLen = cum[cum.length - 1] || 0;
         const proj = projectPointOntoPolyline(incomingCoord, routePath, cum);
+        const coldDestPin = resolveDestinationPin(routePath, options?.destinationCoords);
+        const firstArrival =
+          seeded.routeLockState === "ON_PATH_LOCKED" && seeded.lockedProgressS !== null
+            ? evaluateLockedArrival(
+                true,
+                seeded.displayCoords,
+                Math.max(0, totalLen - seeded.lockedProgressS),
+                coldDestPin,
+                accuracy
+              )
+            : evaluateOffPathArrival(
+                true,
+                smoothedCoords,
+                accuracy,
+                coldDestPin,
+                !isColdStartTemp
+              );
         return {
           accepted: true,
           reason: isColdStartTemp ? "cold_start_temporary" : "accepted",
@@ -1012,6 +1447,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           distanceFromRouteMeters: proj.distanceFromRouteMeters,
           shouldReroute: false,
           pdrGatedByHeading,
+          hasArrived: firstArrival.hasArrived,
+          distanceToDestinationMeters: firstArrival.distanceToDestinationMeters,
           jumpMeters: 999,
           timestamp: now,
         };
@@ -1043,6 +1480,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         distanceFromRouteMeters: walkwaySnap.distanceM,
         shouldReroute: false,
         pdrGatedByHeading: false,
+        hasArrived: false,
+        distanceToDestinationMeters: null,
         jumpMeters: 999,
         timestamp: now,
       };
@@ -1061,6 +1500,17 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           routeLockState === "ON_PATH_LOCKED" && currentS !== null
             ? samplePointAndBearingAtDistance(routePath, cum, currentS)
             : null;
+        const coarseDistM =
+          arrivedLatched && arrivedDistanceM !== null
+            ? arrivedDistanceM
+            : destPin
+              ? calculateDistanceMeters(
+                  (lockedPose ? lockedPose.point : smoothedCoords)[0],
+                  (lockedPose ? lockedPose.point : smoothedCoords)[1],
+                  destPin[0],
+                  destPin[1]
+                )
+              : null;
         return {
           accepted: true,
           reason: "weak_held",
@@ -1083,15 +1533,84 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           distanceFromRouteMeters: 0,
           shouldReroute: false,
           pdrGatedByHeading,
+          hasArrived: arrivedLatched,
+          distanceToDestinationMeters: coarseDistM,
           jumpMeters: 0,
           timestamp: now,
         };
       }
 
-      const rawProj = projectPointOntoPolyline(incomingCoord, routePath, cum);
+      // Continuity-aware projection when ON_PATH_LOCKED (prevents jumping across parallel corridors / U-turns);
+      // global projection when genuinely OFF_PATH.
+      const projDtSec =
+        lastProgressTimestampMs > 0
+          ? Math.max(0.25, Math.min(20, (now - lastProgressTimestampMs) / 1000))
+          : 1.0;
+      const forwardWindowM = Math.min(
+        CONTINUITY_SEARCH_FORWARD_MAX_M,
+        Math.max(
+          CONTINUITY_SEARCH_FORWARD_MIN_M,
+          CONTINUITY_SEARCH_SPEED_FACTOR * projDtSec
+        )
+      );
+      const rawProj =
+        routeLockState === "ON_PATH_LOCKED" && currentS !== null
+          ? projectPointOntoPolylineWithContinuity(incomingCoord, routePath, cum, {
+              hintS: currentS,
+              searchWindowBackM: CONTINUITY_SEARCH_BACK_M,
+              searchWindowForwardM: forwardWindowM,
+              headingDeg: lastKnownCompassHeadingDeg,
+            })
+          : projectPointOntoPolyline(incomingCoord, routePath, cum);
 
       // 2A. Currently ON_PATH_LOCKED
       if (routeLockState === "ON_PATH_LOCKED") {
+        const activeIntervalFlags = getActiveIntervalFlags(currentS);
+        const suppressUnlockForRoof =
+          activeIntervalFlags.isIndoorPassthrough ||
+          (activeIntervalFlags.isCovered && accuracy > GOOD_ACCURACY_M);
+        // Once arrival is latched for this session, hold locked at destination and never unlock/reroute/regress
+        if (arrivedLatched) {
+          clearUnlockStreak();
+          clearRerouteHysteresis();
+          const lockedS = currentS ?? totalLen;
+          const pose = samplePointAndBearingAtDistance(routePath, cum, lockedS);
+          const latchedEval = evaluateLockedArrival(
+            true,
+            pose.point,
+            Math.max(0, totalLen - lockedS),
+            destPin,
+            accuracy
+          );
+          return {
+            accepted: true,
+            reason: "accepted",
+            tier,
+            accuracy,
+            rawCoords: smoothedCoords,
+            displayCoords: pose.point,
+            isHeld: true,
+            isTeleportRejected: false,
+            isColdStartTemporary: isColdStartTemp,
+            isSnappedToRoute: true,
+            routeLockState: "ON_PATH_LOCKED",
+            lockedProgressS: lockedS,
+            projectedS: rawProj.alongDistanceMeters,
+            totalRouteLengthM: totalLen,
+            segmentBearingDeg: pose.bearingDeg,
+            isStationary: true,
+            estimatedSpeedMps: 0,
+            closestPointOnRoute: rawProj.point,
+            distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
+            shouldReroute: false,
+            pdrGatedByHeading,
+            hasArrived: latchedEval.hasArrived,
+            distanceToDestinationMeters: latchedEval.distanceToDestinationMeters,
+            jumpMeters: 0,
+            timestamp: now,
+          };
+        }
+
         // Sustained Consistent-Divergence Off-Route Unlock:
         // - Good GPS (<= 15m): crossTrackDist > 13m sustained >= 3.0s (at least 3 readings) on same side
         // - Moderate GPS (15-30m): crossTrackDist > Math.max(18, accuracy * 0.75) sustained >= 4.5s on same side
@@ -1108,6 +1627,7 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             );
 
         if (
+          !suppressUnlockForRoof &&
           (isGoodTier || isModerateTier) &&
           rawProj.distanceFromRouteMeters > unlockDistThresholdM
         ) {
@@ -1174,18 +1694,26 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             teleportCandidateCoords = null;
             teleportCandidateCount = 0;
 
+            const unlockRerouteThreshM = getOffPathRerouteThresholdM(accuracy);
             const qualifiesForImmediateReroute =
-              rawProj.distanceFromRouteMeters > REROUTE_DISTANCE_M ||
-              unlockElapsedMs >= REROUTE_CONFIRM_DURATION_MS;
+              accuracy <= REROUTE_MAX_ACCURACY_M &&
+              rawProj.distanceFromRouteMeters > unlockRerouteThreshM &&
+              (rawProj.distanceFromRouteMeters > REROUTE_DISTANCE_M ||
+                unlockElapsedMs >= REROUTE_CONFIRM_DURATION_MS);
             const cooldownElapsed = now - lastRerouteAtMs >= REROUTE_COOLDOWN_MS;
             const shouldReroute = qualifiesForImmediateReroute && cooldownElapsed;
             if (shouldReroute) {
               lastRerouteAtMs = now;
               clearRerouteHysteresis();
-            } else {
+            } else if (
+              accuracy <= REROUTE_MAX_ACCURACY_M &&
+              rawProj.distanceFromRouteMeters > unlockRerouteThreshM
+            ) {
               // Carry forward off-route timer into OFF_PATH so Auto-Reroute fires once >= 4.5s or > 16m
               offRouteSinceMs = persistedSinceMs;
               offRouteCount = persistedCount;
+            } else {
+              clearRerouteHysteresis();
             }
 
             const jumpM = calculateDistanceMeters(
@@ -1193,6 +1721,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
               prevSmoothed[1],
               smoothedCoords[0],
               smoothedCoords[1]
+            );
+            const unlockArrival = evaluateOffPathArrival(
+              true,
+              smoothedCoords,
+              accuracy,
+              destPin,
+              true
             );
 
             return {
@@ -1215,8 +1750,10 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
               estimatedSpeedMps: 0,
               closestPointOnRoute: rawProj.point,
               distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
-              shouldReroute,
+              shouldReroute: unlockArrival.hasArrived ? false : shouldReroute,
               pdrGatedByHeading: false,
+              hasArrived: unlockArrival.hasArrived,
+              distanceToDestinationMeters: unlockArrival.distanceToDestinationMeters,
               jumpMeters: jumpM,
               timestamp: now,
             };
@@ -1225,6 +1762,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           // Off-route divergence still confirming: remain anchored ON_PATH_LOCKED
           const lockedS = currentS ?? rawProj.alongDistanceMeters;
           const pose = samplePointAndBearingAtDistance(routePath, cum, lockedS);
+          const pendingUnlockArrival = evaluateLockedArrival(
+            true,
+            pose.point,
+            Math.max(0, totalLen - lockedS),
+            destPin,
+            accuracy
+          );
           return {
             accepted: true,
             reason: "accepted",
@@ -1247,6 +1791,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
             shouldReroute: false,
             pdrGatedByHeading,
+            hasArrived: pendingUnlockArrival.hasArrived,
+            distanceToDestinationMeters: pendingUnlockArrival.distanceToDestinationMeters,
             jumpMeters: 0,
             timestamp: now,
           };
@@ -1268,12 +1814,16 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         const impliedForwardSpeed = deltaS > 0 ? deltaS / dtSec : 0;
 
         // Covered walkway partial forward acceptance:
-        // - Poor-tier fix (40m < acc <= 55m) projecting plausibly forward (1.5m - 7m), OR
+        // - Poor-tier fix (40m < acc <= 55m, or <= 65m inside known covered/indoor interval) projecting 1.5m - 7m ahead, OR
         // - Borderline noisy corridor fix (35m < acc <= 40m) with modest forward step (1.5m - 2.5m)
+        const coveredMaxAccM =
+          activeIntervalFlags.isCovered || activeIntervalFlags.isIndoorPassthrough
+            ? COVERED_INTERVAL_MAX_ACC_M
+            : COVERED_WALKWAY_MAX_ACC_M;
         const isCoveredWalkwayPartialForward =
           deltaS >= COVERED_WALKWAY_MIN_DELTA_M &&
           deltaS <= COVERED_WALKWAY_MAX_DELTA_M &&
-          ((accuracy > MEDIUM_ACCURACY_M && accuracy <= COVERED_WALKWAY_MAX_ACC_M) ||
+          ((accuracy > MEDIUM_ACCURACY_M && accuracy <= coveredMaxAccM) ||
             (accuracy > COVERED_WALKWAY_MIN_ACC_M &&
               accuracy <= MEDIUM_ACCURACY_M &&
               deltaS < PROGRESS_STATIONARY_DEADBAND_M));
@@ -1451,8 +2001,17 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
 
         baseS = nextBaseS;
         currentS = nextS;
-        if (!isHeld && accuracy <= MEDIUM_ACCURACY_M) {
+        if (!isHeld && accuracy <= PDR_RESET_TRUSTED_ACC_M) {
           pdrUnverifiedAdvanceM = 0;
+          pdrOffsetM = Math.max(0, currentS - baseS);
+        } else if (!isHeld && accuracy <= PDR_DECAY_MAX_ACC_M) {
+          const decayRatio =
+            (PDR_DECAY_MAX_ACC_M - accuracy) /
+            (PDR_DECAY_MAX_ACC_M - PDR_RESET_TRUSTED_ACC_M);
+          pdrUnverifiedAdvanceM = Math.max(
+            0,
+            pdrUnverifiedAdvanceM * (1 - 0.5 * decayRatio)
+          );
           pdrOffsetM = Math.max(0, currentS - baseS);
         }
         const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
@@ -1466,7 +2025,9 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             rawLat,
             rawLng
           );
-          const emaAlpha = computeDynamicEmaAlpha(tier, accuracy, rawJump);
+          const emaDtSec =
+            lastAcceptedTimestamp > 0 ? (now - lastAcceptedTimestamp) / 1000 : 1.0;
+          const emaAlpha = computeDynamicEmaAlpha(tier, accuracy, rawJump, emaDtSec);
           smoothedCoords = [
             prevSmoothed[0] + (rawLat - prevSmoothed[0]) * emaAlpha,
             prevSmoothed[1] + (rawLng - prevSmoothed[1]) * emaAlpha,
@@ -1474,6 +2035,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           isColdStartTemp = false;
         }
         lastAcceptedTimestamp = now;
+
+        const lockedArrival = evaluateLockedArrival(
+          true,
+          pose.point,
+          Math.max(0, totalLen - currentS),
+          destPin,
+          accuracy
+        );
 
         return {
           accepted: true,
@@ -1497,6 +2066,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
           shouldReroute: false,
           pdrGatedByHeading,
+          hasArrived: lockedArrival.hasArrived,
+          distanceToDestinationMeters: lockedArrival.distanceToDestinationMeters,
           jumpMeters: Math.abs(currentS - prevOutputS),
           timestamp: now,
         };
@@ -1553,6 +2124,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         }
         lastAcceptedTimestamp = now;
 
+        const relockArrival = evaluateLockedArrival(
+          true,
+          pose.point,
+          Math.max(0, totalLen - currentS),
+          destPin,
+          accuracy
+        );
+
         return {
           accepted: true,
           reason: "accepted",
@@ -1575,6 +2154,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
           distanceFromRouteMeters: rawProj.distanceFromRouteMeters,
           shouldReroute: false,
           pdrGatedByHeading,
+          hasArrived: relockArrival.hasArrived,
+          distanceToDestinationMeters: relockArrival.distanceToDestinationMeters,
           jumpMeters: 0,
           timestamp: now,
         };
@@ -1597,6 +2178,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         projS = proj.alongDistanceMeters;
         totalLen = proj.totalLengthMeters;
       }
+      const weakArrival = evaluateOffPathArrival(
+        isNavigating,
+        smoothedCoords,
+        accuracy,
+        destPin,
+        false
+      );
       return {
         accepted: true,
         reason: "weak_held",
@@ -1619,6 +2207,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
         distanceFromRouteMeters: distFromRoute,
         shouldReroute: false,
         pdrGatedByHeading: false,
+        hasArrived: weakArrival.hasArrived,
+        distanceToDestinationMeters: weakArrival.distanceToDestinationMeters,
         jumpMeters: 0,
         timestamp: now,
       };
@@ -1632,17 +2222,26 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       rawLng
     );
 
-    const effectiveTeleportDistM =
-      accuracy <= ROUTE_UNLOCK_MAX_ACC_M ? 40 : TELEPORT_DISTANCE_M;
+    const minReacquireJitterM = Math.max(10, accuracy * 0.9);
+    const effectiveTeleportDistM = Math.max(
+      TELEPORT_DISTANCE_M,
+      minReacquireJitterM
+    );
 
     let confirmedTeleportJump = false;
+    const rawDtSec =
+      lastAcceptedTimestamp > 0 ? (now - lastAcceptedTimestamp) / 1000 : 1.0;
     if (!isColdStartTemp && lastAcceptedTimestamp > 0) {
-      const dtSec = Math.max(0.25, (now - lastAcceptedTimestamp) / 1000);
+      const dtSec = Math.max(0.25, rawDtSec);
       const impliedSpeedMps = rawJumpMeters / dtSec;
+      const effectiveMaxSpeedMps =
+        dtSec > WAKE_SPEED_GAP_SEC
+          ? MAX_WAKE_WALKING_SPEED_MPS
+          : MAX_WALKING_SPEED_MPS;
 
       if (
         rawJumpMeters > effectiveTeleportDistM &&
-        impliedSpeedMps > MAX_WALKING_SPEED_MPS
+        impliedSpeedMps > effectiveMaxSpeedMps
       ) {
         if (teleportCandidateCoords) {
           const distToCandidate = calculateDistanceMeters(
@@ -1679,6 +2278,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             projS = proj.alongDistanceMeters;
             totalLen = proj.totalLengthMeters;
           }
+          const teleportArrival = evaluateOffPathArrival(
+            isNavigating,
+            smoothedCoords,
+            accuracy,
+            destPin,
+            false
+          );
           return {
             accepted: true,
             reason: "anti_teleport_ignored",
@@ -1701,6 +2307,8 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
             distanceFromRouteMeters: distFromRoute,
             shouldReroute: false,
             pdrGatedByHeading: false,
+            hasArrived: teleportArrival.hasArrived,
+            distanceToDestinationMeters: teleportArrival.distanceToDestinationMeters,
             jumpMeters: 0,
             timestamp: now,
           };
@@ -1713,13 +2321,13 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     teleportCandidateCoords = null;
     teleportCandidateCount = 0;
 
-    // 5. Accuracy-Weighted 2D EMA Smoothing (OFF_PATH or non-navigating)
+    // 5. Accuracy-Weighted dt-Aware 2D EMA Smoothing (OFF_PATH or non-navigating)
     const prevSmoothed = smoothedCoords;
     if (isColdStartTemp || confirmedTeleportJump || lastAcceptedTimestamp === 0) {
       smoothedCoords = incomingCoord;
       isColdStartTemp = false;
     } else {
-      const alpha = computeDynamicEmaAlpha(tier, accuracy, rawJumpMeters);
+      const alpha = computeDynamicEmaAlpha(tier, accuracy, rawJumpMeters, rawDtSec);
       smoothedCoords = [
         prevSmoothed[0] + (rawLat - prevSmoothed[0]) * alpha,
         prevSmoothed[1] + (rawLng - prevSmoothed[1]) * alpha,
@@ -1759,14 +2367,25 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       distanceFromRouteMeters = walkwaySnap.distanceM;
     }
 
-    // 6. Hysteresis Auto-Reroute Guard (accuracy <= 30m & sustained OFF_PATH >= 4.5s or > 16m, 8s cooldown)
+    // 6. Strict OFF_PATH Arrival Check (<= 5m to red pin AND accuracy <= 15m; latched once triggered)
+    const offPathArrival = evaluateOffPathArrival(
+      isNavigating,
+      smoothedCoords,
+      accuracy,
+      destPin,
+      true
+    );
+
+    // 7. Hysteresis Auto-Reroute Guard (accuracy-scaled OFF_PATH threshold, suppressed > 25m, 8s cooldown)
     let shouldReroute = false;
+    const offPathRerouteThresholdM = getOffPathRerouteThresholdM(accuracy);
     if (
+      !offPathArrival.hasArrived &&
       isNavigating &&
       hasRoute &&
       routePath &&
       accuracy <= REROUTE_MAX_ACCURACY_M &&
-      distanceFromRouteMeters > ROUTE_UNLOCK_GOOD_DIST_M
+      distanceFromRouteMeters > offPathRerouteThresholdM
     ) {
       offRouteCount += 1;
       if (offRouteSinceMs === null) {
@@ -1810,7 +2429,170 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
       distanceFromRouteMeters,
       shouldReroute,
       pdrGatedByHeading: false,
+      hasArrived: offPathArrival.hasArrived,
+      distanceToDestinationMeters: offPathArrival.distanceToDestinationMeters,
       jumpMeters: smoothedJumpMeters,
+      timestamp: now,
+    };
+  };
+
+  const releaseQrAnchorWithBlend = (
+    reading: GpsReadingInput,
+    options?: GpsFilterProcessOptions
+  ): GpsFilterResult => {
+    const now =
+      typeof reading.timestamp === "number" &&
+      Number.isFinite(reading.timestamp) &&
+      reading.timestamp > 0
+        ? reading.timestamp
+        : Date.now();
+    const rawLat = reading.lat;
+    const rawLng = reading.lng;
+    const accuracy =
+      typeof reading.accuracy === "number" &&
+      Number.isFinite(reading.accuracy) &&
+      reading.accuracy >= 0
+        ? reading.accuracy
+        : 25;
+    const tier = classifyGpsTier(accuracy);
+    const routePath = options?.activeRoutePath ?? cachedRouteRef ?? null;
+    const hasRoute = Boolean(routePath && routePath.length >= 2);
+    const isNavigating = Boolean(options?.isNavigating);
+    const destPin = resolveDestinationPin(routePath, options?.destinationCoords);
+
+    if (options?.routeIntervals !== undefined) {
+      cachedRouteIntervals = Array.isArray(options.routeIntervals)
+        ? options.routeIntervals
+        : [];
+    }
+    if (options?.compassHeadingDeg !== undefined) {
+      lastKnownCompassHeadingDeg =
+        typeof options.compassHeadingDeg === "number" &&
+        Number.isFinite(options.compassHeadingDeg)
+          ? ((options.compassHeadingDeg % 360) + 360) % 360
+          : null;
+    }
+
+    // Clear temporary anchor/cold-start artifacts WITHOUT resetting ON_PATH_LOCKED, currentS, or PDR advance
+    isColdStartTemp = false;
+    teleportCandidateCoords = null;
+    teleportCandidateCount = 0;
+    clearUnlockStreak();
+    clearRerouteHysteresis();
+
+    if (
+      !Number.isFinite(rawLat) ||
+      !Number.isFinite(rawLng) ||
+      !isNavigating ||
+      !hasRoute ||
+      !routePath ||
+      routeLockState !== "ON_PATH_LOCKED" ||
+      currentS === null
+    ) {
+      // Not locked on an active route yet: gently blend smoothedCoords and delegate to normal process()
+      if (Number.isFinite(rawLat) && Number.isFinite(rawLng)) {
+        if (smoothedCoords) {
+          const blendAlpha = accuracy <= 18 ? 0.55 : 0.3;
+          smoothedCoords = [
+            smoothedCoords[0] + (rawLat - smoothedCoords[0]) * blendAlpha,
+            smoothedCoords[1] + (rawLng - smoothedCoords[1]) * blendAlpha,
+          ];
+        } else {
+          smoothedCoords = [rawLat, rawLng];
+          hasFix = true;
+        }
+      }
+      return process(reading, options);
+    }
+
+    const cum = getRouteCum(routePath);
+    const totalLen = cum[cum.length - 1] || 0;
+    const prevOutputS = currentS;
+    const prevBaseS = baseS ?? prevOutputS;
+
+    // Project live GPS with continuity around currentS (which includes any PDR steps since QR scan)
+    const proj = projectPointOntoPolylineWithContinuity(
+      [rawLat, rawLng],
+      routePath,
+      cum,
+      {
+        hintS: prevOutputS,
+        searchWindowBackM: CONTINUITY_SEARCH_BACK_M,
+        searchWindowForwardM: Math.max(CONTINUITY_SEARCH_FORWARD_MIN_M, 35),
+        headingDeg: lastKnownCompassHeadingDeg,
+      }
+    );
+
+    const blendAlpha = accuracy <= 18 ? 0.55 : 0.35;
+    let nextBaseS = prevBaseS;
+    let nextS = prevOutputS;
+    if (proj.alongDistanceMeters > prevBaseS) {
+      const forwardDelta = proj.alongDistanceMeters - prevBaseS;
+      const step = Math.min(forwardDelta * blendAlpha, 12);
+      nextBaseS = Math.min(totalLen, prevBaseS + step);
+      nextS = Math.min(totalLen, Math.max(prevOutputS, nextBaseS));
+    } else if (accuracy <= 18 && prevOutputS - proj.alongDistanceMeters <= 15) {
+      // Reconcile baseS gently toward trustworthy GPS while holding currentS monotonically
+      nextBaseS = Math.max(
+        0,
+        Math.min(
+          prevOutputS,
+          prevBaseS + (proj.alongDistanceMeters - prevBaseS) * PDR_REANCHOR_ALPHA
+        )
+      );
+      nextS = prevOutputS;
+    }
+
+    baseS = nextBaseS;
+    currentS = nextS;
+    if (accuracy <= PDR_RESET_TRUSTED_ACC_M) {
+      pdrUnverifiedAdvanceM = 0;
+    }
+    pdrOffsetM = Math.max(0, currentS - baseS);
+    hasFix = true;
+    lastAcceptedTimestamp = now;
+    lastProgressTimestampMs = now;
+
+    const pose = samplePointAndBearingAtDistance(routePath, cum, currentS);
+    const anchorBase = smoothedCoords ?? pose.point;
+    smoothedCoords = [
+      anchorBase[0] + (rawLat - anchorBase[0]) * blendAlpha,
+      anchorBase[1] + (rawLng - anchorBase[1]) * blendAlpha,
+    ];
+
+    const arrivalEval = evaluateLockedArrival(
+      true,
+      pose.point,
+      Math.max(0, totalLen - currentS),
+      destPin,
+      accuracy
+    );
+
+    return {
+      accepted: true,
+      reason: "accepted",
+      tier,
+      accuracy,
+      rawCoords: smoothedCoords,
+      displayCoords: pose.point,
+      isHeld: false,
+      isTeleportRejected: false,
+      isColdStartTemporary: false,
+      isSnappedToRoute: true,
+      routeLockState: "ON_PATH_LOCKED",
+      lockedProgressS: currentS,
+      projectedS: proj.alongDistanceMeters,
+      totalRouteLengthM: totalLen,
+      segmentBearingDeg: pose.bearingDeg,
+      isStationary: Math.abs(currentS - prevOutputS) < 0.05,
+      estimatedSpeedMps,
+      closestPointOnRoute: proj.point,
+      distanceFromRouteMeters: proj.distanceFromRouteMeters,
+      shouldReroute: false,
+      pdrGatedByHeading,
+      hasArrived: arrivalEval.hasArrived,
+      distanceToDestinationMeters: arrivalEval.distanceToDestinationMeters,
+      jumpMeters: Math.abs(currentS - prevOutputS),
       timestamp: now,
     };
   };
@@ -1820,11 +2602,14 @@ export function createHospitalGpsFilter(): HospitalGpsFilter {
     applyPdrStep,
     getPdrDiagnostics,
     reset,
+    releaseQrAnchorWithBlend,
     notifyRouteChanged,
     markSignalStale,
     seedNavigationStart,
     markRerouteTriggered,
     getLastCoords,
     getRouteLockState,
+    isArrived,
+    clearArrival,
   };
 }

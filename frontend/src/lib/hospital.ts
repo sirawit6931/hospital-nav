@@ -642,10 +642,73 @@ function getScreenOrientationAngle(): number {
 }
 
 /**
+ * Computes Android W3C 3D tilt-compensated true-North compass heading (0..360° CW from North)
+ * from (alpha, beta, gamma) and screenOrientationAngle:
+ * - Guards gimbal lock when |beta| >= 85° (returns null so caller holds last valid heading).
+ * - When phone is flat or slightly tilted forward/downward in portrait (beta < 15° && |gamma| < 35°),
+ *   uses the flat screen-top formula `(360 - alpha + screenAngle) % 360` so tilting top-down
+ *   (e.g. beta = -20°) never flips heading 180°.
+ * - When tilted upright toward user (15° <= beta < 85°) or held sideways (|gamma| >= 35°),
+ *   projects rear-camera vector (-z) onto Earth horizontal plane via W3C Rz(alpha)*Rx(beta)*Ry(gamma).
+ */
+export function computeAndroidTiltCompensatedHeading(
+  alphaDeg: number,
+  betaDeg: number,
+  gammaDeg: number,
+  screenAngle = 0
+): number | null {
+  if (
+    !Number.isFinite(alphaDeg) ||
+    !Number.isFinite(betaDeg) ||
+    !Number.isFinite(gammaDeg)
+  ) {
+    return null;
+  }
+
+  // Gimbal-lock guard when device is nearly vertical / inverted
+  if (Math.abs(betaDeg) >= 85) {
+    return null;
+  }
+
+  const flatHeading = ((360 - alphaDeg + screenAngle) % 360 + 360) % 360;
+
+  // Flat or slightly tilted downward in portrait: top-of-phone (+y) points forward
+  // (avoids 180° flip of rear-camera -z vector when beta < 0, e.g. beta = -20°)
+  if (betaDeg < 15 && Math.abs(gammaDeg) < 35) {
+    return flatHeading;
+  }
+
+  const deg2rad = Math.PI / 180;
+  const a = alphaDeg * deg2rad;
+  const b = betaDeg * deg2rad;
+  const g = gammaDeg * deg2rad;
+
+  const cA = Math.cos(a);
+  const sA = Math.sin(a);
+  const cB = Math.cos(b);
+  const sB = Math.sin(b);
+  const cG = Math.cos(g);
+  const sG = Math.sin(g);
+
+  // Rear-camera vector (-z in device frame) projected into Earth East (+x) / North (+y)
+  const vx = -cA * sG - sA * sB * cG;
+  const vy = -sA * sG + cA * sB * cG;
+
+  if (Math.hypot(vx, vy) < 0.08) {
+    return flatHeading;
+  }
+
+  const headingRad = Math.atan2(vx, vy);
+  return ((headingRad * 180) / Math.PI + 360) % 360;
+}
+
+/**
  * Extracts true-North clockwise compass heading (0 = North, 90 = East, 180 = South, 270 = West)
  * along with its source across iOS & Android:
- * - iOS (`webkit`): `webkitCompassHeading` compensated for screen orientation angle.
- * - Android (`absolute`): `deviceorientationabsolute` or `ev.absolute === true` using `(360 - alpha + screenAngle) % 360`.
+ * - iOS (`webkit`): `webkitCompassHeading` compensated for screen orientation angle (already
+ *   tilt-compensated by CoreLocation; gated by `webkitCompassAccuracy` in 0..35°).
+ * - Android (`absolute`): `deviceorientationabsolute` or `ev.absolute === true` using 3D
+ *   tilt-compensated W3C matrix when beta/gamma are finite (or flat formula fallback).
  * - Fallback (`fallback`): standard `deviceorientation` `alpha` when `deviceorientationabsolute` is unavailable.
  */
 export function extractCompassHeadingFromOrientation(
@@ -656,12 +719,22 @@ export function extractCompassHeadingFromOrientation(
   const webkitHeading = (
     ev as DeviceOrientationEvent & { webkitCompassHeading?: number }
   ).webkitCompassHeading;
+  const webkitAccuracy = (
+    ev as DeviceOrientationEvent & { webkitCompassAccuracy?: number }
+  ).webkitCompassAccuracy;
 
   if (
     typeof webkitHeading === "number" &&
     !Number.isNaN(webkitHeading) &&
     webkitHeading >= 0
   ) {
+    if (
+      typeof webkitAccuracy === "number" &&
+      Number.isFinite(webkitAccuracy) &&
+      (webkitAccuracy < 0 || webkitAccuracy > 35)
+    ) {
+      return null;
+    }
     return {
       headingDeg: ((webkitHeading + screenAngle) % 360 + 360) % 360,
       source: "webkit",
@@ -672,8 +745,30 @@ export function extractCompassHeadingFromOrientation(
     return null;
   }
 
-  const headingDeg = ((360 - ev.alpha + screenAngle) % 360 + 360) % 360;
   const isAbsolute = isAbsoluteEvent || ev.absolute === true;
+  if (
+    isAbsolute &&
+    typeof ev.beta === "number" &&
+    Number.isFinite(ev.beta) &&
+    typeof ev.gamma === "number" &&
+    Number.isFinite(ev.gamma)
+  ) {
+    const tiltHeading = computeAndroidTiltCompensatedHeading(
+      ev.alpha,
+      ev.beta,
+      ev.gamma,
+      screenAngle
+    );
+    if (tiltHeading === null) {
+      return null;
+    }
+    return {
+      headingDeg: tiltHeading,
+      source: "absolute",
+    };
+  }
+
+  const headingDeg = ((360 - ev.alpha + screenAngle) % 360 + 360) % 360;
   return {
     headingDeg,
     source: isAbsolute ? "absolute" : "fallback",
@@ -1042,8 +1137,9 @@ function bearingToThaiDirection(bearing: number): string {
 
 function turnDirectionThai(prevBearing: number, nextBearing: number): string {
   const diff = ((nextBearing - prevBearing + 540) % 360) - 180;
-  if (diff > 30 && diff < 150) return "เลี้ยวขวา";
-  if (diff < -30 && diff > -150) return "เลี้ยวซ้าย";
+  if (Math.abs(diff) > 155) return "กลับหลังหัน";
+  if (diff >= 28) return "เลี้ยวขวา";
+  if (diff <= -28) return "เลี้ยวซ้าย";
   return "เดินตรงต่อไป";
 }
 

@@ -2,9 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import QRCode from "qrcode";
 import {
   AlertTriangle,
+  Check,
   ChevronLeft,
   ChevronRight,
   Clock,
@@ -21,10 +21,15 @@ import {
   Plus,
   QrCode,
   RefreshCw,
+  ScanLine,
   Star,
   Trash2,
   X,
 } from "lucide-react";
+import {
+  renderQrSignagePosterDataUrl,
+  renderStyledQrDataUrl,
+} from "@/lib/qrSignage";
 import {
   api,
   extractApiError,
@@ -153,6 +158,8 @@ export default function AdminSettingsPage() {
   const [qrNodeId, setQrNodeId] = useState<string>("");
   const [qrBaseUrl, setQrBaseUrl] = useState<string>("");
   const [qrDataUrl, setQrDataUrl] = useState<string>("");
+  const [isExportingQr, setIsExportingQr] = useState(false);
+  const [copiedQrLink, setCopiedQrLink] = useState(false);
 
   const { showToast } = useAdminToast();
 
@@ -261,33 +268,70 @@ export default function AdminSettingsPage() {
 
   useEffect(() => {
     if (!qrTargetUrl) return;
-    QRCode.toDataURL(qrTargetUrl, {
-      width: 512,
-      margin: 2,
-      color: { dark: "#0F172A", light: "#FFFFFF" },
-    })
-      .then((url) => setQrDataUrl(url))
-      .catch(() => setQrDataUrl(""));
+    let cancelled = false;
+
+    const generateStyledQr = async () => {
+      try {
+        const dataUrl = await renderStyledQrDataUrl(qrTargetUrl, {
+          size: 720,
+          quietZoneModules: 4,
+          logoUrl: "/sakon-hospital-logo.png",
+        });
+        if (!cancelled) {
+          setQrDataUrl(dataUrl);
+        }
+      } catch {
+        if (!cancelled) setQrDataUrl("");
+      }
+    };
+
+    generateStyledQr();
+
+    return () => {
+      cancelled = true;
+    };
   }, [qrTargetUrl]);
 
-  const handleDownloadQrPng = () => {
-    if (!qrDataUrl) return;
-    const link = document.createElement("a");
-    link.href = qrDataUrl;
-    const safeName = (selectedQrNode?.name || `node-${qrNodeId}`)
-      .replace(/[^\u0E00-\u0E7Fa-zA-Z0-9_-]+/g, "_")
-      .slice(0, 40);
-    link.download = `QR-start-node-${qrNodeId}-${safeName}.png`;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    showToast("success", "ดาวน์โหลดไฟล์ QR Code PNG เรียบร้อยแล้ว");
+  const qrDisplayNodeName =
+    selectedQrNode?.name?.trim() || (qrNodeId ? `จุด #${qrNodeId}` : "เลือกจุดเริ่มต้น");
+
+  const handleDownloadQrPng = async () => {
+    if (!qrTargetUrl || isExportingQr) return;
+    setIsExportingQr(true);
+    try {
+      const posterDataUrl = await renderQrSignagePosterDataUrl({
+        url: qrTargetUrl,
+        nodeName: qrDisplayNodeName,
+        logoUrl: "/sakon-hospital-logo.png",
+        scale: 3,
+      });
+      if (!posterDataUrl) {
+        showToast("error", "ไม่สามารถสร้างไฟล์ภาพป้าย QR Code ได้");
+        return;
+      }
+      const link = document.createElement("a");
+      link.href = posterDataUrl;
+      const safeName = (selectedQrNode?.name || `node-${qrNodeId}`)
+        .replace(/[^\u0E00-\u0E7Fa-zA-Z0-9_-]+/g, "_")
+        .slice(0, 40);
+      link.download = `QR-signage-node-${qrNodeId}-${safeName}.png`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      showToast("success", "ดาวน์โหลดไฟล์ป้าย QR Code ความละเอียดสูงเรียบร้อยแล้ว");
+    } catch {
+      showToast("error", "ไม่สามารถสร้างไฟล์ภาพป้าย QR Code ได้");
+    } finally {
+      setIsExportingQr(false);
+    }
   };
 
   const handleCopyQrLink = async () => {
     try {
       await navigator.clipboard.writeText(qrTargetUrl);
-      showToast("success", "คัดลอกลิงก์ QR Code แล้ว");
+      setCopiedQrLink(true);
+      showToast("success", "คัดลอกลิงก์จุดเริ่มต้นแล้ว");
+      window.setTimeout(() => setCopiedQrLink(false), 2000);
     } catch {
       showToast("error", "ไม่สามารถคัดลอกลิงก์ได้");
     }
@@ -858,7 +902,7 @@ export default function AdminSettingsPage() {
 
               <div className="space-y-1.5">
                 <label className="block text-xs font-medium text-slate-700">
-                  โดเมนเว็บ (Base URL)
+                  ที่อยู่เว็บไซต์หลัก
                 </label>
                 <input
                   type="url"
@@ -883,61 +927,122 @@ export default function AdminSettingsPage() {
                 )}
               </div>
 
-              <div className="rounded-lg bg-slate-50 border border-slate-200/80 px-3 py-2 flex items-center justify-between gap-2">
-                <code className="text-[11px] text-slate-700 break-all font-mono">
+              <div className="pt-1 space-y-2">
+                <button
+                  type="button"
+                  onClick={handleDownloadQrPng}
+                  disabled={!qrDataUrl || isExportingQr}
+                  className="w-full h-10 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center justify-center gap-2 transition-colors cursor-pointer shadow-2xs"
+                >
+                  {isExportingQr ? (
+                    <Loader2 size={14} className="animate-spin" />
+                  ) : (
+                    <Download size={14} />
+                  )}
+                  <span>
+                    {isExportingQr
+                      ? "กำลังสร้างไฟล์ภาพความละเอียดสูง..."
+                      : "ดาวน์โหลดป้าย QR Code"}
+                  </span>
+                </button>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  ไฟล์ภาพที่ดาวน์โหลดเป็นความละเอียดสูงระดับพร้อมพิมพ์ มีขนาดและรูปแบบตรงกับตัวอย่างด้านข้างทุกประการ
+                </p>
+              </div>
+            </div>
+
+            <div className="p-6 flex flex-col items-center justify-center gap-3.5 bg-slate-50/50 rounded-b-xl lg:rounded-bl-none lg:rounded-r-xl">
+              {/* Printable Hospital Wayfinding Signage Card */}
+              <div className="w-full max-w-[360px] mx-auto bg-white rounded-3xl border border-slate-200 shadow-sm overflow-hidden">
+                {/* Top Brand Header */}
+                <div className="relative bg-gradient-to-r from-[#0F766E] to-[#115E59] px-5 py-3.5 text-center">
+                  <div className="absolute inset-x-0 top-0 h-[3px] bg-white/15" />
+                  <p className="font-heading text-base font-semibold text-white tracking-tight leading-snug">
+                    โรงพยาบาลสกลนคร
+                  </p>
+                  <p className="text-[11.5px] font-medium text-teal-50/90 mt-0.5">
+                    ระบบนำทางแผนที่ 3 มิติ
+                  </p>
+                </div>
+
+                {/* Starting Point Title & QR Frame */}
+                <div className="px-6 pt-5 pb-4 flex flex-col items-center text-center">
+                  <span className="inline-flex items-center px-3 py-0.5 rounded-full bg-teal-50 border border-teal-100 text-[11px] font-semibold text-[#0F766E] font-heading">
+                    จุดเริ่มต้น
+                  </span>
+
+                  <h3 className="font-heading text-[18px] font-semibold text-slate-900 mt-2.5 text-center leading-snug break-words w-full">
+                    {qrDisplayNodeName}
+                  </h3>
+
+                  {/* Centered QR Frame with subtle teal corner scan-guide accents */}
+                  <div className="relative mt-4 w-[248px] h-[248px] max-w-full aspect-square rounded-[20px] border border-slate-200 bg-white p-2.5 flex items-center justify-center">
+                    {/* Subtle Teal Corner Scan-Guide Brackets */}
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1.5 left-1.5 w-4 h-4 border-t-[2.5px] border-l-[2.5px] border-teal-500 rounded-tl-[13px]"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute top-1.5 right-1.5 w-4 h-4 border-t-[2.5px] border-r-[2.5px] border-teal-500 rounded-tr-[13px]"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute bottom-1.5 right-1.5 w-4 h-4 border-b-[2.5px] border-r-[2.5px] border-teal-500 rounded-br-[13px]"
+                    />
+                    <span
+                      aria-hidden="true"
+                      className="pointer-events-none absolute bottom-1.5 left-1.5 w-4 h-4 border-b-[2.5px] border-l-[2.5px] border-teal-500 rounded-bl-[13px]"
+                    />
+
+                    {qrDataUrl ? (
+                      /* eslint-disable-next-line @next/next/no-img-element */
+                      <img
+                        src={qrDataUrl}
+                        alt={`QR Code จุดเริ่มต้น ${qrDisplayNodeName}`}
+                        className="w-full h-full object-contain rounded-xl"
+                      />
+                    ) : (
+                      <div className="w-full h-full rounded-xl bg-slate-50 flex items-center justify-center">
+                        <Loader2 className="w-5 h-5 animate-spin text-slate-400" />
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Bottom Scan Guide */}
+                <div className="bg-slate-50 border-t border-slate-100 px-4 py-3 flex items-center justify-center gap-2 text-[12.5px] font-medium text-slate-600">
+                  <ScanLine size={15} className="text-[#0F766E] shrink-0" />
+                  <span>ใช้กล้องมือถือสแกนเพื่อเริ่มนำทาง</span>
+                </div>
+              </div>
+
+              {/* Read-only URL Verification & Copy Bar (kept outside printable signage) */}
+              <div className="w-full max-w-[360px] mx-auto rounded-xl bg-white border border-slate-200/90 px-3 py-2 flex items-center justify-between gap-2.5 shadow-2xs">
+                <code
+                  title={qrTargetUrl}
+                  className="text-[11px] text-slate-500 font-mono truncate select-all min-w-0"
+                >
                   {qrTargetUrl}
                 </code>
                 <button
                   type="button"
                   onClick={handleCopyQrLink}
-                  className="h-7 px-2.5 rounded-md bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-medium text-slate-700 inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer"
+                  className="h-7 px-2.5 rounded-lg bg-slate-50 border border-slate-200 hover:bg-slate-100 text-[11px] font-medium text-slate-700 inline-flex items-center gap-1.5 shrink-0 transition-colors cursor-pointer"
                 >
-                  <Copy size={12} />
-                  <span>คัดลอก</span>
+                  {copiedQrLink ? (
+                    <>
+                      <Check size={12} className="text-[#0F766E]" />
+                      <span className="text-[#0F766E]">คัดลอกแล้ว</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy size={12} className="text-slate-500" />
+                      <span>คัดลอกลิงก์</span>
+                    </>
+                  )}
                 </button>
               </div>
-
-              <button
-                type="button"
-                onClick={handleDownloadQrPng}
-                disabled={!qrDataUrl}
-                className="w-full h-9 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-50 text-white text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
-              >
-                <Download size={14} />
-                <span>ดาวน์โหลด QR Code (.PNG)</span>
-              </button>
-            </div>
-
-            <div className="p-6 flex flex-col items-center justify-center text-center space-y-3 bg-slate-50/40 rounded-b-xl lg:rounded-bl-none lg:rounded-r-xl">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src="/sakon-hospital-logo.png"
-                alt="โลโก้โรงพยาบาลสกลนคร"
-                className="h-10 w-auto object-contain"
-              />
-              <div>
-                <p className="text-[11px] font-medium text-slate-500">
-                  สแกนเพื่อนำทางภายในโรงพยาบาลสกลนคร
-                </p>
-                <h3 className="text-sm font-semibold text-slate-900 mt-0.5">
-                  จุดเริ่มต้น: {selectedQrNode?.name || `จุด #${qrNodeId}`}
-                </h3>
-              </div>
-              {qrDataUrl ? (
-                /* eslint-disable-next-line @next/next/no-img-element */
-                <img
-                  src={qrDataUrl}
-                  alt="QR Code นำทางโรงพยาบาลสกลนคร"
-                  className="w-48 h-48 rounded-xl border border-slate-200 p-2 bg-white"
-                />
-              ) : (
-                <div className="w-48 h-48 rounded-xl bg-slate-100 flex items-center justify-center">
-                  <Loader2 className="w-5 h-5 animate-spin text-slate-400" />
-                </div>
-              )}
-              <p className="text-[11px] text-slate-400 font-mono break-all max-w-xs">
-                {qrTargetUrl}
-              </p>
             </div>
           </section>
         )}

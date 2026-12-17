@@ -177,6 +177,9 @@ func UpdateQuickMenu(c *gin.Context) {
 		return
 	}
 
+	var boundIDs []uint
+	_ = json.Unmarshal(item.BuildingIDs, &boundIDs)
+
 	RecordAuditLog(c, AuditEntry{
 		ActionType:  "quick_menu_update",
 		ActionLabel: "แก้ไขปุ่มเมนูลัด",
@@ -184,7 +187,7 @@ func UpdateQuickMenu(c *gin.Context) {
 		EntityID:    item.ID,
 		BadgeText:   "MENU",
 		TargetTitle: fmt.Sprintf("ปุ่มเมนูลัด: %s", item.Label),
-		Summary:     fmt.Sprintf("อัปเดตปุ่มเมนูลัด \"%s\" (ลำดับ %d)", item.Label, item.SortOrder),
+		Summary:     fmt.Sprintf("อัปเดตปุ่มเมนูลัด \"%s\" (ผูก %d อาคาร, ลำดับ %d)", item.Label, len(boundIDs), item.SortOrder),
 		Before:      beforeSnap,
 		After:       item,
 	})

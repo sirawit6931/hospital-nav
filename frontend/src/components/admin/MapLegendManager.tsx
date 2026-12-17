@@ -310,33 +310,33 @@ export default function MapLegendManager({
   return (
     <div className="space-y-4">
       {/* Top Toolbar & Dirty-State Save Bar */}
-      <section className="rounded-xl bg-white border border-slate-200/80 p-4 flex flex-wrap items-center justify-between gap-3">
+      <section className="rounded-xl bg-white border border-slate-200/80 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="min-w-0">
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-base font-semibold text-slate-900">
               จัดการคำอธิบายสีแผนที่
             </h2>
             {isDirty && (
-              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200">
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-amber-50 text-amber-700 border border-amber-200 whitespace-nowrap">
                 <span className="w-1.5 h-1.5 rounded-full bg-amber-500" />
                 มีการแก้ไขที่ยังไม่บันทึก
               </span>
             )}
           </div>
-          <p className="text-xs text-slate-500 mt-0.5">
+          <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
             กำหนดรายการสีอาคารและลำดับการแสดงผลในกล่องคำอธิบายสีบนแผนที่ฝั่งผู้ใช้
             โดยเส้นทางนำทางสีฟ้าจะแสดงอัตโนมัติเฉพาะขณะกำลังนำทาง
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="grid grid-cols-2 sm:flex sm:flex-wrap items-center gap-2 w-full sm:w-auto shrink-0">
           <button
             type="button"
             onClick={handleResetDefaults}
             disabled={isSaving}
-            className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
           >
-            <RotateCcw className="w-3.5 h-3.5" />
+            <RotateCcw className="w-3.5 h-3.5 shrink-0" />
             <span>คืนค่าเริ่มต้น</span>
           </button>
 
@@ -344,9 +344,9 @@ export default function MapLegendManager({
             type="button"
             onClick={handleAddRow}
             disabled={isSaving}
-            className="h-9 px-3 rounded-lg border border-teal-200 bg-teal-50/70 hover:bg-teal-50 text-teal-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+            className="h-9 px-3 rounded-lg border border-teal-200 bg-teal-50/70 hover:bg-teal-50 text-teal-800 text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
           >
-            <Plus className="w-3.5 h-3.5" />
+            <Plus className="w-3.5 h-3.5 shrink-0" />
             <span>เพิ่มรายการสี</span>
           </button>
 
@@ -355,9 +355,9 @@ export default function MapLegendManager({
               type="button"
               onClick={handleDiscardChanges}
               disabled={isSaving}
-              className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-50"
+              className="h-9 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer disabled:opacity-50"
             >
-              <X className="w-3.5 h-3.5" />
+              <X className="w-3.5 h-3.5 shrink-0" />
               <span>ยกเลิกการแก้ไข</span>
             </button>
           )}
@@ -366,12 +366,12 @@ export default function MapLegendManager({
             type="button"
             onClick={handleSave}
             disabled={isSaving || !isDirty || Boolean(validationError)}
-            className="h-9 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center gap-1.5 shadow-2xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            className={`${isDirty ? "" : "col-span-2 sm:col-span-1"} h-9 px-4 rounded-lg bg-teal-700 hover:bg-teal-800 text-white text-xs font-semibold inline-flex items-center justify-center gap-1.5 whitespace-nowrap shadow-2xs transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed`}
           >
             {isSaving ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              <Loader2 className="w-3.5 h-3.5 shrink-0 animate-spin" />
             ) : (
-              <Save className="w-3.5 h-3.5" />
+              <Save className="w-3.5 h-3.5 shrink-0" />
             )}
             <span>บันทึกการเปลี่ยนแปลง</span>
           </button>
@@ -389,7 +389,7 @@ export default function MapLegendManager({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
         {/* Left: Editable Legend List */}
         <section className="lg:col-span-8 rounded-xl bg-white border border-slate-200/80 overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/60">
+          <div className="px-4 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-slate-50/60">
             <div className="flex items-center gap-2 text-xs font-semibold text-slate-700">
               <Palette className="w-4 h-4 text-teal-700" />
               <span>รายการสีอาคาร</span>
@@ -484,8 +484,14 @@ export default function MapLegendManager({
                             <label className="block text-[11px] font-medium text-slate-500">
                               สีประจำกลุ่มอาคาร
                             </label>
-                            <div className="flex items-center gap-1.5">
-                              <label className="relative w-9 h-9 rounded-lg border border-slate-200 overflow-hidden shrink-0 cursor-pointer shadow-2xs">
+                            <div className="flex items-center gap-2 min-w-0">
+                              <label
+                                aria-label="เลือกสี"
+                                className="relative w-10 h-10 sm:w-9 sm:h-9 rounded-xl sm:rounded-lg border border-slate-300 sm:border-slate-200 overflow-hidden shrink-0 cursor-pointer shadow-sm sm:shadow-2xs"
+                                style={{
+                                  backgroundColor: validHex || "#0F766E",
+                                }}
+                              >
                                 <input
                                   type="color"
                                   value={validHex || "#0F766E"}
@@ -496,12 +502,6 @@ export default function MapLegendManager({
                                   }
                                   aria-label="เลือกสี"
                                   className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
-                                />
-                                <span
-                                  className="block w-full h-full"
-                                  style={{
-                                    backgroundColor: validHex || "#0F766E",
-                                  }}
                                 />
                               </label>
                               <input
@@ -514,7 +514,7 @@ export default function MapLegendManager({
                                 }
                                 placeholder="#0F766E"
                                 maxLength={7}
-                                className={`h-9 w-full min-w-0 px-2.5 rounded-lg border text-xs font-mono uppercase focus:outline-none focus:ring-2 focus:ring-teal-500/20 ${
+                                className={`h-10 sm:h-9 flex-1 min-w-0 px-2.5 rounded-lg border text-xs font-mono uppercase focus:outline-none focus:ring-2 focus:ring-teal-500/20 ${
                                   validHex
                                     ? "border-slate-200 focus:border-teal-600 text-slate-800"
                                     : "border-rose-300 bg-rose-50/40 text-rose-700 focus:border-rose-500"
@@ -528,7 +528,7 @@ export default function MapLegendManager({
                                   )
                                 }
                                 title="เลือกจากสีอาคารในแผนที่"
-                                className={`h-9 px-2 rounded-lg border text-xs font-medium shrink-0 inline-flex items-center gap-1 transition-colors cursor-pointer ${
+                                className={`h-10 sm:h-9 px-2.5 sm:px-2 rounded-lg border text-xs font-medium shrink-0 inline-flex items-center gap-1 transition-colors cursor-pointer ${
                                   swatchOpen
                                     ? "border-teal-600 bg-teal-50 text-teal-800"
                                     : "border-slate-200 bg-white hover:bg-slate-50 text-slate-600"
@@ -634,7 +634,7 @@ export default function MapLegendManager({
                       </div>
 
                       {/* Visibility Toggle & Delete */}
-                      <div className="flex items-center gap-1.5 shrink-0 sm:pt-5">
+                      <div className="grid grid-cols-2 sm:flex sm:items-center gap-2 sm:gap-1.5 pt-3 border-t border-slate-100 sm:pt-5 sm:border-t-0 sm:shrink-0">
                         <button
                           type="button"
                           onClick={() =>
@@ -642,7 +642,7 @@ export default function MapLegendManager({
                               is_visible: !row.is_visible,
                             })
                           }
-                          className={`h-9 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                          className={`h-9 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
                             row.is_visible
                               ? "border-teal-200 bg-teal-50/70 text-teal-800 hover:bg-teal-50"
                               : "border-slate-200 bg-white text-slate-500 hover:bg-slate-50"
@@ -650,12 +650,12 @@ export default function MapLegendManager({
                         >
                           {row.is_visible ? (
                             <>
-                              <Eye className="w-3.5 h-3.5" />
+                              <Eye className="w-3.5 h-3.5 shrink-0" />
                               <span>แสดง</span>
                             </>
                           ) : (
                             <>
-                              <EyeOff className="w-3.5 h-3.5" />
+                              <EyeOff className="w-3.5 h-3.5 shrink-0" />
                               <span>ซ่อน</span>
                             </>
                           )}
@@ -666,9 +666,10 @@ export default function MapLegendManager({
                           onClick={() => handleDeleteRow(row.key)}
                           title="ลบรายการสีนี้"
                           aria-label="ลบรายการสีนี้"
-                          className="w-9 h-9 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-600 text-slate-500 flex items-center justify-center transition-colors cursor-pointer"
+                          className="h-9 sm:w-9 px-2.5 sm:px-0 rounded-lg border border-slate-200 bg-white hover:bg-rose-50 hover:border-rose-200 hover:text-rose-600 text-slate-500 inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap transition-colors cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          <span className="sm:hidden">ลบ</span>
                         </button>
                       </div>
                     </div>

@@ -57,6 +57,7 @@ interface AnnouncementBannerProps {
   reopenSignal?: number;
   onOpenDetail?: (announcement: Announcement) => void;
   onNavigateToBuilding?: (building: MapNode) => void;
+  onBannerExpandedChange?: (expanded: boolean) => void;
 }
 
 function isAnnouncementActiveNow(item: Announcement): boolean {
@@ -80,6 +81,7 @@ export default function AnnouncementBanner({
   reopenSignal = 0,
   onOpenDetail,
   onNavigateToBuilding,
+  onBannerExpandedChange,
 }: AnnouncementBannerProps) {
   const { lang, t } = useLanguage();
   const [dismissedIds, setDismissedIds] = useState<Set<number>>(() =>
@@ -112,6 +114,16 @@ export default function AnnouncementBanner({
   const safeIdx = visible.length > 0 ? currentIdx % visible.length : 0;
   const active = visible.length > 0 ? visible[safeIdx] : null;
   const activeId = active?.id ?? null;
+  const isBannerExpanded = activeList.length > 0 && visible.length > 0 && Boolean(active);
+
+  const onBannerExpandedChangeRef = useRef(onBannerExpandedChange);
+  useEffect(() => {
+    onBannerExpandedChangeRef.current = onBannerExpandedChange;
+  }, [onBannerExpandedChange]);
+
+  useEffect(() => {
+    onBannerExpandedChangeRef.current?.(isBannerExpanded);
+  }, [isBannerExpanded]);
 
   // Mark currently displayed announcement as seen/read automatically & reset photo carousel index
   useEffect(() => {
@@ -279,7 +291,7 @@ export default function AnnouncementBanner({
         <div
           role="status"
           aria-live="polite"
-          className="pointer-events-auto relative group w-[340px] sm:w-[360px] max-w-[calc(100vw-24px)] h-[220px] sm:h-[236px] rounded-2xl overflow-hidden bg-slate-900 border border-white/12 shadow-2xl select-none"
+          className="pointer-events-auto relative group w-full max-w-[340px] sm:w-[360px] sm:max-w-[calc(100vw-24px)] h-[150px] sm:h-[224px] rounded-xl sm:rounded-2xl overflow-hidden bg-slate-900 border border-white/12 shadow-2xl select-none"
         >
           <div
             key={active.id}
@@ -333,12 +345,12 @@ export default function AnnouncementBanner({
             />
 
             {/* Top & Bottom Readability Scrims */}
-            <div className="pointer-events-none absolute inset-x-0 top-0 h-20 z-[2] bg-gradient-to-b from-slate-950/40 to-transparent" />
-            <div className="pointer-events-none absolute inset-0 z-[2] bg-gradient-to-t from-slate-950/90 via-slate-950/45 to-transparent" />
+            <div className="pointer-events-none absolute inset-x-0 top-0 h-14 sm:h-20 z-[2] bg-gradient-to-b from-slate-950/45 to-transparent" />
+            <div className="pointer-events-none absolute inset-0 z-[2] bg-gradient-to-t from-slate-950/95 via-slate-950/55 via-45% to-transparent" />
 
             {/* Top Floating Controls Row */}
-            <div className="pointer-events-none absolute inset-x-0 top-0 z-10 p-3 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-slate-950/50 backdrop-blur-md text-white border border-white/15 text-[11px] font-medium leading-none shadow-sm">
+            <div className="pointer-events-none absolute inset-x-0 top-0 z-10 p-2.5 sm:p-3 flex items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-slate-950/50 backdrop-blur-md text-white border border-white/15 text-[11px] sm:text-xs font-medium leading-none shadow-sm">
                 <span
                   className={`w-1.5 h-1.5 rounded-full shrink-0 ${severity.overlayDotCls}`}
                 />
@@ -355,11 +367,11 @@ export default function AnnouncementBanner({
                         handlePrevAnnouncement();
                       }}
                       aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
-                      className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                      className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
                     >
-                      <ChevronLeft size={14} />
+                      <ChevronLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                     </button>
-                    <span className="px-1 text-[11px] font-medium text-white/95 tabular-nums leading-none">
+                    <span className="px-1 text-[11px] sm:text-xs font-medium text-white/95 tabular-nums leading-none">
                       {safeIdx + 1}/{visible.length}
                     </span>
                     <button
@@ -369,12 +381,12 @@ export default function AnnouncementBanner({
                         handleNextAnnouncement();
                       }}
                       aria-label={t("ประกาศถัดไป", "Next announcement")}
-                      className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                      className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
                     >
-                      <ChevronRight size={14} />
+                      <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                     </button>
                     <span
-                      className="w-px h-3.5 bg-white/20 mx-0.5"
+                      className="w-px h-3 sm:h-3.5 bg-white/20 mx-0.5"
                       aria-hidden="true"
                     />
                   </>
@@ -386,9 +398,9 @@ export default function AnnouncementBanner({
                     handleDismiss();
                   }}
                   aria-label={t("ปิดประกาศ", "Dismiss announcement")}
-                  className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                  className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
                 >
-                  <X size={14} />
+                  <X className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                 </button>
               </div>
             </div>
@@ -403,9 +415,9 @@ export default function AnnouncementBanner({
                     handlePrevImage();
                   }}
                   aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                  className="absolute left-2.5 top-1/2 -translate-y-1/2 z-10 w-7 h-7 rounded-full bg-slate-950/40 hover:bg-slate-950/65 backdrop-blur-md border border-white/15 text-white flex items-center justify-center opacity-75 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
+                  className="absolute left-2 sm:left-2.5 top-1/2 -translate-y-1/2 z-10 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-950/40 hover:bg-slate-950/65 backdrop-blur-md border border-white/15 text-white flex items-center justify-center opacity-75 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
                 >
-                  <ChevronLeft size={15} />
+                  <ChevronLeft className="w-3.5 h-3.5" />
                 </button>
                 <button
                   type="button"
@@ -414,18 +426,18 @@ export default function AnnouncementBanner({
                     handleNextImage();
                   }}
                   aria-label={t("รูปถัดไป", "Next photo")}
-                  className="absolute right-2.5 top-1/2 -translate-y-1/2 z-10 w-7 h-7 rounded-full bg-slate-950/40 hover:bg-slate-950/65 backdrop-blur-md border border-white/15 text-white flex items-center justify-center opacity-75 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
+                  className="absolute right-2 sm:right-2.5 top-1/2 -translate-y-1/2 z-10 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-950/40 hover:bg-slate-950/65 backdrop-blur-md border border-white/15 text-white flex items-center justify-center opacity-75 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
                 >
-                  <ChevronRight size={15} />
+                  <ChevronRight className="w-3.5 h-3.5" />
                 </button>
               </>
             )}
 
             {/* Bottom Text & Building Action Overlay */}
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-3.5 pb-3 pt-4 flex flex-col items-start">
+            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-2.5 pb-2.5 pt-3 sm:px-3.5 sm:pb-3 sm:pt-4 flex flex-col items-start">
               {activeImages.length > 1 && (
                 <div
-                  className="pointer-events-auto flex items-center gap-1.5 mb-2"
+                  className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 mb-1.5 sm:mb-2"
                   role="tablist"
                   aria-label={t("เลือกรูปภาพประกาศ", "Select announcement photo")}
                 >
@@ -445,10 +457,10 @@ export default function AnnouncementBanner({
                           e.stopPropagation();
                           setImageIdx(idx);
                         }}
-                        className={`h-[6px] rounded-full transition-all duration-300 ease-out cursor-pointer ${
+                        className={`h-1 sm:h-1.5 rounded-full transition-all duration-300 ease-out cursor-pointer ${
                           isActiveDot
-                            ? "w-[18px] bg-white"
-                            : "w-[6px] bg-white/45 hover:bg-white/75"
+                            ? "w-3.5 sm:w-[18px] bg-white"
+                            : "w-1 sm:w-1.5 bg-white/45 hover:bg-white/75"
                         }`}
                       />
                     );
@@ -456,12 +468,12 @@ export default function AnnouncementBanner({
                 </div>
               )}
 
-              <p className="text-[14px] text-white font-semibold leading-snug line-clamp-2 drop-shadow-[0_1px_2px_rgba(0,0,0,0.35)]">
+              <p className="text-[13.5px] sm:text-[15px] text-white font-semibold leading-snug line-clamp-1 sm:line-clamp-2 drop-shadow-[0_1px_2px_rgba(0,0,0,0.4)]">
                 {displayTitle}
               </p>
 
               {trimmedMessage && (
-                <p className="mt-0.5 text-white/85 text-xs leading-relaxed line-clamp-2">
+                <p className="mt-0.5 text-white/85 text-[11.5px] sm:text-[12.5px] leading-snug sm:leading-relaxed line-clamp-1">
                   {trimmedMessage}
                 </p>
               )}
@@ -478,16 +490,16 @@ export default function AnnouncementBanner({
                       ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
                       : ""
                   }`}
-                  className="pointer-events-auto mt-2 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-md border border-white/15 text-white text-xs font-medium max-w-full transition-colors cursor-pointer"
+                  className="pointer-events-auto mt-1.5 sm:mt-2 inline-flex items-center gap-1 sm:gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-md border border-white/15 text-white text-[11px] sm:text-xs font-medium max-w-full transition-colors cursor-pointer"
                 >
-                  <MapPin size={12} className="shrink-0 text-white/90" />
+                  <MapPin className="w-3 h-3 shrink-0 text-white/90" />
                   <span className="truncate">
                     {getBuildingName(linkedBuilding, lang)}
                     {linkedBuilding.is_active === false
                       ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
                       : ""}
                   </span>
-                  <ArrowUpRight size={12} className="shrink-0 text-white/80" />
+                  <ArrowUpRight className="w-3 h-3 shrink-0 text-white/80" />
                 </button>
               )}
             </div>
@@ -501,7 +513,7 @@ export default function AnnouncementBanner({
       <div
         role="status"
         aria-live="polite"
-        className="pointer-events-auto relative w-[340px] sm:w-[360px] max-w-[calc(100vw-24px)] rounded-2xl overflow-hidden bg-slate-900/90 backdrop-blur-xl text-white border border-white/12 shadow-2xl select-none"
+        className="pointer-events-auto relative w-full max-w-[340px] sm:w-[360px] sm:max-w-[calc(100vw-24px)] min-h-[112px] sm:min-h-[156px] rounded-xl sm:rounded-2xl overflow-hidden bg-slate-900/90 backdrop-blur-xl text-white border border-white/12 shadow-2xl select-none flex flex-col"
       >
         {/* Subtle priority-tinted corner ambient whisper */}
         <div
@@ -510,7 +522,10 @@ export default function AnnouncementBanner({
           style={{ background: severity.ambientGlow }}
         />
 
-        <div key={active.id} className="relative announcement-fade-in">
+        <div
+          key={active.id}
+          className="relative flex-1 flex flex-col justify-between announcement-fade-in"
+        >
           {/* Full-card tap target for opening the dark reading modal */}
           {onOpenDetail && (
             <button
@@ -525,8 +540,8 @@ export default function AnnouncementBanner({
           )}
 
           {/* Top Controls Row — exact same padding & alignment as Photo Card */}
-          <div className="pointer-events-none relative z-10 p-3 flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/10 text-white border border-white/10 text-[11px] font-medium leading-none">
+          <div className="pointer-events-none relative z-10 p-2.5 sm:p-3 flex items-center justify-between gap-2">
+            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-white/10 text-white border border-white/10 text-[11px] sm:text-xs font-medium leading-none">
               <span
                 className={`w-1.5 h-1.5 rounded-full shrink-0 ${severity.overlayDotCls}`}
               />
@@ -543,11 +558,11 @@ export default function AnnouncementBanner({
                       handlePrevAnnouncement();
                     }}
                     aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
-                    className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                    className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
                   >
-                    <ChevronLeft size={14} />
+                    <ChevronLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   </button>
-                  <span className="px-1 text-[11px] font-medium text-white/95 tabular-nums leading-none">
+                  <span className="px-1 text-[11px] sm:text-xs font-medium text-white/95 tabular-nums leading-none">
                     {safeIdx + 1}/{visible.length}
                   </span>
                   <button
@@ -557,12 +572,12 @@ export default function AnnouncementBanner({
                       handleNextAnnouncement();
                     }}
                     aria-label={t("ประกาศถัดไป", "Next announcement")}
-                    className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                    className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
                   >
-                    <ChevronRight size={14} />
+                    <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
                   </button>
                   <span
-                    className="w-px h-3.5 bg-white/20 mx-0.5"
+                    className="w-px h-3 sm:h-3.5 bg-white/20 mx-0.5"
                     aria-hidden="true"
                   />
                 </>
@@ -574,20 +589,20 @@ export default function AnnouncementBanner({
                   handleDismiss();
                 }}
                 aria-label={t("ปิดประกาศ", "Dismiss announcement")}
-                className="w-6 h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
               >
-                <X size={14} />
+                <X className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
               </button>
             </div>
           </div>
 
           {/* Title, Body & Optional Building Action */}
-          <div className="pointer-events-none relative z-10 px-3.5 pt-0.5 pb-3.5 flex flex-col items-start">
-            <p className="text-[15px] font-semibold text-white leading-snug">
+          <div className="pointer-events-none relative z-10 px-2.5 pt-0.5 pb-2.5 sm:px-3.5 sm:pt-0.5 sm:pb-3.5 flex flex-col items-start">
+            <p className="text-[13.5px] sm:text-[15px] font-semibold text-white leading-snug line-clamp-1 sm:line-clamp-2">
               {displayTitle}
             </p>
             {trimmedMessage && (
-              <p className="mt-1 text-[12.5px] leading-relaxed text-slate-300 whitespace-pre-line line-clamp-4">
+              <p className="mt-0.5 sm:mt-1 text-[11.5px] sm:text-[12.5px] leading-snug sm:leading-relaxed text-slate-300 whitespace-pre-line line-clamp-1 sm:line-clamp-4">
                 {trimmedMessage}
               </p>
             )}
@@ -604,16 +619,16 @@ export default function AnnouncementBanner({
                     ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
                     : ""
                 }`}
-                className="pointer-events-auto mt-2.5 inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-md border border-white/15 text-white text-xs font-medium max-w-full transition-colors cursor-pointer"
+                className="pointer-events-auto mt-1.5 sm:mt-2.5 inline-flex items-center gap-1 sm:gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-md border border-white/15 text-white text-[11px] sm:text-xs font-medium max-w-full transition-colors cursor-pointer"
               >
-                <MapPin size={12} className="shrink-0 text-white/90" />
+                <MapPin className="w-3 h-3 shrink-0 text-white/90" />
                 <span className="truncate">
                   {getBuildingName(linkedBuilding, lang)}
                   {linkedBuilding.is_active === false
                     ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
                     : ""}
                 </span>
-                <ArrowUpRight size={12} className="shrink-0 text-white/80" />
+                <ArrowUpRight className="w-3 h-3 shrink-0 text-white/80" />
               </button>
             )}
           </div>

@@ -244,17 +244,19 @@ func CreateDepartment(c *gin.Context) {
 		return
 	}
 	_ = keywords.SyncBuildingKeywords(config.DB, item.NodeID)
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "department_create",
-		ActionLabel: "แก้ไขข้อมูลตึก",
-		EntityType:  "department",
-		EntityID:    item.ID,
-		BadgeText:   node.BadgeLabel,
-		TargetTitle: node.Name,
-		Summary:     fmt.Sprintf("เพิ่มแผนก \"%s\" (%s)", item.Name, item.Floor),
-		Before:      nil,
-		After:       item,
-	})
+	if shouldAuditVersion(node.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "department_create",
+			ActionLabel: "แก้ไขข้อมูลตึก",
+			EntityType:  "department",
+			EntityID:    item.ID,
+			BadgeText:   node.BadgeLabel,
+			TargetTitle: node.Name,
+			Summary:     fmt.Sprintf("เพิ่มแผนก \"%s\" (%s)", item.Name, item.Floor),
+			Before:      nil,
+			After:       item,
+		})
+	}
 	c.JSON(http.StatusCreated, item)
 }
 
@@ -306,17 +308,19 @@ func UpdateDepartment(c *gin.Context) {
 	if oldNodeID != 0 && oldNodeID != item.NodeID {
 		_ = keywords.SyncBuildingKeywords(config.DB, oldNodeID)
 	}
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "department_update",
-		ActionLabel: "แก้ไขข้อมูลตึก",
-		EntityType:  "department",
-		EntityID:    item.ID,
-		BadgeText:   node.BadgeLabel,
-		TargetTitle: node.Name,
-		Summary:     fmt.Sprintf("อัปเดตแผนก \"%s\" (%s)", item.Name, item.Floor),
-		Before:      beforeSnap,
-		After:       item,
-	})
+	if shouldAuditVersion(node.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "department_update",
+			ActionLabel: "แก้ไขข้อมูลตึก",
+			EntityType:  "department",
+			EntityID:    item.ID,
+			BadgeText:   node.BadgeLabel,
+			TargetTitle: node.Name,
+			Summary:     fmt.Sprintf("อัปเดตแผนก \"%s\" (%s)", item.Name, item.Floor),
+			Before:      beforeSnap,
+			After:       item,
+		})
+	}
 	c.JSON(http.StatusOK, item)
 }
 
@@ -344,17 +348,19 @@ func DeleteDepartment(c *gin.Context) {
 	if targetTitle == "" {
 		targetTitle = fmt.Sprintf("อาคาร #%d", before.NodeID)
 	}
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "department_delete",
-		ActionLabel: "แก้ไขข้อมูลตึก",
-		EntityType:  "department",
-		EntityID:    before.ID,
-		BadgeText:   node.BadgeLabel,
-		TargetTitle: targetTitle,
-		Summary:     fmt.Sprintf("ลบแผนก \"%s\" (%s)", before.Name, before.Floor),
-		Before:      before,
-		After:       nil,
-	})
+	if shouldAuditVersion(node.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "department_delete",
+			ActionLabel: "แก้ไขข้อมูลตึก",
+			EntityType:  "department",
+			EntityID:    before.ID,
+			BadgeText:   node.BadgeLabel,
+			TargetTitle: targetTitle,
+			Summary:     fmt.Sprintf("ลบแผนก \"%s\" (%s)", before.Name, before.Floor),
+			Before:      before,
+			After:       nil,
+		})
+	}
 	c.JSON(http.StatusOK, gin.H{"message": "ลบแผนกเรียบร้อยแล้ว", "id": id})
 }
 

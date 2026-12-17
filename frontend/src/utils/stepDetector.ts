@@ -11,8 +11,11 @@ export const STEP_LENGTH_DEFAULT_M = 0.65;
 /** Minimum refractory period between step peaks (ms) — blocks hand tremor double-counts. */
 export const STEP_REFRACTORY_MS = 320;
 
-/** Filtered linear acceleration peak threshold (m/s^2) tuned to ignore standing hand-shakes. */
-export const STEP_PEAK_THRESHOLD_MPS2 = 1.35;
+/** Filtered vertical acceleration peak threshold (m/s^2) tuned for chest-held walking. */
+export const STEP_PEAK_THRESHOLD_MPS2 = 0.95;
+
+/** Minimum peak-to-valley amplitude (m/s^2) required to reject flat vibration and tremors. */
+export const STEP_PEAK_TO_VALLEY_MIN_MPS2 = 1.1;
 
 /** Consecutive rhythmic peaks required before entering active walking state. */
 export const STEP_CONFIRM_COUNT = 2;
@@ -28,6 +31,9 @@ export const GRAVITY_LP_TAU_S = 0.25;
 
 /** First-order low-pass time constant (s) for smoothing high-frequency hand jitter (~3.2 Hz cutoff). */
 export const SIGNAL_LP_TAU_S = 0.05;
+
+/** Consecutive all-zero linear acceleration samples before falling back to accelerationIncludingGravity. */
+export const ZERO_LINEAR_FALLBACK_SAMPLES = 10;
 
 export type StepDetectorStatus = "active" | "unsupported" | "denied" | "idle";
 
@@ -63,6 +69,7 @@ export interface StepDetectionConfig {
   stepLengthM?: number;
   refractoryMs?: number;
   peakThresholdMps2?: number;
+  peakToValleyMinMps2?: number;
   confirmCount?: number;
   confirmWindowMs?: number;
   idleTimeoutMs?: number;
@@ -107,6 +114,8 @@ export function createStepDetectionEngine(
   const stepLengthM = config.stepLengthM ?? STEP_LENGTH_DEFAULT_M;
   const refractoryMs = config.refractoryMs ?? STEP_REFRACTORY_MS;
   const peakThresholdMps2 = config.peakThresholdMps2 ?? STEP_PEAK_THRESHOLD_MPS2;
+  const peakToValleyMinMps2 =
+    config.peakToValleyMinMps2 ?? STEP_PEAK_TO_VALLEY_MIN_MPS2;
   const confirmCount = Math.max(1, config.confirmCount ?? STEP_CONFIRM_COUNT);
   const confirmWindowMs = config.confirmWindowMs ?? STEP_CONFIRM_WINDOW_MS;
   const idleTimeoutMs = config.idleTimeoutMs ?? STEP_IDLE_TIMEOUT_MS;
@@ -122,6 +131,7 @@ export function createStepDetectionEngine(
   let filteredMag = 0;
   let prevFilteredMag = 0;
   let prevPrevFilteredMag = 0;
+  let valleySinceLastPeak = 0;
 
   let lastSampleAtMs = 0;
   let prevSampleAtMs = 0;
@@ -131,6 +141,9 @@ export function createStepDetectionEngine(
   let consecutiveCadenceSteps = 0;
   let lastPeakCandidateAtMs = 0;
   let lastConfirmedStepAtMs = 0;
+  let consecutiveZeroLinearSamples = 0;
+  let hasEverSeenNonZeroLinear = false;
+  let ignoreLinearAcceleration = false;
 
   const reset = () => {
     const wasWalking = isWalking;
@@ -142,6 +155,7 @@ export function createStepDetectionEngine(
     filteredMag = 0;
     prevFilteredMag = 0;
     prevPrevFilteredMag = 0;
+    valleySinceLastPeak = 0;
     lastSampleAtMs = 0;
     prevSampleAtMs = 0;
     isWalking = false;
@@ -149,6 +163,9 @@ export function createStepDetectionEngine(
     consecutiveCadenceSteps = 0;
     lastPeakCandidateAtMs = 0;
     lastConfirmedStepAtMs = 0;
+    consecutiveZeroLinearSamples = 0;
+    hasEverSeenNonZeroLinear = false;
+    ignoreLinearAcceleration = false;
     if (wasWalking) {
       callbacks.onWalkingStateChange?.(false);
     }
@@ -199,11 +216,33 @@ export function createStepDetectionEngine(
     let ly = 0;
     let lz = 0;
 
-    if (hasLinear) {
-      lx = sample.ax as number;
-      ly = sample.ay as number;
-      lz = sample.az as number;
-    } else if (hasGravity) {
+    let useLinear = hasLinear && !ignoreLinearAcceleration;
+    if (useLinear) {
+      const ax = sample.ax as number;
+      const ay = sample.ay as number;
+      const az = sample.az as number;
+      const isZeroVector =
+        Math.abs(ax) < 1e-6 && Math.abs(ay) < 1e-6 && Math.abs(az) < 1e-6;
+      if (isZeroVector) {
+        if (!hasEverSeenNonZeroLinear) {
+          consecutiveZeroLinearSamples += 1;
+          if (
+            consecutiveZeroLinearSamples >= ZERO_LINEAR_FALLBACK_SAMPLES &&
+            hasGravity
+          ) {
+            ignoreLinearAcceleration = true;
+            useLinear = false;
+          }
+        }
+      } else {
+        hasEverSeenNonZeroLinear = true;
+        consecutiveZeroLinearSamples = 0;
+      }
+    }
+
+    // Always keep low-pass gravity vector updated whenever accelerationIncludingGravity is present
+    // so vertical-axis projection (a · ĝ) works even when using sensor-fused ev.acceleration.
+    if (hasGravity) {
       const gx = sample.gx as number;
       const gy = sample.gy as number;
       const gz = sample.gz as number;
@@ -218,23 +257,36 @@ export function createStepDetectionEngine(
         gravY += (gy - gravY) * alphaG;
         gravZ += (gz - gravZ) * alphaG;
       }
+    }
+
+    if (useLinear) {
+      lx = sample.ax as number;
+      ly = sample.ay as number;
+      lz = sample.az as number;
+    } else if (hasGravity) {
       // High-pass: isolate dynamic body motion from estimated gravity vector
-      lx = gx - gravX;
-      ly = gy - gravY;
-      lz = gz - gravZ;
+      lx = (sample.gx as number) - gravX;
+      ly = (sample.gy as number) - gravY;
+      lz = (sample.gz as number) - gravZ;
     } else {
       checkIdle(nowMs);
       return false;
     }
 
-    // 2. Orientation-independent magnitude + low-pass tremor smoothing
-    const rawMag = Math.hypot(lx, ly, lz);
+    // 2. Vertical-axis projection (a · ĝ) when gravity vector is known (rejects lateral hand sway);
+    //    gracefully falls back to 3D magnitude when only linear (ax, ay, az) is supplied.
+    const gravNorm = gravityInitialized ? Math.hypot(gravX, gravY, gravZ) : 0;
+    const rawSignal =
+      gravNorm > 3.0
+        ? (lx * gravX + ly * gravY + lz * gravZ) / gravNorm
+        : Math.hypot(lx, ly, lz);
     const alphaS = 1 - Math.exp(-dtSec / signalLpTauS);
 
     if (!signalInitialized) {
-      filteredMag = rawMag;
-      prevFilteredMag = rawMag;
-      prevPrevFilteredMag = rawMag;
+      filteredMag = rawSignal;
+      prevFilteredMag = rawSignal;
+      prevPrevFilteredMag = rawSignal;
+      valleySinceLastPeak = Math.min(0, rawSignal);
       signalInitialized = true;
       prevSampleAtMs = nowMs;
       lastSampleAtMs = nowMs;
@@ -243,7 +295,10 @@ export function createStepDetectionEngine(
 
     prevPrevFilteredMag = prevFilteredMag;
     prevFilteredMag = filteredMag;
-    filteredMag += (rawMag - filteredMag) * alphaS;
+    filteredMag += (rawSignal - filteredMag) * alphaS;
+    if (filteredMag < valleySinceLastPeak) {
+      valleySinceLastPeak = filteredMag;
+    }
 
     const peakTimeMs = prevSampleAtMs || nowMs;
     prevSampleAtMs = nowMs;
@@ -252,9 +307,17 @@ export function createStepDetectionEngine(
     // 3. Evaluate idle timeout before checking new peak
     checkIdle(nowMs);
 
-    // 4. Local peak detection with refractory period & rhythmic cadence confirmation
+    // 4. Local peak detection with peak-to-valley amplitude, refractory period & rhythmic cadence
+    // On the very first step from standstill (no prior step trough yet), require amplitude >= peakThresholdMps2;
+    // on all subsequent steps, enforce full peak-to-valley >= peakToValleyMinMps2 (1.1 m/s^2).
+    const peakToValley = prevFilteredMag - valleySinceLastPeak;
+    const requiredAmplitude =
+      !isWalking && consecutiveCadenceSteps === 0
+        ? peakThresholdMps2
+        : peakToValleyMinMps2;
     const isLocalPeak =
       prevFilteredMag >= peakThresholdMps2 &&
+      peakToValley >= requiredAmplitude &&
       prevFilteredMag > prevPrevFilteredMag &&
       prevFilteredMag >= filteredMag;
 
@@ -268,6 +331,9 @@ export function createStepDetectionEngine(
     ) {
       return false;
     }
+
+    // Reset valley tracker safely to <= 0 so the next step's peak-to-valley check starts cleanly
+    valleySinceLastPeak = Math.min(0, filteredMag);
 
     let emittedStep = false;
 
@@ -383,10 +449,7 @@ export function createDeviceMotionStepDetector(
   const handleDeviceMotion = (ev: DeviceMotionEvent) => {
     const acc = ev.acceleration;
     const accG = ev.accelerationIncludingGravity;
-    const timestampMs =
-      typeof performance !== "undefined" && typeof performance.now === "function"
-        ? performance.now()
-        : Date.now();
+    const timestampMs = Date.now();
 
     engine.processSample({
       ax: acc?.x ?? null,
@@ -427,11 +490,7 @@ export function createDeviceMotionStepDetector(
       window.addEventListener("devicemotion", handleDeviceMotion, true);
       listening = true;
       idleTimerId = window.setInterval(() => {
-        const nowMs =
-          typeof performance !== "undefined" && typeof performance.now === "function"
-            ? performance.now()
-            : Date.now();
-        engine.checkIdle(nowMs);
+        engine.checkIdle(Date.now());
       }, 250);
       setStatus("active");
     } catch {

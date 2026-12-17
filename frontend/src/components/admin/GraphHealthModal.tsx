@@ -16,251 +16,44 @@ import {
     X,
 } from "lucide-react";
 import type { MapEdge, MapNode } from "@/lib/api";
-import { isWithinHospitalBounds } from "@/utils/gpsFilter";
+import {
+    analyzeRoutingGraphHealth,
+    type GraphHealthDuplicateEdge,
+    type GraphHealthIsland,
+    type GraphHealthReport,
+} from "@/utils/graphHealth";
 
-export interface GraphHealthIsland {
-    id: string;
-    nodeCount: number;
-    buildingCount: number;
-    sampleLabel: string;
-    lat: number;
-    lng: number;
+export {
+    analyzeRoutingGraphHealth,
+    type GraphHealthDuplicateEdge,
+    type GraphHealthIsland,
+    type GraphHealthReport,
+};
+
+interface GraphHealthModalProps {
+    open: boolean;
+    onClose: () => void;
+    nodes: MapNode[];
+    edges: MapEdge[];
+    report?: GraphHealthReport;
+    versionName?: string;
+    onFocusLocation: (target: { lat: number; lng: number; label?: string }) => void;
 }
 
-export interface GraphHealthDuplicateEdge {
-    pairKey: string;
-    fromNodeId: number;
-    toNodeId: number;
-    fromLabel: string;
-    toLabel: string;
-    count: number;
-    lat: number;
-    lng: number;
-}
-
-export interface GraphHealthReport {
-    unconnectedBuildings: MapNode[];
-    unconnectedArrivalPoints: MapNode[];
-    orphanJunctions: MapNode[];
-    disconnectedIslands: GraphHealthIsland[];
-    duplicateEdges: GraphHealthDuplicateEdge[];
-    outOfBoundsNodes: MapNode[];
-    totalIssues: number;
-    activeEdgeCount: number;
-    mainComponentNodeCount: number;
-}
-
-/**
- * Pure client-side analyzer for the currently loaded map version's routing graph.
- * Strictly advisory (read-only).
- */
-export function analyzeRoutingGraphHealth(
-    nodes: MapNode[],
-    edges: MapEdge[]
-): GraphHealthReport {
-    const nodeById = new Map<number, MapNode>();
-    for (const n of nodes) {
-        nodeById.set(n.id, n);
-    }
-
-    const anyDegree = new Map<number, number>();
-    const activeAdj = new Map<number, Set<number>>();
-    const pairEdgeCount = new Map<string, { a: number; b: number; count: number }>();
-    let activeEdgeCount = 0;
-
-    for (const edge of edges) {
-        const a = edge.from_node;
-        const b = edge.to_node;
-        if (!nodeById.has(a) || !nodeById.has(b)) continue;
-
-        anyDegree.set(a, (anyDegree.get(a) ?? 0) + 1);
-        anyDegree.set(b, (anyDegree.get(b) ?? 0) + 1);
-
-        const lo = Math.min(a, b);
-        const hi = Math.max(a, b);
-        const pairKey = `${lo}-${hi}`;
-        const existingPair = pairEdgeCount.get(pairKey);
-        if (existingPair) {
-            existingPair.count += 1;
-        } else {
-            pairEdgeCount.set(pairKey, { a: lo, b: hi, count: 1 });
-        }
-
-        if (edge.is_active) {
-            activeEdgeCount += 1;
-            if (!activeAdj.has(a)) activeAdj.set(a, new Set());
-            if (!activeAdj.has(b)) activeAdj.set(b, new Set());
-            activeAdj.get(a)!.add(b);
-            activeAdj.get(b)!.add(a);
-        }
-    }
-
-    // Closed buildings (is_active === false) and their Orange arrival points are skipped from alerts
-    const closedBuildingIds = new Set<number>();
-    for (const n of nodes) {
-        if (n.is_building && n.is_active === false) closedBuildingIds.add(n.id);
-    }
-    const isClosedArrival = (n: MapNode) =>
-        n.is_active === false ||
-        (n.building_node_id != null && closedBuildingIds.has(n.building_node_id));
-
-    // Track active Orange building arrival points (node_type === "building_entrance") connected to active edges
-    const buildingsWithConnectedArrival = new Set<number>();
-    for (const n of nodes) {
-        if (
-            !n.is_building &&
-            n.node_type === "building_entrance" &&
-            !isClosedArrival(n) &&
-            n.building_node_id &&
-            (activeAdj.get(n.id)?.size ?? 0) > 0
-        ) {
-            buildingsWithConnectedArrival.add(n.building_node_id);
-        }
-    }
-
-    // 1. Active Green buildings with neither a connected Orange arrival point nor a direct active edge (legacy fallback)
-    const unconnectedBuildings = nodes.filter(
-        (n) =>
-            n.is_building &&
-            n.is_active !== false &&
-            !buildingsWithConnectedArrival.has(n.id) &&
-            (activeAdj.get(n.id)?.size ?? 0) === 0
+export default function GraphHealthModal({
+    open,
+    onClose,
+    nodes,
+    edges,
+    report: providedReport,
+    versionName,
+    onFocusLocation,
+}: GraphHealthModalProps) {
+    const computedReport = useMemo(
+        () => (providedReport ? null : analyzeRoutingGraphHealth(nodes, edges)),
+        [providedReport, nodes, edges]
     );
-
-    // 1b. Active Orange arrival points with 0 active connected path edges (skipping closed buildings)
-    const unconnectedArrivalPoints = nodes.filter(
-        (n) =>
-            !n.is_building &&
-            n.node_type === "building_entrance" &&
-            !isClosedArrival(n) &&
-            (activeAdj.get(n.id)?.size ?? 0) === 0
-    );
-
-    // 2. Orphan non-building Blue path/junction nodes with 0 edges at all (excluding Orange arrival points to avoid double-counting)
-    const orphanJunctions = nodes.filter(
-        (n) =>
-            !n.is_building &&
-            n.node_type !== "building_entrance" &&
-            (anyDegree.get(n.id) ?? 0) === 0
-    );
-
-    // 3. Disconnected sub-graphs / isolated islands (BFS across nodes with >= 1 active edge)
-    const visited = new Set<number>();
-    const components: number[][] = [];
-    for (const nodeId of activeAdj.keys()) {
-        if (visited.has(nodeId)) continue;
-        const queue: number[] = [nodeId];
-        visited.add(nodeId);
-        const comp: number[] = [];
-        while (queue.length > 0) {
-            const curr = queue.shift()!;
-            comp.push(curr);
-            const neighbors = activeAdj.get(curr);
-            if (!neighbors) continue;
-            for (const next of neighbors) {
-                if (!visited.has(next)) {
-                    visited.add(next);
-                    queue.push(next);
-                }
-            }
-        }
-        components.push(comp);
-    }
-
-    components.sort((a, b) => b.length - a.length);
-            const mainComponentNodeCount = components[0]?.length ?? 0;
-
-            const disconnectedIslands: GraphHealthIsland[] = components
-                .slice(1)
-                .map((comp, idx) => {
-                    const compNodes = comp
-                        .map((id) => nodeById.get(id))
-                        .filter((n): n is MapNode => Boolean(n));
-                    const buildingNodes = compNodes.filter((n) => n.is_building);
-                    const anchor = buildingNodes[0] ?? compNodes[0];
-                    const names = (buildingNodes.length > 0 ? buildingNodes : compNodes)
-                        .slice(0, 2)
-                        .map((n) => n.name || `จุด #${n.id}`);
-                    const extra =
-                        (buildingNodes.length > 0 ? buildingNodes.length : compNodes.length) -
-                        names.length;
-                    return {
-                        id: `island-${idx + 1}`,
-                        nodeCount: comp.length,
-                        buildingCount: buildingNodes.length,
-                        sampleLabel:
-                            extra > 0 ? `${names.join(", ")} และอีก ${extra} จุด` : names.join(", "),
-                        lat: anchor?.lat ?? 17.1633,
-                        lng: anchor?.lng ?? 104.1581,
-                    };
-                });
-
-            // 4. Legacy duplicate undirected edges
-            const duplicateEdges: GraphHealthDuplicateEdge[] = [];
-            for (const [pairKey, info] of pairEdgeCount.entries()) {
-                if (info.count <= 1) continue;
-                const nodeA = nodeById.get(info.a);
-                const nodeB = nodeById.get(info.b);
-                if (!nodeA || !nodeB) continue;
-                duplicateEdges.push({
-                    pairKey,
-                    fromNodeId: nodeA.id,
-                    toNodeId: nodeB.id,
-                    fromLabel: nodeA.name || `จุด #${nodeA.id}`,
-                    toLabel: nodeB.name || `จุด #${nodeB.id}`,
-                    count: info.count,
-                    lat: (nodeA.lat + nodeB.lat) / 2,
-                    lng: (nodeA.lng + nodeB.lng) / 2,
-                });
-            }
-
-            // 5. Nodes outside HOSPITAL_BOUNDS
-            const outOfBoundsNodes = nodes.filter(
-                (n) => !isWithinHospitalBounds(n.lat, n.lng)
-            );
-
-            const totalIssues =
-                unconnectedBuildings.length +
-                unconnectedArrivalPoints.length +
-                orphanJunctions.length +
-                disconnectedIslands.length +
-                duplicateEdges.length +
-                outOfBoundsNodes.length;
-
-            return {
-                unconnectedBuildings,
-                unconnectedArrivalPoints,
-                orphanJunctions,
-                disconnectedIslands,
-                duplicateEdges,
-                outOfBoundsNodes,
-                totalIssues,
-                activeEdgeCount,
-                mainComponentNodeCount,
-            };
-        }
-
-        interface GraphHealthModalProps {
-            open: boolean;
-            onClose: () => void;
-            nodes: MapNode[];
-            edges: MapEdge[];
-            versionName?: string;
-            onFocusLocation: (target: { lat: number; lng: number; label?: string }) => void;
-        }
-
-        export default function GraphHealthModal({
-            open,
-            onClose,
-            nodes,
-            edges,
-            versionName,
-            onFocusLocation,
-        }: GraphHealthModalProps) {
-            const report = useMemo(
-                () => analyzeRoutingGraphHealth(nodes, edges),
-                [nodes, edges]
-            );
+    const report = providedReport ?? computedReport!;
 
             if (!open) return null;
 

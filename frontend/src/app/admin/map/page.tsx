@@ -30,10 +30,13 @@ import {
   Crosshair,
   DoorOpen,
   ExternalLink,
+  Eye,
+  EyeOff,
   Footprints,
   GitBranch,
   GitMerge,
   Globe,
+  Group,
   Info,
   Keyboard,
   Layers,
@@ -55,6 +58,7 @@ import {
   Redo2,
   Repeat,
   RotateCcw,
+  RotateCw,
   Route,
   Save,
   Scissors,
@@ -68,6 +72,7 @@ import {
   Type,
   Umbrella,
   Undo2,
+  Ungroup,
   Unlock,
   Upload,
   UploadCloud,
@@ -88,6 +93,7 @@ import BuildingPicker3D from "@/components/admin/BuildingPicker3D";
 import StudioLayersTab, {
   type StudioLayerItem,
 } from "@/components/admin/StudioLayersTab";
+import StudioColorPalette from "@/components/admin/StudioColorPalette";
 import InlineNumberInput from "@/components/admin/InlineNumberInput";
 import GraphHealthModal, {
   analyzeRoutingGraphHealth,
@@ -115,12 +121,47 @@ import {
   type Custom3DPart,
   type CustomMapElement,
   type CustomMapElementKind,
+  type Map3DGroup,
   type Map3DOverridesPayload,
   type MapViewMode,
   type SakonHospital3DDataset,
   type WalkwayLineOverride,
 } from "@/lib/hospital3d";
+import {
+  adjustGroupVerticalPayload,
+  applyColorToGroupMembers,
+  computeGroupBounds,
+  computeGroupCentroidFromPayload,
+  createFlatGroupInPayload,
+  duplicateGroupInPayload,
+  extractGroupMembers,
+  isColorableGroupMember,
+  pruneEmptyGroups,
+  rotateGroupPayload,
+  scaleGroupPayload,
+  toggleMultiSelection,
+  translateGroupPayload,
+  ungroupInPayload,
+} from "@/utils/group3dMath";
 import { calculateDistanceMeters } from "@/lib/hospital";
+import {
+  DEFAULT_RECENT_COLOR_SLOTS,
+  RECENT_COLORS_STORAGE_KEY,
+  hydrateRecentColors,
+  normalizeHexColor,
+  pushRecentColor,
+} from "@/utils/recentColors";
+
+const DEFAULT_3D_STUDIO_COLORS: string[] = WALL_MAP_COLOR_PRESETS.map(
+  (preset) => normalizeHexColor(preset.color) ?? preset.color.toUpperCase()
+);
+
+const WALL_MAP_COLOR_LABELS: Record<string, string> = Object.fromEntries(
+  WALL_MAP_COLOR_PRESETS.map((preset) => [
+    normalizeHexColor(preset.color) ?? preset.color.toUpperCase(),
+    preset.label,
+  ])
+);
 
 const ELEMENT_PALETTE: {
   kind: CustomMapElementKind;
@@ -380,6 +421,42 @@ export default function AdminMapPage() {
   });
   const [lockedIds, setLockedIds] = useState<Set<string>>(() => new Set());
   const [layerSearch, setLayerSearch] = useState("");
+  const [recentColors3D, setRecentColors3D] = useState<string[]>(
+    () => DEFAULT_3D_STUDIO_COLORS
+  );
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(RECENT_COLORS_STORAGE_KEY);
+      if (raw) {
+        setRecentColors3D(
+          hydrateRecentColors(
+            raw,
+            DEFAULT_3D_STUDIO_COLORS,
+            DEFAULT_RECENT_COLOR_SLOTS
+          )
+        );
+      }
+    } catch {
+      // Ignore storage access errors (private mode / quota / SSR)
+    }
+  }, []);
+
+  const recordRecentColor3D = useCallback((color: string) => {
+    setRecentColors3D((prev) => {
+      const next = pushRecentColor(prev, color, DEFAULT_RECENT_COLOR_SLOTS);
+      if (next === prev) return prev;
+      try {
+        window.localStorage.setItem(
+          RECENT_COLORS_STORAGE_KEY,
+          JSON.stringify(next)
+        );
+      } catch {
+        // Ignore storage write errors
+      }
+      return next;
+    });
+  }, []);
   const toggleLockId = useCallback((id: string) => {
     setLockedIds((prev) => {
       const next = new Set(prev);
@@ -537,13 +614,59 @@ export default function AdminMapPage() {
   const isSavingAllPendingRef = useRef(false);
   const [shortcutsHelpOpen, setShortcutsHelpOpen] = useState(false);
   const saveSeqRef = useRef(0);
+  const loadVersionSeqRef = useRef(0);
+  const editMutationSeqRef = useRef(0);
   const lastSavedOverrides3DRef = useRef<Map3DOverridesPayload>(
     EMPTY_MAP_3D_OVERRIDES
   );
   const overrides3DRef = useRef(overrides3D);
-  useEffect(() => {
-    overrides3DRef.current = overrides3D;
-  }, [overrides3D]);
+  const hasUnsaved3DRef = useRef(hasUnsaved3D);
+  const selected3DRef = useRef<Building3DOverride | null>(selected3D);
+  selected3DRef.current = selected3D;
+
+  const setHasUnsaved3DState = useCallback((next: boolean) => {
+    hasUnsaved3DRef.current = next;
+    setHasUnsaved3D(next);
+  }, []);
+
+  const commitOverrides3D = useCallback(
+    (
+      nextOrUpdater:
+        | Map3DOverridesPayload
+        | ((curr: Map3DOverridesPayload) => Map3DOverridesPayload),
+      options?: { markUnsaved?: boolean; countMutation?: boolean }
+    ): Map3DOverridesPayload => {
+      const next =
+        typeof nextOrUpdater === "function"
+          ? nextOrUpdater(overrides3DRef.current)
+          : nextOrUpdater;
+      overrides3DRef.current = next;
+      if (options?.countMutation !== false) {
+        editMutationSeqRef.current += 1;
+      }
+      if (options?.markUnsaved) {
+        setHasUnsaved3DState(true);
+      }
+      setOverrides3D(next);
+      return next;
+    },
+    [setHasUnsaved3DState]
+  );
+
+  const flushActiveEditableInput = useCallback(() => {
+    if (typeof document === "undefined") return;
+    const active = document.activeElement;
+    if (!(active instanceof HTMLElement)) return;
+    const tag = active.tagName;
+    if (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      active.isContentEditable
+    ) {
+      active.blur();
+    }
+  }, []);
   const [clickToMove3D, setClickToMove3D] = useState(false);
   const [clickToPlace3D, setClickToPlace3D] = useState(false);
   const [placingBuildingNodeId, setPlacingBuildingNodeId] = useState<
@@ -556,6 +679,34 @@ export default function AdminMapPage() {
   const [continuousPlaceMode, setContinuousPlaceMode] = useState(false);
   const [selectedElementId, setSelectedElementId] = useState<string | null>(
     null
+  );
+  const [selectedGroupId, setSelectedGroupId] = useState<string | null>(null);
+  const [editingGroupChildId, setEditingGroupChildId] = useState<string | null>(
+    null
+  );
+  const [checkedGroupMemberIds, setCheckedGroupMemberIds] = useState<
+    Set<string>
+  >(() => new Set());
+  const prevCheckedGroupIdRef = useRef<string | null>(null);
+  const [multiSelectedIds, setMultiSelectedIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const multiSelectedIdsRef = useRef<Set<string>>(multiSelectedIds);
+  multiSelectedIdsRef.current = multiSelectedIds;
+
+  const commitMultiSelectedIds = useCallback(
+    (
+      nextOrUpdater: Set<string> | ((prev: Set<string>) => Set<string>)
+    ): Set<string> => {
+      const next =
+        typeof nextOrUpdater === "function"
+          ? nextOrUpdater(multiSelectedIdsRef.current)
+          : nextOrUpdater;
+      multiSelectedIdsRef.current = next;
+      setMultiSelectedIds(next);
+      return next;
+    },
+    []
   );
   const [editVertices3D, setEditVertices3D] = useState(false);
   const [nudgeStepM, setNudgeStepM] = useState<number>(0.5);
@@ -576,6 +727,7 @@ export default function AdminMapPage() {
       selected3D: Building3DOverride | null;
       selected3DIsCustom: boolean;
       selected3DIsWing: boolean;
+      selectedGroupId?: string | null;
     }[]
   >([]);
   const [redoStack, setRedoStack] = useState<
@@ -584,6 +736,7 @@ export default function AdminMapPage() {
       selected3D: Building3DOverride | null;
       selected3DIsCustom: boolean;
       selected3DIsWing: boolean;
+      selectedGroupId?: string | null;
     }[]
   >([]);
 
@@ -598,10 +751,11 @@ export default function AdminMapPage() {
     lng: number;
     seq: number;
   } | null>(null);
-  const graphHealthIssueCount = useMemo(
-    () => analyzeRoutingGraphHealth(nodes, edges).totalIssues,
+  const graphHealthReport = useMemo(
+    () => analyzeRoutingGraphHealth(nodes, edges),
     [nodes, edges]
   );
+  const graphHealthIssueCount = graphHealthReport.totalIssues;
 
   // Toast feedback (shared enterprise bottom-right stack)
   const { showToast } = useAdminToast();
@@ -668,27 +822,47 @@ export default function AdminMapPage() {
     });
   }, [activeVersionId, activeVersion, syncBuildingsFromLive]);
 
+  const refreshNodesAndEdges = useCallback(
+    async (versionId: number) => {
+      const cacheBust = Date.now();
+      const [nodesRes, edgesRes] = await Promise.all([
+        api.get<MapNode[]>("/api/admin/nodes", {
+          params: { version_id: versionId, _ts: cacheBust },
+        }),
+        api.get<MapEdge[]>("/api/admin/edges", {
+          params: { version_id: versionId, _ts: cacheBust },
+        }),
+      ]);
+      setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
+      setEdges(Array.isArray(edgesRes.data) ? edgesRes.data : []);
+    },
+    []
+  );
+
   const loadVersionData = useCallback(
     async (versionId: number, options?: { autoSyncDraft?: boolean }) => {
+      const loadSeq = ++loadVersionSeqRef.current;
       setIsLoadingData(true);
       try {
         if (options?.autoSyncDraft) {
           await syncBuildingsFromLive(versionId, { silentWhenZero: true });
         }
+        const cacheBust = Date.now();
         const [nodesRes, edgesRes, surveysRes, overridesRes] = await Promise.all([
           api.get<MapNode[]>("/api/admin/nodes", {
-            params: { version_id: versionId },
+            params: { version_id: versionId, _ts: cacheBust },
           }),
           api.get<MapEdge[]>("/api/admin/edges", {
-            params: { version_id: versionId },
+            params: { version_id: versionId, _ts: cacheBust },
           }),
           api.get<SurveyTrack[]>("/api/admin/surveys"),
           api
             .get<Map3DOverridesPayload>("/api/map-3d-overrides", {
-              params: { version_id: versionId },
+              params: { version_id: versionId, _ts: cacheBust },
             })
             .catch(() => ({ data: EMPTY_MAP_3D_OVERRIDES })),
         ]);
+        if (loadSeq !== loadVersionSeqRef.current) return;
         setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
         setEdges(Array.isArray(edgesRes.data) ? edgesRes.data : []);
         const loadedSurveys = Array.isArray(surveysRes.data)
@@ -701,8 +875,12 @@ export default function AdminMapPage() {
           const kept = prev.filter((id) => validIds.has(id));
           return kept.length > 0 ? kept : loadedSurveys.map((s) => s.id);
         });
+        selected3DRef.current = null;
         setSelected3D(null);
         setSelectedElementId(null);
+        setSelectedGroupId(null);
+        setEditingGroupChildId(null);
+        commitMultiSelectedIds(new Set());
         setSelectedWalkway(null);
         setIsDrawingWalkway(false);
         setDraftWalkwayPoints([]);
@@ -721,19 +899,31 @@ export default function AdminMapPage() {
             walkway_lines: overridesRes.data.walkway_lines || [],
             hidden_walkway_line_ids:
               overridesRes.data.hidden_walkway_line_ids || [],
+            groups: overridesRes.data.groups || [],
           };
+          setLockedIds(() => {
+            const next = new Set<string>();
+            for (const g of loadedPayload.groups || []) {
+              if (g.locked) next.add(g.id);
+            }
+            return next;
+          });
           lastSavedOverrides3DRef.current =
             cloneOverridesSnapshot(loadedPayload);
-          setOverrides3D(loadedPayload);
-          setHasUnsaved3D(false);
+          commitOverrides3D(loadedPayload, { countMutation: false });
+          setHasUnsaved3DState(false);
         }
       } catch (err) {
-        showToast("error", extractApiError(err, "ไม่สามารถโหลดข้อมูลแผนที่ได้"));
+        if (loadSeq === loadVersionSeqRef.current) {
+          showToast("error", extractApiError(err, "ไม่สามารถโหลดข้อมูลแผนที่ได้"));
+        }
       } finally {
-        setIsLoadingData(false);
+        if (loadSeq === loadVersionSeqRef.current) {
+          setIsLoadingData(false);
+        }
       }
     },
-    [showToast, syncBuildingsFromLive]
+    [showToast, syncBuildingsFromLive, commitOverrides3D, setHasUnsaved3DState]
   );
 
   const loadVersionsAndMap = useCallback(
@@ -824,8 +1014,8 @@ export default function AdminMapPage() {
     setNodeModal(null);
     setEdgeModal(null);
     setEditVersionModal(null);
-    setHasUnsaved3D(false);
-  }, [isReadOnly]);
+    setHasUnsaved3DState(false);
+  }, [isReadOnly, setHasUnsaved3DState]);
 
   useUnsavedGuard("admin-map-3d", {
     isDirty: hasUnsavedWorkForGuard,
@@ -1051,7 +1241,7 @@ export default function AdminMapPage() {
         setDraftPathArrivalBuildingId(0);
         setEdgeInstruction("");
         if (activeVersionId) {
-          await loadVersionData(activeVersionId);
+          await refreshNodesAndEdges(activeVersionId);
         }
         if (!options?.suppressSuccessToast) {
           showToast("success", "บันทึกจุดใหม่แล้ว (1 จุด)");
@@ -1127,7 +1317,7 @@ export default function AdminMapPage() {
       setDraftPathArrivalBuildingId(0);
       setEdgeInstruction("");
       if (activeVersionId) {
-        await loadVersionData(activeVersionId);
+        await refreshNodesAndEdges(activeVersionId);
       }
       if (!options?.suppressSuccessToast) {
         showToast("success", `บันทึกเส้นทางแล้ว (${createdEdgeIds.length} ช่วง)`);
@@ -1203,14 +1393,28 @@ export default function AdminMapPage() {
       onConfirm: async () => {
         setIsVersionBusy(true);
         try {
-          const res = await api.post<MapVersion>(
-            `/api/admin/map-versions/${targetVer.id}/publish`
-          );
+          const res = await api.post<
+            MapVersion & { has_changes?: boolean; change_summary?: string }
+          >(`/api/admin/map-versions/${targetVer.id}/publish`);
           await loadVersionsAndMap(res.data.id);
-          showToast(
-            "success",
-            `ตั้ง "${res.data.name}" เป็นแผนที่ใช้งานจริง (Live) เรียบร้อยแล้ว`
-          );
+          const hasChanges = res.data.has_changes;
+          const changeSummary = res.data.change_summary?.trim();
+          if (hasChanges === false) {
+            showToast(
+              "success",
+              `ตั้ง "${res.data.name}" เป็นแผนที่ใช้งานจริง (Live) แล้ว (ไม่พบการเปลี่ยนแปลงจากเวอร์ชัน LIVE เดิม)`
+            );
+          } else if (changeSummary) {
+            showToast(
+              "success",
+              `เผยแพร่ "${res.data.name}" ขึ้น LIVE และบันทึกประวัติแล้ว (${changeSummary})`
+            );
+          } else {
+            showToast(
+              "success",
+              `เผยแพร่ "${res.data.name}" ขึ้น LIVE และบันทึกประวัติแล้ว`
+            );
+          }
         } catch (err) {
           showToast(
             "error",
@@ -1458,6 +1662,7 @@ export default function AdminMapPage() {
       hidden_element_ids: [...(src.hidden_element_ids || [])],
       walkway_lines: JSON.parse(JSON.stringify(src.walkway_lines || [])),
       hidden_walkway_line_ids: [...(src.hidden_walkway_line_ids || [])],
+      groups: JSON.parse(JSON.stringify(src.groups || [])),
     }),
     []
   );
@@ -1465,23 +1670,23 @@ export default function AdminMapPage() {
   const pushUndoSnapshot = useCallback(() => {
     setRedoStack([]);
     setUndoStack((prev) => {
-      const cloned = cloneOverridesSnapshot(overrides3D);
+      const cloned = cloneOverridesSnapshot(overrides3DRef.current);
       const next = [
         ...prev,
         {
           overrides3D: cloned,
-          selected3D: selected3D ? { ...selected3D } : null,
+          selected3D: selected3DRef.current ? { ...selected3DRef.current } : null,
           selected3DIsCustom,
           selected3DIsWing,
+          selectedGroupId,
         },
       ];
       return next.length > 40 ? next.slice(next.length - 40) : next;
     });
   }, [
-    overrides3D,
-    selected3D,
     selected3DIsCustom,
     selected3DIsWing,
+    selectedGroupId,
     cloneOverridesSnapshot,
   ]);
 
@@ -1493,25 +1698,35 @@ export default function AdminMapPage() {
         ...rPrev.slice(-29),
         {
           overrides3D: cloneOverridesSnapshot(overrides3DRef.current),
-          selected3D: selected3D ? { ...selected3D } : null,
+          selected3D: selected3DRef.current ? { ...selected3DRef.current } : null,
           selected3DIsCustom,
           selected3DIsWing,
+          selectedGroupId,
         },
       ]);
-      setOverrides3D(last.overrides3D);
+      commitOverrides3D(last.overrides3D, { markUnsaved: true });
+      selected3DRef.current = last.selected3D;
       setSelected3D(last.selected3D);
       setSelected3DIsCustom(last.selected3DIsCustom);
       setSelected3DIsWing(last.selected3DIsWing);
-      setHasUnsaved3D(true);
+      const restoredGroupId =
+        last.selectedGroupId &&
+        (last.overrides3D.groups || []).some((g) => g.id === last.selectedGroupId)
+          ? last.selectedGroupId
+          : null;
+      setSelectedGroupId(restoredGroupId);
+      setEditingGroupChildId(null);
+      commitMultiSelectedIds(new Set());
       showToast("success", "ย้อนกลับการปรับแต่งล่าสุดแล้ว (Undo)");
       return prev.slice(0, -1);
     });
   }, [
     showToast,
     cloneOverridesSnapshot,
-    selected3D,
     selected3DIsCustom,
     selected3DIsWing,
+    selectedGroupId,
+    commitOverrides3D,
   ]);
 
   const handleRedo3D = useCallback(() => {
@@ -1522,25 +1737,37 @@ export default function AdminMapPage() {
         ...uPrev.slice(-29),
         {
           overrides3D: cloneOverridesSnapshot(overrides3DRef.current),
-          selected3D: selected3D ? { ...selected3D } : null,
+          selected3D: selected3DRef.current ? { ...selected3DRef.current } : null,
           selected3DIsCustom,
           selected3DIsWing,
+          selectedGroupId,
         },
       ]);
-      setOverrides3D(nextSnap.overrides3D);
+      commitOverrides3D(nextSnap.overrides3D, { markUnsaved: true });
+      selected3DRef.current = nextSnap.selected3D;
       setSelected3D(nextSnap.selected3D);
       setSelected3DIsCustom(nextSnap.selected3DIsCustom);
       setSelected3DIsWing(nextSnap.selected3DIsWing);
-      setHasUnsaved3D(true);
+      const restoredGroupId =
+        nextSnap.selectedGroupId &&
+        (nextSnap.overrides3D.groups || []).some(
+          (g) => g.id === nextSnap.selectedGroupId
+        )
+          ? nextSnap.selectedGroupId
+          : null;
+      setSelectedGroupId(restoredGroupId);
+      setEditingGroupChildId(null);
+      commitMultiSelectedIds(new Set());
       showToast("success", "ทำซ้ำการปรับแต่งแล้ว (Redo)");
       return prev.slice(0, -1);
     });
   }, [
     showToast,
     cloneOverridesSnapshot,
-    selected3D,
     selected3DIsCustom,
     selected3DIsWing,
+    selectedGroupId,
+    commitOverrides3D,
   ]);
 
   const handleUndoMapAction = useCallback(async () => {
@@ -1630,7 +1857,7 @@ export default function AdminMapPage() {
       }
 
       if (activeVersionId) {
-        await loadVersionData(activeVersionId);
+        await refreshNodesAndEdges(activeVersionId);
       }
       showToast("success", "ย้อนกลับแล้ว");
     } catch (err) {
@@ -1638,7 +1865,7 @@ export default function AdminMapPage() {
     } finally {
       setIsUndoingMap(false);
     }
-  }, [isUndoingMap, mapUndoStack, activeVersionId, loadVersionData, showToast]);
+  }, [isUndoingMap, mapUndoStack, activeVersionId, refreshNodesAndEdges, showToast]);
 
   const handleGlobalUndo = useCallback(() => {
     if (mode === "draw_path" && draftPathPoints.length > 0) {
@@ -1694,18 +1921,90 @@ export default function AdminMapPage() {
   ]);
 
   const handleSelectBuilding3D = useCallback(
-    (b: Building3DProps | null) => {
+    (
+      b: Building3DProps | null,
+      options?: { shiftKey?: boolean; forceChildDrillDown?: boolean }
+    ) => {
       setClickToMove3D(false);
       setClickToPlace3D(false);
       if (!b) {
+        selected3DRef.current = null;
         setSelected3D(null);
         return;
       }
-      const existingCustom = overrides3D.custom_parts.find((p) => p.id === b.id);
+
+      const existingCustom = overrides3DRef.current.custom_parts.find(
+        (p) => p.id === b.id
+      );
+      const existingOv = overrides3DRef.current.overrides[b.id];
+      const memberGroupId =
+        existingCustom?.group_id || existingOv?.group_id || b.group_id || null;
+      const validGroup = memberGroupId
+        ? (overrides3DRef.current.groups || []).find((g) => g.id === memberGroupId) ??
+          null
+        : null;
+
+      // Shift + Click -> toggle item (or its parent group) in multiSelectedIds for Ctrl+G grouping
+      if (options?.shiftKey) {
+        if (isReadOnly) {
+          showToast(
+            "error",
+            "โหมดดูอย่างเดียว (LIVE) — กรุณากด 'แก้ไขแมพจริง' หรือสลับเป็นฉบับร่างก่อนเลือกหลายชิ้นเพื่อรวมกลุ่ม"
+          );
+          return;
+        }
+        const targetId = validGroup ? validGroup.id : b.id;
+        const activeSingleId =
+          selectedGroupId && !editingGroupChildId
+            ? selectedGroupId
+            : selected3DRef.current?.id || selectedElementId || null;
+        const nextSet = commitMultiSelectedIds((prev) =>
+          toggleMultiSelection(prev, targetId, activeSingleId)
+        );
+        setSelectedGroupId(null);
+        setEditingGroupChildId(null);
+        if (nextSet.size >= 2) {
+          selected3DRef.current = null;
+          setSelected3D(null);
+          setSelectedElementId(null);
+          setSelectedWalkway(null);
+          setEditVertices3D(false);
+          setInspectorTab("properties");
+        }
+        setPanel3DCollapsed(false);
+        setPanel3DForcedOpen(true);
+        return;
+      }
+
+      // Single-click on any grouped block selects the entire Group as 1 unified item
+      if (validGroup && !options?.forceChildDrillDown) {
+        commitMultiSelectedIds(new Set());
+        selected3DRef.current = null;
+        setSelected3D(null);
+        setSelectedElementId(null);
+        setSelectedWalkway(null);
+        setEditVertices3D(false);
+        setSelectedGroupId(validGroup.id);
+        setEditingGroupChildId(null);
+        setPanel3DCollapsed(false);
+        setPanel3DForcedOpen(true);
+        return;
+      }
+
+      // Single item or Child Drill-Down selection
+      commitMultiSelectedIds(new Set());
+      if (validGroup && options?.forceChildDrillDown) {
+        setSelectedGroupId(validGroup.id);
+        setEditingGroupChildId(b.id);
+      } else {
+        setSelectedGroupId(null);
+        setEditingGroupChildId(null);
+      }
+
       if (existingCustom) {
         setSelected3DIsCustom(true);
         setSelected3DIsWing(existingCustom.is_wing);
-        setSelected3D({
+        const nextSel: Building3DOverride = {
           id: existingCustom.id,
           name: existingCustom.name,
           short_name: existingCustom.short_name,
@@ -1720,14 +2019,19 @@ export default function AdminMapPage() {
           opacity: normalizeBuildingOpacity(existingCustom.opacity),
           is_blank: Boolean(existingCustom.is_blank),
           linked_node_id: existingCustom.linked_node_id ?? null,
-        });
+          polygon_ring: existingCustom.polygon_ring
+            ? existingCustom.polygon_ring.map(([lng, lat]) => [lng, lat])
+            : undefined,
+          group_id: existingCustom.group_id,
+        };
+        selected3DRef.current = nextSel;
+        setSelected3D(nextSel);
         return;
       }
 
-      const existingOv = overrides3D.overrides[b.id];
       setSelected3DIsCustom(false);
       setSelected3DIsWing(Boolean(b.is_wing));
-      setSelected3D({
+      const nextSel: Building3DOverride = {
         id: b.id,
         name: existingOv?.name ?? b.name,
         short_name: existingOv?.short_name ?? b.short_name,
@@ -1742,9 +2046,15 @@ export default function AdminMapPage() {
         opacity: normalizeBuildingOpacity(existingOv?.opacity ?? b.opacity),
         is_blank: Boolean(existingOv?.is_blank ?? b.is_blank),
         linked_node_id: existingOv?.linked_node_id ?? b.linked_node_id ?? null,
-      });
+        polygon_ring: existingOv?.polygon_ring
+          ? existingOv.polygon_ring.map(([lng, lat]) => [lng, lat])
+          : undefined,
+        group_id: existingOv?.group_id,
+      };
+      selected3DRef.current = nextSel;
+      setSelected3D(nextSel);
     },
-    [overrides3D]
+    [selectedGroupId, editingGroupChildId, selectedElementId]
   );
 
   const updateSelected3DField = useCallback(
@@ -1753,31 +2063,112 @@ export default function AdminMapPage() {
       nextIsWing?: boolean,
       recordUndo = false
     ) => {
+      const prev = selected3DRef.current;
+      if (!prev) return;
       if (recordUndo) {
         pushUndoSnapshot();
       }
-      setSelected3D((prev) => {
-        if (!prev) return prev;
-        const normalizedPatch: Partial<Building3DOverride> = { ...patch };
+      const normalizedPatch: Partial<Building3DOverride> = { ...patch };
+      const hasExplicitPolygonPatch = "polygon_ring" in patch;
+      if (
+        !hasExplicitPolygonPatch &&
+        prev.polygon_ring &&
+        prev.polygon_ring.length >= 3
+      ) {
+        let transformedRing = prev.polygon_ring.map(
+          ([lng, lat]) => [lng, lat] as [number, number]
+        );
+        let ringChanged = false;
+
+        // 1. Translate custom polygon ring when moving center via nudge or click-to-move
         if (
-          normalizedPatch.polygon_ring &&
-          normalizedPatch.polygon_ring.length >= 3 &&
-          (normalizedPatch.center_lat === undefined ||
-            normalizedPatch.center_lng === undefined)
+          normalizedPatch.center_lat !== undefined ||
+          normalizedPatch.center_lng !== undefined
         ) {
-          const c = ringCentroid(normalizedPatch.polygon_ring);
-          normalizedPatch.center_lat = c.lat;
-          normalizedPatch.center_lng = c.lng;
+          const prevC = ringCentroid(transformedRing);
+          const nextLat = normalizedPatch.center_lat ?? prevC.lat;
+          const nextLng = normalizedPatch.center_lng ?? prevC.lng;
+          const dLat = nextLat - prevC.lat;
+          const dLng = nextLng - prevC.lng;
+          if (Math.abs(dLat) > 1e-8 || Math.abs(dLng) > 1e-8) {
+            transformedRing = transformedRing.map(([lng, lat]) => [
+              Number((lng + dLng).toFixed(6)),
+              Number((lat + dLat).toFixed(6)),
+            ]);
+            ringChanged = true;
+          }
         }
-        const updated: Building3DOverride = { ...prev, ...normalizedPatch };
-        setHasUnsaved3D(true);
-        setOverrides3D((curr) => {
+
+        // 2. Scale custom polygon ring when width_m / depth_m changes from side panel
+        if (
+          normalizedPatch.width_m !== undefined ||
+          normalizedPatch.depth_m !== undefined
+        ) {
+          const prevW = Math.max(1, prev.width_m || 24);
+          const prevD = Math.max(1, prev.depth_m || 16);
+          const nextW = Math.max(1, normalizedPatch.width_m ?? prevW);
+          const nextD = Math.max(1, normalizedPatch.depth_m ?? prevD);
+          const scaleX = nextW / prevW;
+          const scaleY = nextD / prevD;
+          if (Math.abs(scaleX - 1) > 1e-4 || Math.abs(scaleY - 1) > 1e-4) {
+            const c = ringCentroid(transformedRing);
+            transformedRing = scalePolygonRingAroundAnchor(
+              transformedRing,
+              c.lat,
+              c.lng,
+              scaleX,
+              scaleY,
+              prev.angle_deg ?? -24
+            );
+            ringChanged = true;
+          }
+        }
+
+        // 3. Rotate custom polygon ring when angle_deg changes from side panel
+        if (normalizedPatch.angle_deg !== undefined) {
+          const prevAngle = Number.isFinite(prev.angle_deg) ? prev.angle_deg : -24;
+          const deltaDeg = normalizedPatch.angle_deg - prevAngle;
+          if (Math.abs(deltaDeg) > 1e-4) {
+            const c = ringCentroid(transformedRing);
+            transformedRing = rotatePolygonRingAroundCenter(
+              transformedRing,
+              c.lat,
+              c.lng,
+              deltaDeg
+            );
+            ringChanged = true;
+          }
+        }
+
+        if (ringChanged) {
+          normalizedPatch.polygon_ring = transformedRing;
+          const nextC = ringCentroid(transformedRing);
+          normalizedPatch.center_lat = nextC.lat;
+          normalizedPatch.center_lng = nextC.lng;
+        }
+      }
+
+      if (
+        normalizedPatch.polygon_ring &&
+        normalizedPatch.polygon_ring.length >= 3 &&
+        (normalizedPatch.center_lat === undefined ||
+          normalizedPatch.center_lng === undefined)
+      ) {
+        const c = ringCentroid(normalizedPatch.polygon_ring);
+        normalizedPatch.center_lat = c.lat;
+        normalizedPatch.center_lng = c.lng;
+      }
+      const updated: Building3DOverride = { ...prev, ...normalizedPatch };
+      selected3DRef.current = updated;
+      setSelected3D(updated);
+      commitOverrides3D(
+        (curr) => {
           const idx = curr.custom_parts.findIndex((p) => p.id === updated.id);
           if (idx >= 0) {
             const nextParts = [...curr.custom_parts];
             nextParts[idx] = {
               ...nextParts[idx],
-              name: updated.name || nextParts[idx].name,
+              name: updated.name ?? nextParts[idx].name,
               short_name: updated.short_name ?? nextParts[idx].short_name,
               is_wing: nextIsWing ?? nextParts[idx].is_wing,
               center_lat: updated.center_lat,
@@ -1804,14 +2195,14 @@ export default function AdminMapPage() {
               [updated.id]: updated,
             },
           };
-        });
-        return updated;
-      });
+        },
+        { markUnsaved: true }
+      );
       if (nextIsWing !== undefined) {
         setSelected3DIsWing(nextIsWing);
       }
     },
-    [pushUndoSnapshot]
+    [pushUndoSnapshot, commitOverrides3D]
   );
 
   // Keep every linked Green building-center node locked to its 3D block's geometric centroid
@@ -1835,7 +2226,7 @@ export default function AdminMapPage() {
     }
 
     for (const part of overrides3D.custom_parts || []) {
-      if (part.is_wing || !part.linked_node_id || part.linked_node_id <= 0) {
+      if (part.is_wing || part.group_id || !part.linked_node_id || part.linked_node_id <= 0) {
         continue;
       }
       const c =
@@ -1844,6 +2235,17 @@ export default function AdminMapPage() {
           : { lat: part.center_lat, lng: part.center_lng };
       if (Number.isFinite(c.lat) && Number.isFinite(c.lng)) {
         centroidByNodeId.set(part.linked_node_id, {
+          lat: Number(c.lat.toFixed(6)),
+          lng: Number(c.lng.toFixed(6)),
+        });
+      }
+    }
+
+    for (const grp of overrides3D.groups || []) {
+      if (grp.hidden || !grp.linked_node_id || grp.linked_node_id <= 0) continue;
+      const c = computeGroupCentroidFromPayload(overrides3D, grp.id);
+      if (c && Number.isFinite(c.lat) && Number.isFinite(c.lng)) {
+        centroidByNodeId.set(grp.linked_node_id, {
           lat: Number(c.lat.toFixed(6)),
           lng: Number(c.lng.toFixed(6)),
         });
@@ -2019,14 +2421,17 @@ export default function AdminMapPage() {
           ? selected3D?.linked_node_id ?? null
           : chosenBldg?.id ?? null,
       };
-      setOverrides3D((curr) => ({
-        ...curr,
-        custom_parts: [...curr.custom_parts, newPart],
-      }));
+      commitOverrides3D(
+        (curr) => ({
+          ...curr,
+          custom_parts: [...curr.custom_parts, newPart],
+        }),
+        { markUnsaved: true }
+      );
       if (!keepPlacing) {
         setSelected3DIsCustom(true);
         setSelected3DIsWing(newPart.is_wing);
-        setSelected3D({
+        const nextSel: Building3DOverride = {
           id: newPart.id,
           name: newPart.name,
           short_name: newPart.short_name,
@@ -2040,9 +2445,10 @@ export default function AdminMapPage() {
           color: newPart.color,
           is_blank: newPart.is_blank,
           linked_node_id: newPart.linked_node_id ?? null,
-        });
+        };
+        selected3DRef.current = nextSel;
+        setSelected3D(nextSel);
       }
-      setHasUnsaved3D(true);
       setPlacingBuildingNodeId(null);
 
       if (chosenBldg) {
@@ -2108,13 +2514,16 @@ export default function AdminMapPage() {
       linked_node_id: selected3D.is_blank ? null : selected3D.linked_node_id ?? null,
     };
 
-    setOverrides3D((curr) => ({
-      ...curr,
-      custom_parts: [...curr.custom_parts, dupPart],
-    }));
+    commitOverrides3D(
+      (curr) => ({
+        ...curr,
+        custom_parts: [...curr.custom_parts, dupPart],
+      }),
+      { markUnsaved: true }
+    );
     setSelected3DIsCustom(true);
     setSelected3DIsWing(dupPart.is_wing);
-    setSelected3D({
+    const nextDupSel: Building3DOverride = {
       id: dupPart.id,
       name: dupPart.name,
       short_name: dupPart.short_name,
@@ -2129,8 +2538,9 @@ export default function AdminMapPage() {
       opacity: dupPart.opacity,
       is_blank: dupPart.is_blank,
       linked_node_id: dupPart.linked_node_id ?? null,
-    });
-    setHasUnsaved3D(true);
+    };
+    selected3DRef.current = nextDupSel;
+    setSelected3D(nextDupSel);
     showToast("success", "คัดลอกบล็อก 3D เรียบร้อยแล้ว ลากต่อเป็นตึก L/U ได้เลย");
   }, [selected3D, pushUndoSnapshot, showToast]);
 
@@ -2154,25 +2564,48 @@ export default function AdminMapPage() {
     if (!ok) return;
 
     pushUndoSnapshot();
+    const deletedParentGroupId = selected3D.group_id || null;
     if (selected3DIsCustom) {
-      setOverrides3D((curr) => ({
-        ...curr,
-        custom_parts: curr.custom_parts.filter((p) => p.id !== selected3D.id),
-      }));
+      const nextPayload = commitOverrides3D(
+        (curr) =>
+          pruneEmptyGroups({
+            ...curr,
+            custom_parts: curr.custom_parts.filter((p) => p.id !== selected3D.id),
+          }),
+        { markUnsaved: true }
+      );
+      selected3DRef.current = null;
       setSelected3D(null);
-      setHasUnsaved3D(true);
+      if (deletedParentGroupId) {
+        const stillExists = (nextPayload.groups || []).some(
+          (g) => g.id === deletedParentGroupId
+        );
+        setEditingGroupChildId(null);
+        setSelectedGroupId(stillExists ? deletedParentGroupId : null);
+      }
       showToast("success", "ลบบล็อก 3D ที่สร้างเองแล้ว (กดบันทึก 3D เพื่อยืนยัน)");
       return;
     }
-    setOverrides3D((curr) => ({
-      ...curr,
-      overrides: {
-        ...curr.overrides,
-        [selected3D.id]: { ...selected3D, hidden: true },
-      },
-    }));
+    const nextPayload = commitOverrides3D(
+      (curr) =>
+        pruneEmptyGroups({
+          ...curr,
+          overrides: {
+            ...curr.overrides,
+            [selected3D.id]: { ...selected3D, hidden: true, group_id: undefined },
+          },
+        }),
+      { markUnsaved: true }
+    );
+    selected3DRef.current = null;
     setSelected3D(null);
-    setHasUnsaved3D(true);
+    if (deletedParentGroupId) {
+      const stillExists = (nextPayload.groups || []).some(
+        (g) => g.id === deletedParentGroupId
+      );
+      setEditingGroupChildId(null);
+      setSelectedGroupId(stillExists ? deletedParentGroupId : null);
+    }
     showToast("success", "ลบบล็อกนี้ออกจากแผนที่ 3D แล้ว (กดบันทึก 3D หรือ Undo ได้)");
   }, [selected3D, selected3DIsCustom, pushUndoSnapshot, showToast, confirm]);
 
@@ -2189,13 +2622,16 @@ export default function AdminMapPage() {
     if (!ok) return;
 
     pushUndoSnapshot();
-    setOverrides3D((curr) => {
-      const nextOv = { ...curr.overrides };
-      delete nextOv[selected3D.id];
-      return { ...curr, overrides: nextOv };
-    });
+    commitOverrides3D(
+      (curr) => {
+        const nextOv = { ...curr.overrides };
+        delete nextOv[selected3D.id];
+        return { ...curr, overrides: nextOv };
+      },
+      { markUnsaved: true }
+    );
+    selected3DRef.current = null;
     setSelected3D(null);
-    setHasUnsaved3D(true);
     showToast("success", "รีเซ็ตทรงตึกกลับค่าตั้งต้นแล้ว (กดบันทึก 3D เพื่อยืนยัน)");
   }, [selected3D, selected3DIsCustom, pushUndoSnapshot, showToast, confirm]);
 
@@ -2209,7 +2645,9 @@ export default function AdminMapPage() {
       const silent = Boolean(options?.silent);
       const suppressSuccessToast = Boolean(options?.suppressSuccessToast);
       const suppressErrorToast = Boolean(options?.suppressErrorToast);
+      flushActiveEditableInput();
       const seq = ++saveSeqRef.current;
+      const mutationSeqAtSaveStart = editMutationSeqRef.current;
       const payload = overrides3DRef.current;
       setIsSaving3D(true);
       try {
@@ -2240,46 +2678,138 @@ export default function AdminMapPage() {
             hidden_element_ids: res.data.hidden_element_ids || [],
             walkway_lines: res.data.walkway_lines || [],
             hidden_walkway_line_ids: res.data.hidden_walkway_line_ids || [],
+            groups: res.data.groups || [],
           };
           lastSavedOverrides3DRef.current =
             cloneOverridesSnapshot(savedPayload);
+          const noNewerLocalEdits =
+            editMutationSeqRef.current === mutationSeqAtSaveStart;
+
           if (!silent) {
-            setOverrides3D(savedPayload);
-            setSelected3D((prev) => {
-              if (!prev) return prev;
-              const savedPart = res.data.custom_parts?.find(
-                (part) => part.id === prev.id
-              );
-              if (savedPart) {
-                return {
-                  ...prev,
-                  linked_node_id: savedPart.linked_node_id ?? null,
-                };
-              }
-              const savedOverride = res.data.overrides?.[prev.id];
-              return savedOverride
-                ? {
-                  ...prev,
-                  linked_node_id: savedOverride.linked_node_id ?? null,
+            if (noNewerLocalEdits) {
+              commitOverrides3D(savedPayload, { countMutation: false });
+              setSelected3D((prev) => {
+                if (!prev) return prev;
+                const savedPart = savedPayload.custom_parts.find(
+                  (part) => part.id === prev.id
+                );
+                if (savedPart) {
+                  const synced: Building3DOverride = {
+                    ...prev,
+                    name: savedPart.name,
+                    short_name: savedPart.short_name,
+                    center_lat: savedPart.center_lat,
+                    center_lng: savedPart.center_lng,
+                    width_m: savedPart.width_m,
+                    depth_m: savedPart.depth_m,
+                    angle_deg: savedPart.angle_deg,
+                    height: savedPart.height,
+                    base_height: savedPart.base_height,
+                    color: savedPart.color,
+                    opacity: normalizeBuildingOpacity(savedPart.opacity),
+                    is_blank: Boolean(savedPart.is_blank),
+                    linked_node_id: savedPart.linked_node_id ?? null,
+                    polygon_ring: savedPart.polygon_ring
+                      ? savedPart.polygon_ring.map(([lng, lat]) => [lng, lat])
+                      : undefined,
+                    group_id: savedPart.group_id,
+                  };
+                  selected3DRef.current = synced;
+                  return synced;
                 }
-                : prev;
-            });
+                const savedOverride = savedPayload.overrides[prev.id];
+                if (savedOverride) {
+                  const synced: Building3DOverride = {
+                    ...prev,
+                    name: savedOverride.name ?? prev.name,
+                    short_name: savedOverride.short_name ?? prev.short_name,
+                    center_lat: savedOverride.center_lat,
+                    center_lng: savedOverride.center_lng,
+                    width_m: savedOverride.width_m,
+                    depth_m: savedOverride.depth_m,
+                    angle_deg: savedOverride.angle_deg,
+                    height: savedOverride.height,
+                    base_height: savedOverride.base_height,
+                    color: savedOverride.color,
+                    opacity: normalizeBuildingOpacity(savedOverride.opacity),
+                    is_blank: Boolean(savedOverride.is_blank),
+                    linked_node_id: savedOverride.linked_node_id ?? null,
+                    polygon_ring: savedOverride.polygon_ring
+                      ? savedOverride.polygon_ring.map(([lng, lat]) => [
+                          lng,
+                          lat,
+                        ])
+                      : undefined,
+                  };
+                  selected3DRef.current = synced;
+                  return synced;
+                }
+                return prev;
+              });
+              // Sync selectedElement (derived from savedPayload.custom_elements) & selectedWalkway
+              setSelectedElementId((prevElId) => {
+                if (!prevElId) return prevElId;
+                const stillExists = (savedPayload.custom_elements || []).some(
+                  (el) => el.id === prevElId
+                );
+                return stillExists ? prevElId : null;
+              });
+              setSelectedWalkway((prevWl) => {
+                if (!prevWl) return prevWl;
+                const savedWl = (savedPayload.walkway_lines || []).find(
+                  (wl) => wl.id === prevWl.id
+                );
+                return savedWl
+                  ? {
+                      ...savedWl,
+                      coordinates: savedWl.coordinates.map(([lng, lat]) => [
+                        lng,
+                        lat,
+                      ]),
+                    }
+                  : prevWl;
+              });
+            } else {
+              // User kept editing while save was in flight: preserve newer local geometry
+              // and only adopt newly assigned linked_node_id from the server response.
+              setSelected3D((prev) => {
+                if (!prev) return prev;
+                const savedPart = savedPayload.custom_parts.find(
+                  (part) => part.id === prev.id
+                );
+                if (savedPart && prev.linked_node_id == null && savedPart.linked_node_id != null) {
+                  const synced = { ...prev, linked_node_id: savedPart.linked_node_id };
+                  selected3DRef.current = synced;
+                  return synced;
+                }
+                const savedOverride = savedPayload.overrides[prev.id];
+                if (savedOverride && prev.linked_node_id == null && savedOverride.linked_node_id != null) {
+                  const synced = { ...prev, linked_node_id: savedOverride.linked_node_id };
+                  selected3DRef.current = synced;
+                  return synced;
+                }
+                return prev;
+              });
+            }
           }
-          setHasUnsaved3D(false);
+          if (noNewerLocalEdits) {
+            setHasUnsaved3DState(false);
+          }
         }
 
         if (!silent) {
           try {
+            const cacheBust = Date.now();
             const [nodesRes, edgesRes] = await Promise.all([
               api.get<MapNode[]>("/api/admin/nodes", {
                 params: activeVersionId
-                  ? { version_id: activeVersionId }
-                  : undefined,
+                  ? { version_id: activeVersionId, _ts: cacheBust }
+                  : { _ts: cacheBust },
               }),
               api.get<MapEdge[]>("/api/admin/edges", {
                 params: activeVersionId
-                  ? { version_id: activeVersionId }
-                  : undefined,
+                  ? { version_id: activeVersionId, _ts: cacheBust }
+                  : { _ts: cacheBust },
               }),
             ]);
             setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
@@ -2301,6 +2831,39 @@ export default function AdminMapPage() {
               );
             }
           }
+        } else {
+          // Keep local nodes/buildings names in sync even after silent saves
+          const syncedNameByNodeId = new Map<number, string>();
+          for (const ov of Object.values(res.data.overrides || {})) {
+            if (!ov.hidden && ov.linked_node_id && ov.linked_node_id > 0 && ov.name?.trim()) {
+              syncedNameByNodeId.set(ov.linked_node_id, ov.name.trim());
+            }
+          }
+          for (const part of res.data.custom_parts || []) {
+            if (!part.is_wing && !part.group_id && part.linked_node_id && part.linked_node_id > 0 && part.name?.trim()) {
+              if (!syncedNameByNodeId.has(part.linked_node_id)) {
+                syncedNameByNodeId.set(part.linked_node_id, part.name.trim());
+              }
+            }
+          }
+          for (const grp of res.data.groups || []) {
+            if (!grp.hidden && grp.linked_node_id && grp.linked_node_id > 0 && grp.name?.trim()) {
+              syncedNameByNodeId.set(grp.linked_node_id, grp.name.trim());
+            }
+          }
+          if (syncedNameByNodeId.size > 0) {
+            setNodes((prev) => {
+              let changed = false;
+              const next = prev.map((n) => {
+                if (!n.is_building) return n;
+                const nextName = syncedNameByNodeId.get(n.id);
+                if (!nextName || n.name === nextName) return n;
+                changed = true;
+                return { ...n, name: nextName };
+              });
+              return changed ? next : prev;
+            });
+          }
         }
         return { ok: true };
       } catch (err) {
@@ -2320,7 +2883,14 @@ export default function AdminMapPage() {
         }
       }
     },
-    [activeVersionId, isReadOnly, showToast]
+    [
+      activeVersionId,
+      isReadOnly,
+      showToast,
+      commitOverrides3D,
+      flushActiveEditableInput,
+      setHasUnsaved3DState,
+    ]
   );
 
   const handleSaveAllPending = async () => {
@@ -2333,7 +2903,8 @@ export default function AdminMapPage() {
       return;
     }
 
-    const shouldSave3D = hasUnsaved3D;
+    flushActiveEditableInput();
+    const shouldSave3D = hasUnsaved3DRef.current || hasUnsaved3D;
     const shouldSavePath = canSaveDraftPath;
     if (!shouldSave3D && !shouldSavePath) return;
 
@@ -2427,36 +2998,54 @@ export default function AdminMapPage() {
     if (!ok) return;
 
     const restored = cloneOverridesSnapshot(lastSavedOverrides3DRef.current);
-    setOverrides3D(restored);
-    setHasUnsaved3D(false);
+    commitOverrides3D(restored, { countMutation: false });
+    setHasUnsaved3DState(false);
     setUndoStack([]);
     setRedoStack([]);
+    selected3DRef.current = null;
     setSelected3D(null);
     setSelectedElementId(null);
+    setSelectedGroupId(null);
+    setEditingGroupChildId(null);
+    commitMultiSelectedIds(new Set());
     setSelectedWalkway(null);
     setEditVertices3D(false);
     showToast("success", "คืนค่าแผนที่ 3D กลับเป็นสถานะที่บันทึกล่าสุดแล้ว");
-  }, [isReadOnly, hasUnsaved3D, confirm, showToast]);
+  }, [
+    isReadOnly,
+    hasUnsaved3D,
+    confirm,
+    showToast,
+    commitOverrides3D,
+    setHasUnsaved3DState,
+  ]);
 
   const selectedElement: CustomMapElement | null =
     (overrides3D.custom_elements || []).find(
       (el) => el.id === selectedElementId
     ) ?? null;
 
-  const handleSelectCampusElement = useCallback((element: CustomMapElement) => {
-    setSelected3D(null);
-    setEditVertices3D(false);
-    setSelectedElementId(element.id);
-    setOverrides3D((curr) => {
-      if (curr.custom_elements?.some((existing) => existing.id === element.id)) {
-        return curr;
-      }
-      return {
-        ...curr,
-        custom_elements: [...(curr.custom_elements || []), element],
-      };
-    });
-  }, []);
+  const handleSelectCampusElement = useCallback(
+    (element: CustomMapElement) => {
+      selected3DRef.current = null;
+      setSelected3D(null);
+      setEditVertices3D(false);
+      setSelectedElementId(element.id);
+      commitOverrides3D(
+        (curr) => {
+          if (curr.custom_elements?.some((existing) => existing.id === element.id)) {
+            return curr;
+          }
+          return {
+            ...curr,
+            custom_elements: [...(curr.custom_elements || []), element],
+          };
+        },
+        { countMutation: false }
+      );
+    },
+    [commitOverrides3D]
+  );
 
   const handleAddCampusElement = useCallback(
     (kind: CustomMapElementKind, lat: number, lng: number, keepPlacing = false) => {
@@ -2481,18 +3070,21 @@ export default function AdminMapPage() {
                   ? { radius_m: 3.5, height: 6, base_height: 1.5, color: "#22c55e" }
                   : {}),
       };
-      setOverrides3D((curr) => ({
-        ...curr,
-        custom_elements: [...(curr.custom_elements || []), newEl],
-      }));
+      commitOverrides3D(
+        (curr) => ({
+          ...curr,
+          custom_elements: [...(curr.custom_elements || []), newEl],
+        }),
+        { markUnsaved: true }
+      );
       if (!keepPlacing) {
+        selected3DRef.current = null;
         setSelected3D(null);
         setEditVertices3D(false);
         setSelectedElementId(id);
         setPanel3DCollapsed(false);
         setInspectorTab("properties");
       }
-      setHasUnsaved3D(true);
       showToast(
         "success",
         keepPlacing
@@ -2507,15 +3099,120 @@ export default function AdminMapPage() {
     (patch: Partial<CustomMapElement>, recordUndo = false) => {
       if (!selectedElementId) return;
       if (recordUndo) pushUndoSnapshot();
-      setOverrides3D((curr) => ({
-        ...curr,
-        custom_elements: (curr.custom_elements || []).map((el) =>
-          el.id === selectedElementId ? { ...el, ...patch } : el
-        ),
-      }));
-      setHasUnsaved3D(true);
+      commitOverrides3D(
+        (curr) => ({
+          ...curr,
+          custom_elements: (curr.custom_elements || []).map((el) => {
+            if (el.id !== selectedElementId) return el;
+            const normalizedPatch: Partial<CustomMapElement> = { ...patch };
+            const hasExplicitPolygonPatch = "polygon_ring" in patch;
+
+            if (
+              !hasExplicitPolygonPatch &&
+              el.polygon_ring &&
+              el.polygon_ring.length >= 3
+            ) {
+              let transformedRing = el.polygon_ring.map(
+                ([lng, lat]) => [lng, lat] as [number, number]
+              );
+              let ringChanged = false;
+
+              if (
+                normalizedPatch.center_lat !== undefined ||
+                normalizedPatch.center_lng !== undefined
+              ) {
+                const prevC = ringCentroid(transformedRing);
+                const nextLat = normalizedPatch.center_lat ?? prevC.lat;
+                const nextLng = normalizedPatch.center_lng ?? prevC.lng;
+                const dLat = nextLat - prevC.lat;
+                const dLng = nextLng - prevC.lng;
+                if (Math.abs(dLat) > 1e-8 || Math.abs(dLng) > 1e-8) {
+                  transformedRing = transformedRing.map(([lng, lat]) => [
+                    Number((lng + dLng).toFixed(6)),
+                    Number((lat + dLat).toFixed(6)),
+                  ]);
+                  ringChanged = true;
+                }
+              }
+
+              if (
+                normalizedPatch.width_m !== undefined ||
+                normalizedPatch.depth_m !== undefined
+              ) {
+                const prevMetrics = computeElementAreaMetrics(el);
+                const prevW = Math.max(1, prevMetrics.widthM || el.width_m || 20);
+                const prevD = Math.max(1, prevMetrics.depthM || el.depth_m || 4);
+                const nextW = Math.max(1, normalizedPatch.width_m ?? prevW);
+                const nextD = Math.max(1, normalizedPatch.depth_m ?? prevD);
+                const scaleX = nextW / prevW;
+                const scaleY = nextD / prevD;
+                if (Math.abs(scaleX - 1) > 1e-4 || Math.abs(scaleY - 1) > 1e-4) {
+                  const c = ringCentroid(transformedRing);
+                  transformedRing = scalePolygonRingAroundAnchor(
+                    transformedRing,
+                    c.lat,
+                    c.lng,
+                    scaleX,
+                    scaleY,
+                    prevMetrics.angleDeg
+                  );
+                  ringChanged = true;
+                }
+              }
+
+              if (normalizedPatch.angle_deg !== undefined) {
+                const prevAngle = Number.isFinite(el.angle_deg)
+                  ? (el.angle_deg as number)
+                  : -24;
+                const deltaDeg = normalizedPatch.angle_deg - prevAngle;
+                if (Math.abs(deltaDeg) > 1e-4) {
+                  const c = ringCentroid(transformedRing);
+                  transformedRing = rotatePolygonRingAroundCenter(
+                    transformedRing,
+                    c.lat,
+                    c.lng,
+                    deltaDeg
+                  );
+                  ringChanged = true;
+                }
+              }
+
+              if (ringChanged) {
+                normalizedPatch.polygon_ring = transformedRing;
+                const nextC = ringCentroid(transformedRing);
+                normalizedPatch.center_lat = nextC.lat;
+                normalizedPatch.center_lng = nextC.lng;
+              }
+            } else if (
+              normalizedPatch.polygon_ring &&
+              normalizedPatch.polygon_ring.length >= 3
+            ) {
+              const c = ringCentroid(normalizedPatch.polygon_ring);
+              if (normalizedPatch.center_lat === undefined) {
+                normalizedPatch.center_lat = c.lat;
+              }
+              if (normalizedPatch.center_lng === undefined) {
+                normalizedPatch.center_lng = c.lng;
+              }
+              const nextMetrics = computeElementAreaMetrics({
+                ...el,
+                ...normalizedPatch,
+              });
+              if (normalizedPatch.width_m === undefined) {
+                normalizedPatch.width_m = nextMetrics.widthM;
+              }
+              if (normalizedPatch.depth_m === undefined) {
+                normalizedPatch.depth_m = nextMetrics.depthM;
+              }
+            }
+
+            return { ...el, ...normalizedPatch };
+          }),
+        }),
+        { markUnsaved: true }
+      );
     },
-    [selectedElementId, pushUndoSnapshot]
+    [selectedElementId, pushUndoSnapshot, commitOverrides3D]
   );
 
   const handleDeleteSelectedElement = useCallback(async () => {
@@ -2529,20 +3226,31 @@ export default function AdminMapPage() {
     });
     if (!ok) return;
     pushUndoSnapshot();
-    setOverrides3D((curr) => ({
-      ...curr,
-      custom_elements: (curr.custom_elements || []).filter(
-        (el) => el.id !== selectedElement.id
-      ),
-      hidden_element_ids: selectedElement.is_base
-        ? Array.from(
-          new Set([...(curr.hidden_element_ids || []), selectedElement.id])
-        )
-        : curr.hidden_element_ids,
-    }));
+    const deletedParentGroupId = selectedElement.group_id || null;
+    const nextPayload = commitOverrides3D(
+      (curr) =>
+        pruneEmptyGroups({
+          ...curr,
+          custom_elements: (curr.custom_elements || []).filter(
+            (el) => el.id !== selectedElement.id
+          ),
+          hidden_element_ids: selectedElement.is_base
+            ? Array.from(
+              new Set([...(curr.hidden_element_ids || []), selectedElement.id])
+            )
+            : curr.hidden_element_ids,
+        }),
+      { markUnsaved: true }
+    );
     setSelectedElementId(null);
     setEditVertices3D(false);
-    setHasUnsaved3D(true);
+    if (deletedParentGroupId) {
+      const stillExists = (nextPayload.groups || []).some(
+        (g) => g.id === deletedParentGroupId
+      );
+      setEditingGroupChildId(null);
+      setSelectedGroupId(stillExists ? deletedParentGroupId : null);
+    }
     showToast("success", "ลบองค์ประกอบแล้ว (กดบันทึก 3D เพื่อยืนยัน)");
   }, [selectedElement, confirm, pushUndoSnapshot, showToast]);
 
@@ -2600,18 +3308,67 @@ export default function AdminMapPage() {
     updateSelectedElement,
   ]);
 
-  const activeVertexRing: [number, number][] | null = editVertices3D
-    ? selected3D?.polygon_ring ?? selectedElement?.polygon_ring ?? null
-    : null;
+  const activeVertexRing: [number, number][] | null = useMemo(() => {
+    if (!editVertices3D) return null;
+    if (selected3D) {
+      if (selected3D.polygon_ring && selected3D.polygon_ring.length >= 3) {
+        return selected3D.polygon_ring;
+      }
+      return createRectBuildingRing(
+        selected3D.center_lat,
+        selected3D.center_lng,
+        selected3D.width_m,
+        selected3D.depth_m,
+        selected3D.angle_deg
+      )
+        .slice(0, 4)
+        .map(([lng, lat]) => [lng, lat] as [number, number]);
+    }
+    if (selectedElement?.polygon_ring && selectedElement.polygon_ring.length >= 3) {
+      return selectedElement.polygon_ring;
+    }
+    return null;
+  }, [editVertices3D, selected3D, selectedElement]);
 
   const handleLiveVertexRingChange = useCallback(
     (nextRing: [number, number][]) => {
       const c = ringCentroid(nextRing);
       if (selected3D) {
+        const angleDeg = Number.isFinite(selected3D.angle_deg)
+          ? selected3D.angle_deg
+          : -24;
+        const rad = (-angleDeg * Math.PI) / 180;
+        const cosA = Math.cos(rad);
+        const sinA = Math.sin(rad);
+        const cosLat = Math.cos((c.lat * Math.PI) / 180);
+        let minX = Infinity;
+        let maxX = -Infinity;
+        let minY = Infinity;
+        let maxY = -Infinity;
+        for (const [vLng, vLat] of nextRing) {
+          const dx = (vLng - c.lng) * 111320 * cosLat;
+          const dy = (vLat - c.lat) * 111320;
+          const lx = dx * cosA - dy * sinA;
+          const ly = dx * sinA + dy * cosA;
+          if (lx < minX) minX = lx;
+          if (lx > maxX) maxX = lx;
+          if (ly < minY) minY = ly;
+          if (ly > maxY) maxY = ly;
+        }
+        const nextW = Math.max(
+          1,
+          Math.min(160, Number((maxX - minX).toFixed(1)))
+        );
+        const nextD = Math.max(
+          1,
+          Math.min(160, Number((maxY - minY).toFixed(1)))
+        );
         updateSelected3DField({
           polygon_ring: nextRing,
           center_lat: c.lat,
           center_lng: c.lng,
+          width_m: nextW,
+          depth_m: nextD,
         });
       } else if (selectedElement) {
         updateSelectedElement({
@@ -2919,22 +3676,24 @@ export default function AdminMapPage() {
     (nextWl: WalkwayLineOverride, recordUndo = false) => {
       if (recordUndo) pushUndoSnapshot();
       setSelectedWalkway(nextWl);
-      setOverrides3D((curr) => {
-        const list = curr.walkway_lines || [];
-        const exists = list.some((w) => w.id === nextWl.id);
-        return {
-          ...curr,
-          walkway_lines: exists
-            ? list.map((w) => (w.id === nextWl.id ? nextWl : w))
-            : [...list, nextWl],
-          hidden_walkway_line_ids: (curr.hidden_walkway_line_ids || []).filter(
-            (id) => id !== nextWl.id
-          ),
-        };
-      });
-      setHasUnsaved3D(true);
+      commitOverrides3D(
+        (curr) => {
+          const list = curr.walkway_lines || [];
+          const exists = list.some((w) => w.id === nextWl.id);
+          return {
+            ...curr,
+            walkway_lines: exists
+              ? list.map((w) => (w.id === nextWl.id ? nextWl : w))
+              : [...list, nextWl],
+            hidden_walkway_line_ids: (curr.hidden_walkway_line_ids || []).filter(
+              (id) => id !== nextWl.id
+            ),
+          };
+        },
+        { markUnsaved: true }
+      );
     },
-    [pushUndoSnapshot]
+    [pushUndoSnapshot, commitOverrides3D]
   );
 
   const handleDeleteSelectedWalkway = useCallback(async () => {
@@ -2949,17 +3708,19 @@ export default function AdminMapPage() {
     if (!ok) return;
     pushUndoSnapshot();
     const targetId = selectedWalkway.id;
-    setOverrides3D((curr) => ({
-      ...curr,
-      walkway_lines: (curr.walkway_lines || []).filter((w) => w.id !== targetId),
-      hidden_walkway_line_ids: Array.from(
-        new Set([...(curr.hidden_walkway_line_ids || []), targetId])
-      ),
-    }));
+    commitOverrides3D(
+      (curr) => ({
+        ...curr,
+        walkway_lines: (curr.walkway_lines || []).filter((w) => w.id !== targetId),
+        hidden_walkway_line_ids: Array.from(
+          new Set([...(curr.hidden_walkway_line_ids || []), targetId])
+        ),
+      }),
+      { markUnsaved: true }
+    );
     setSelectedWalkway(null);
-    setHasUnsaved3D(true);
     showToast("success", "ลบเส้นสีส้มแล้ว (กดบันทึกเพื่อยืนยันลงเซิร์ฟเวอร์)");
-  }, [selectedWalkway, confirm, pushUndoSnapshot, showToast]);
+  }, [selectedWalkway, confirm, pushUndoSnapshot, showToast, commitOverrides3D]);
 
   const handleSaveDraftWalkway = useCallback(() => {
     if (draftWalkwayPoints.length < 2) {
@@ -3481,20 +4242,49 @@ export default function AdminMapPage() {
 
   // Promote a clicked base campus element (tree, parking, water, lawn, label) into editable custom_elements
   const handleSelectBaseElement = useCallback(
-    (baseEl: CustomMapElement) => {
+    (baseEl: CustomMapElement, options?: { shiftKey?: boolean }) => {
       pushUndoSnapshot();
       const newId = `el-${baseEl.kind}-${Date.now()}`;
       const promoted: CustomMapElement = {
         ...baseEl,
         id: newId,
       };
-      setOverrides3D((curr) => ({
-        ...curr,
-        custom_elements: [...(curr.custom_elements || []), promoted],
-        hidden_element_ids: Array.from(
-          new Set([...(curr.hidden_element_ids || []), baseEl.id])
-        ),
-      }));
+      commitOverrides3D(
+        (curr) => ({
+          ...curr,
+          custom_elements: [...(curr.custom_elements || []), promoted],
+          hidden_element_ids: Array.from(
+            new Set([...(curr.hidden_element_ids || []), baseEl.id])
+          ),
+        }),
+        { markUnsaved: true }
+      );
+      if (options?.shiftKey) {
+        const activeSingleId =
+          selectedGroupId && !editingGroupChildId
+            ? selectedGroupId
+            : selected3DRef.current?.id || selectedElementId || null;
+        const nextSet = commitMultiSelectedIds((prev) =>
+          toggleMultiSelection(prev, newId, activeSingleId)
+        );
+        setSelectedGroupId(null);
+        setEditingGroupChildId(null);
+        if (nextSet.size >= 2) {
+          selected3DRef.current = null;
+          setSelected3D(null);
+          setSelectedElementId(null);
+          setSelectedWalkway(null);
+          setEditVertices3D(false);
+          setInspectorTab("properties");
+        }
+        setPanel3DCollapsed(false);
+        setPanel3DForcedOpen(true);
+        return;
+      }
+      commitMultiSelectedIds(new Set());
+      setSelectedGroupId(null);
+      setEditingGroupChildId(null);
+      selected3DRef.current = null;
       setSelected3D(null);
       setSelectedWalkway(null);
       setEditVertices3D(false);
@@ -3502,18 +4292,709 @@ export default function AdminMapPage() {
       setMode("customize_3d");
       setPanel3DCollapsed(false);
       setInspectorTab("properties");
-      setHasUnsaved3D(true);
     },
-    [pushUndoSnapshot]
+    [pushUndoSnapshot, commitOverrides3D, selectedGroupId, editingGroupChildId, selectedElementId]
   );
 
-  const handleDeselectAll = useCallback(() => {
+  // ==================== NON-DESTRUCTIVE 3D BLOCK GROUPING ACTIONS ====================
+  const selectedGroup: Map3DGroup | null = useMemo(
+    () =>
+      selectedGroupId
+        ? (overrides3D.groups || []).find((g) => g.id === selectedGroupId) ?? null
+        : null,
+    [overrides3D.groups, selectedGroupId]
+  );
+
+  const selectedGroupMembers = useMemo(
+    () =>
+      selectedGroup ? extractGroupMembers(overrides3D, selectedGroup.id) : [],
+    [overrides3D, selectedGroup]
+  );
+
+  const selectedGroupBounds = useMemo(() => {
+    if (!selectedGroup) return null;
+    return computeGroupBounds(selectedGroupMembers, selectedGroup.angle_deg);
+  }, [selectedGroupMembers, selectedGroup]);
+
+  const selectedGroupColorableIds = useMemo(
+    () =>
+      selectedGroupMembers
+        .filter((m) => isColorableGroupMember(m))
+        .map((m) => m.id),
+    [selectedGroupMembers]
+  );
+
+  const selectedGroupColorableIdsKey = selectedGroupColorableIds.join("\0");
+
+  useEffect(() => {
+    const activeGroupId = selectedGroup?.id ?? null;
+    if (!activeGroupId) {
+      prevCheckedGroupIdRef.current = null;
+      setCheckedGroupMemberIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    const validIds = selectedGroupColorableIdsKey
+      ? selectedGroupColorableIdsKey.split("\0")
+      : [];
+    if (prevCheckedGroupIdRef.current !== activeGroupId) {
+      prevCheckedGroupIdRef.current = activeGroupId;
+      setCheckedGroupMemberIds(new Set(validIds));
+      return;
+    }
+    const validSet = new Set(validIds);
+    setCheckedGroupMemberIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (validSet.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [selectedGroup?.id, selectedGroupColorableIdsKey]);
+
+  const activeCheckedGroupMemberIds = useMemo(() => {
+    const next = new Set<string>();
+    for (const id of selectedGroupColorableIds) {
+      if (checkedGroupMemberIds.has(id)) {
+        next.add(id);
+      }
+    }
+    return next;
+  }, [selectedGroupColorableIds, checkedGroupMemberIds]);
+
+  const groupPaletteCurrentColor = useMemo(() => {
+    if (!selectedGroup || activeCheckedGroupMemberIds.size === 0) return "";
+    let sharedColor: string | null = null;
+    for (const m of selectedGroupMembers) {
+      if (!activeCheckedGroupMemberIds.has(m.id)) continue;
+      let rawColor: string | undefined;
+      if (m.kind === "custom_part") {
+        rawColor = overrides3D.custom_parts.find((p) => p.id === m.id)?.color;
+      } else if (m.kind === "override") {
+        rawColor = overrides3D.overrides[m.id]?.color;
+      } else if (m.kind === "element") {
+        rawColor =
+          (overrides3D.custom_elements || []).find((e) => e.id === m.id)
+            ?.color || (m.elementKind === "tree" ? "#22C55E" : undefined);
+      }
+      const norm = normalizeHexColor(rawColor);
+      if (!norm) return "";
+      if (sharedColor === null) {
+        sharedColor = norm;
+      } else if (sharedColor !== norm) {
+        return "";
+      }
+    }
+    return sharedColor ?? "";
+  }, [selectedGroup, selectedGroupMembers, activeCheckedGroupMemberIds, overrides3D]);
+
+  const handleToggleGroupMemberChecked = useCallback((memberId: string) => {
+    setCheckedGroupMemberIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(memberId)) {
+        next.delete(memberId);
+      } else {
+        next.add(memberId);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleAllGroupMembers = useCallback(() => {
+    setCheckedGroupMemberIds((prev) => {
+      const allSelected =
+        selectedGroupColorableIds.length > 0 &&
+        selectedGroupColorableIds.every((id) => prev.has(id));
+      return allSelected ? new Set() : new Set(selectedGroupColorableIds);
+    });
+  }, [selectedGroupColorableIds]);
+
+  const handleBeforePickGroupColor = useCallback(() => {
+    if (isReadOnly || !selectedGroupId) return;
+    if (activeCheckedGroupMemberIds.size === 0) return;
+    const grp = (overrides3DRef.current.groups || []).find(
+      (g) => g.id === selectedGroupId
+    );
+    if (!grp || grp.locked || lockedIds.has(grp.id)) return;
+    pushUndoSnapshot();
+  }, [
+    isReadOnly,
+    selectedGroupId,
+    activeCheckedGroupMemberIds,
+    lockedIds,
+    pushUndoSnapshot,
+  ]);
+
+  const handlePreviewGroupColor = useCallback(
+    (color: string) => {
+      if (isReadOnly || !selectedGroupId) return;
+      if (activeCheckedGroupMemberIds.size === 0) return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === selectedGroupId
+      );
+      if (!grp || grp.locked || lockedIds.has(grp.id)) return;
+      commitOverrides3D(
+        (curr) =>
+          applyColorToGroupMembers(
+            curr,
+            selectedGroupId,
+            activeCheckedGroupMemberIds,
+            color
+          ),
+        { markUnsaved: true }
+      );
+    },
+    [
+      isReadOnly,
+      selectedGroupId,
+      activeCheckedGroupMemberIds,
+      lockedIds,
+      commitOverrides3D,
+    ]
+  );
+
+  const handleSelectGroupColorSwatch = useCallback(
+    (color: string) => {
+      if (isReadOnly || !selectedGroupId) return;
+      if (activeCheckedGroupMemberIds.size === 0) return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === selectedGroupId
+      );
+      if (!grp || grp.locked || lockedIds.has(grp.id)) return;
+      const next = applyColorToGroupMembers(
+        overrides3DRef.current,
+        selectedGroupId,
+        activeCheckedGroupMemberIds,
+        color
+      );
+      if (next === overrides3DRef.current) return;
+      pushUndoSnapshot();
+      commitOverrides3D(next, { markUnsaved: true });
+    },
+    [
+      isReadOnly,
+      selectedGroupId,
+      activeCheckedGroupMemberIds,
+      lockedIds,
+      pushUndoSnapshot,
+      commitOverrides3D,
+    ]
+  );
+
+  const activeChildParentGroup: Map3DGroup | null = useMemo(() => {
+    const childGroupId =
+      editingGroupChildId
+        ? selected3D?.group_id || selectedElement?.group_id || selectedGroupId
+        : null;
+    if (!childGroupId) return null;
+    return (
+      (overrides3D.groups || []).find((g) => g.id === childGroupId) ?? null
+    );
+  }, [editingGroupChildId, selected3D, selectedElement, selectedGroupId, overrides3D.groups]);
+
+  // Ensure any selected base OSM building is fully materialized into `overrides[id]` (including polygon_ring)
+  // before grouping so dragging/rotating/scaling the group always moves the base building together with child tiers.
+  const materializeBaseBuildingsInPayload = useCallback(
+    (
+      payload: Map3DOverridesPayload,
+      ids: ReadonlySet<string>
+    ): Map3DOverridesPayload => {
+      if (!dataset3D?.buildings?.features?.length) return payload;
+      let changed = false;
+      const nextOverrides: Record<string, Building3DOverride> = {
+        ...(payload.overrides || {}),
+      };
+      const customPartIds = new Set(
+        (payload.custom_parts || []).map((p) => p.id)
+      );
+      const customElIds = new Set(
+        (payload.custom_elements || []).map((el) => el.id)
+      );
+
+      for (const id of ids) {
+        if (nextOverrides[id] || customPartIds.has(id) || customElIds.has(id)) {
+          continue;
+        }
+        const feat = dataset3D.buildings.features.find(
+          (f) => f.properties.id === id
+        );
+        if (!feat) continue;
+        const p = feat.properties;
+        let polygonRing: [number, number][] | undefined;
+        const rawRing = feat.geometry?.coordinates?.[0];
+        if (Array.isArray(rawRing) && rawRing.length >= 4) {
+          polygonRing = rawRing
+            .slice(0, -1)
+            .map(([lng, lat]) => [Number(lng.toFixed(6)), Number(lat.toFixed(6))]);
+        }
+        const c =
+          polygonRing && polygonRing.length >= 3
+            ? ringCentroid(polygonRing)
+            : { lat: p.center_lat, lng: p.center_lng };
+        nextOverrides[id] = {
+          id: p.id,
+          name: p.name,
+          short_name: p.short_name,
+          center_lat: c.lat,
+          center_lng: c.lng,
+          width_m: p.width_m ?? 28,
+          depth_m: p.depth_m ?? 20,
+          angle_deg: p.angle_deg ?? -24,
+          height: p.height ?? 12,
+          base_height: p.base_height ?? 0,
+          color: p.color ?? "#E2E8F0",
+          opacity: normalizeBuildingOpacity(p.opacity),
+          is_blank: Boolean(p.is_blank),
+          linked_node_id: p.linked_node_id ?? null,
+          ...(polygonRing ? { polygon_ring: polygonRing } : {}),
+        };
+        changed = true;
+      }
+
+      return changed ? { ...payload, overrides: nextOverrides } : payload;
+    },
+    [dataset3D]
+  );
+
+  const handleGroupSelected = useCallback(() => {
+    if (isReadOnly) {
+      showToast(
+        "error",
+        "โหมดดูอย่างเดียว (LIVE) — กรุณากด 'แก้ไขแมพจริง' หรือสลับเป็นฉบับร่างก่อนรวมกลุ่ม"
+      );
+      return;
+    }
+    const currentSelection = multiSelectedIdsRef.current;
+    if (currentSelection.size < 2) {
+      showToast("error", "กรุณาเลือกอย่างน้อย 2 ชิ้นเพื่อรวมกลุ่ม (Shift+คลิก หรือติ๊กในแท็บเลเยอร์)");
+      return;
+    }
+    const materialized = materializeBaseBuildingsInPayload(
+      overrides3DRef.current,
+      currentSelection
+    );
+    const result = createFlatGroupInPayload(materialized, currentSelection);
+    if (!result) {
+      showToast("error", "ไม่สามารถรวมกลุ่มได้ กรุณาเลือกชิ้นส่วน 3D อย่างน้อย 2 ชิ้น");
+      return;
+    }
+    pushUndoSnapshot();
+    commitOverrides3D(result.payload, { markUnsaved: true });
+    selected3DRef.current = null;
     setSelected3D(null);
     setSelectedElementId(null);
     setSelectedWalkway(null);
     setEditVertices3D(false);
+    commitMultiSelectedIds(new Set());
+    setSelectedGroupId(result.group.id);
+    setEditingGroupChildId(null);
+    setMode("customize_3d");
+    setPanel3DCollapsed(false);
+    setPanel3DForcedOpen(true);
+    setInspectorTab("properties");
+    showToast("success", `รวมกลุ่ม "${result.group.name}" เรียบร้อยแล้ว`);
+  }, [
+    isReadOnly,
+    materializeBaseBuildingsInPayload,
+    pushUndoSnapshot,
+    commitOverrides3D,
+    commitMultiSelectedIds,
+    showToast,
+  ]);
+
+  const handleUngroupById = useCallback(
+    (targetGroupId: string) => {
+      if (isReadOnly || !targetGroupId) return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === targetGroupId
+      );
+      if (!grp) return;
+      pushUndoSnapshot();
+      const { payload: nextPayload, memberIds } = ungroupInPayload(
+        overrides3DRef.current,
+        targetGroupId
+      );
+      commitOverrides3D(nextPayload, { markUnsaved: true });
+      setLockedIds((prev) => {
+        if (!prev.has(targetGroupId)) return prev;
+        const next = new Set(prev);
+        next.delete(targetGroupId);
+        return next;
+      });
+      setSelectedGroupId(null);
+      setEditingGroupChildId(null);
+      selected3DRef.current = null;
+      setSelected3D(null);
+      setSelectedElementId(null);
+      commitMultiSelectedIds(new Set(memberIds));
+      showToast(
+        "success",
+        `แยกกลุ่ม "${grp.name}" ออกเป็น ${memberIds.length} ชิ้นอิสระแล้ว (คงตำแหน่งและขนาดเดิมไว้ครบ)`
+      );
+    },
+    [isReadOnly, pushUndoSnapshot, commitOverrides3D, showToast]
+  );
+
+  const handleUngroupSelected = useCallback(() => {
+    if (!selectedGroupId) return;
+    handleUngroupById(selectedGroupId);
+  }, [selectedGroupId, handleUngroupById]);
+
+  const handleUpdateSelectedGroup = useCallback(
+    (patch: Partial<Map3DGroup>, recordUndo = false) => {
+      if (isReadOnly || !selectedGroupId) return;
+      if (recordUndo) pushUndoSnapshot();
+      commitOverrides3D(
+        (curr) => ({
+          ...curr,
+          groups: (curr.groups || []).map((g) =>
+            g.id === selectedGroupId ? { ...g, ...patch } : g
+          ),
+        }),
+        { markUnsaved: true }
+      );
+      if (patch.locked !== undefined) {
+        setLockedIds((prev) => {
+          const next = new Set(prev);
+          if (patch.locked) next.add(selectedGroupId);
+          else next.delete(selectedGroupId);
+          return next;
+        });
+      }
+    },
+    [isReadOnly, selectedGroupId, pushUndoSnapshot, commitOverrides3D]
+  );
+
+  const handleToggleGroupHidden = useCallback(
+    (groupId: string) => {
+      if (isReadOnly) return;
+      pushUndoSnapshot();
+      commitOverrides3D(
+        (curr) => ({
+          ...curr,
+          groups: (curr.groups || []).map((g) =>
+            g.id === groupId ? { ...g, hidden: !g.hidden } : g
+          ),
+        }),
+        { markUnsaved: true }
+      );
+    },
+    [isReadOnly, pushUndoSnapshot, commitOverrides3D]
+  );
+
+  const handleToggleGroupLock = useCallback(
+    (groupId: string) => {
+      if (isReadOnly) return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === groupId
+      );
+      const nextLocked = !(grp?.locked || lockedIds.has(groupId));
+      pushUndoSnapshot();
+      commitOverrides3D(
+        (curr) => ({
+          ...curr,
+          groups: (curr.groups || []).map((g) =>
+            g.id === groupId ? { ...g, locked: nextLocked } : g
+          ),
+        }),
+        { markUnsaved: true }
+      );
+      setLockedIds((prev) => {
+        const next = new Set(prev);
+        if (nextLocked) next.add(groupId);
+        else next.delete(groupId);
+        return next;
+      });
+    },
+    [isReadOnly, lockedIds, pushUndoSnapshot, commitOverrides3D]
+  );
+
+  const handleDuplicateSelectedGroup = useCallback(() => {
+    if (isReadOnly || !selectedGroupId) return;
+    const res = duplicateGroupInPayload(overrides3DRef.current, selectedGroupId);
+    if (!res) return;
+    pushUndoSnapshot();
+    commitOverrides3D(res.payload, { markUnsaved: true });
+    setSelectedGroupId(res.newGroup.id);
+    setEditingGroupChildId(null);
+    commitMultiSelectedIds(new Set());
+    showToast("success", `คัดลอกกลุ่ม "${res.newGroup.name}" เรียบร้อยแล้ว`);
+  }, [isReadOnly, selectedGroupId, pushUndoSnapshot, commitOverrides3D, showToast]);
+
+  const handleDeleteSelectedGroup = useCallback(async () => {
+    if (isReadOnly || !selectedGroupId) return;
+    const grp = (overrides3DRef.current.groups || []).find(
+      (g) => g.id === selectedGroupId
+    );
+    if (!grp) return;
+    if (grp.locked || lockedIds.has(grp.id)) {
+      showToast("error", "กลุ่มนี้ถูกล็อกอยู่ กรุณาปลดล็อกก่อนลบ");
+      return;
+    }
+    const members = extractGroupMembers(overrides3DRef.current, grp.id);
+    const ok = await confirm({
+      variant: "danger",
+      title: "ลบกลุ่ม 3D และชิ้นส่วนทั้งหมด?",
+      description: `ต้องการลบกลุ่ม "${grp.name}" พร้อมชิ้นส่วนภายในทั้งหมด ${members.length} ชิ้น ออกจากแผนที่ฉบับร่างใช่หรือไม่? (สามารถกด Ctrl+Z ย้อนกลับได้ก่อนบันทึก)`,
+      confirmLabel: "ลบทั้งกลุ่ม",
+      cancelLabel: "ยกเลิก",
+    });
+    if (!ok) return;
+
+    pushUndoSnapshot();
+    commitOverrides3D(
+      (curr) => {
+        const nextOverrides = { ...(curr.overrides || {}) };
+        for (const [k, ov] of Object.entries(nextOverrides)) {
+          if (ov.group_id === grp.id) {
+            nextOverrides[k] = { ...ov, hidden: true, group_id: undefined };
+          }
+        }
+        const removedBaseEls = (curr.custom_elements || [])
+          .filter((el) => el.group_id === grp.id && el.is_base)
+          .map((el) => el.id);
+        return {
+          ...curr,
+          overrides: nextOverrides,
+          custom_parts: (curr.custom_parts || []).filter(
+            (p) => p.group_id !== grp.id
+          ),
+          custom_elements: (curr.custom_elements || []).filter(
+            (el) => el.group_id !== grp.id
+          ),
+          hidden_element_ids:
+            removedBaseEls.length > 0
+              ? Array.from(
+                  new Set([...(curr.hidden_element_ids || []), ...removedBaseEls])
+                )
+              : curr.hidden_element_ids,
+          groups: (curr.groups || []).filter((g) => g.id !== grp.id),
+        };
+      },
+      { markUnsaved: true }
+    );
+    setSelectedGroupId(null);
+    setEditingGroupChildId(null);
+    selected3DRef.current = null;
+    setSelected3D(null);
+    setSelectedElementId(null);
+    showToast("success", `ลบกลุ่ม "${grp.name}" แล้ว (กดบันทึก 3D หรือ Ctrl+Z เพื่อย้อนกลับ)`);
+  }, [
+    isReadOnly,
+    selectedGroupId,
+    lockedIds,
+    confirm,
+    pushUndoSnapshot,
+    commitOverrides3D,
+    showToast,
+  ]);
+
+  const handleNudgeSelectedGroup = useCallback(
+    (dNorthMeters: number, dEastMeters: number) => {
+      if (isReadOnly || !selectedGroupId) return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === selectedGroupId
+      );
+      if (!grp || grp.locked || lockedIds.has(grp.id)) return;
+      const bounds = computeGroupBounds(
+        extractGroupMembers(overrides3DRef.current, selectedGroupId),
+        grp.angle_deg
+      );
+      if (!bounds) return;
+      const cosLat = Math.cos((bounds.centerLat * Math.PI) / 180);
+      const dLat = dNorthMeters / 111320;
+      const dLng = dEastMeters / Math.max(1, 111320 * cosLat);
+      pushUndoSnapshot();
+      commitOverrides3D(
+        (curr) => translateGroupPayload(curr, selectedGroupId, dLat, dLng),
+        { markUnsaved: true }
+      );
+    },
+    [isReadOnly, selectedGroupId, lockedIds, pushUndoSnapshot, commitOverrides3D]
+  );
+
+  const handleRotateSelectedGroupBy = useCallback(
+    (deltaDeg: number) => {
+      if (isReadOnly || !selectedGroupId || !Number.isFinite(deltaDeg)) return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === selectedGroupId
+      );
+      if (!grp || grp.locked || lockedIds.has(grp.id)) return;
+      const bounds = computeGroupBounds(
+        extractGroupMembers(overrides3DRef.current, selectedGroupId),
+        grp.angle_deg
+      );
+      if (!bounds) return;
+      pushUndoSnapshot();
+      commitOverrides3D(
+        (curr) =>
+          rotateGroupPayload(
+            curr,
+            selectedGroupId,
+            bounds.centerLat,
+            bounds.centerLng,
+            deltaDeg
+          ),
+        { markUnsaved: true }
+      );
+    },
+    [isReadOnly, selectedGroupId, lockedIds, pushUndoSnapshot, commitOverrides3D]
+  );
+
+  const handleScaleSelectedGroupBy = useCallback(
+    (factor: number) => {
+      if (isReadOnly || !selectedGroupId || !Number.isFinite(factor) || factor <= 0)
+        return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === selectedGroupId
+      );
+      if (!grp || grp.locked || lockedIds.has(grp.id)) return;
+      const bounds = computeGroupBounds(
+        extractGroupMembers(overrides3DRef.current, selectedGroupId),
+        grp.angle_deg
+      );
+      if (!bounds) return;
+      pushUndoSnapshot();
+      commitOverrides3D(
+        (curr) =>
+          scaleGroupPayload(
+            curr,
+            selectedGroupId,
+            bounds.centerLat,
+            bounds.centerLng,
+            factor,
+            factor,
+            bounds.angleDeg
+          ),
+        { markUnsaved: true }
+      );
+    },
+    [isReadOnly, selectedGroupId, lockedIds, pushUndoSnapshot, commitOverrides3D]
+  );
+
+  const handleAdjustSelectedGroupVertical = useCallback(
+    (opts: { deltaBaseM?: number; heightScale?: number }) => {
+      if (isReadOnly || !selectedGroupId) return;
+      const grp = (overrides3DRef.current.groups || []).find(
+        (g) => g.id === selectedGroupId
+      );
+      if (!grp || grp.locked || lockedIds.has(grp.id)) return;
+      pushUndoSnapshot();
+      commitOverrides3D(
+        (curr) => adjustGroupVerticalPayload(curr, selectedGroupId, opts),
+        { markUnsaved: true }
+      );
+    },
+    [isReadOnly, selectedGroupId, lockedIds, pushUndoSnapshot, commitOverrides3D]
+  );
+
+  const handleEnterChildDrillDown = useCallback(
+    (memberId: string, kind: "override" | "custom_part" | "element") => {
+      commitMultiSelectedIds(new Set());
+      setEditVertices3D(false);
+      setMode("customize_3d");
+      setPanel3DCollapsed(false);
+      setPanel3DForcedOpen(true);
+      setInspectorTab("properties");
+
+      if (kind === "element") {
+        const el = (overrides3DRef.current.custom_elements || []).find(
+          (item) => item.id === memberId
+        );
+        if (!el) return;
+        selected3DRef.current = null;
+        setSelected3D(null);
+        setSelectedElementId(el.id);
+        setSelectedGroupId(el.group_id || selectedGroupId);
+        setEditingGroupChildId(el.id);
+        return;
+      }
+
+      setSelectedElementId(null);
+      if (kind === "custom_part") {
+        const part = (overrides3DRef.current.custom_parts || []).find(
+          (p) => p.id === memberId
+        );
+        if (!part) return;
+        setSelectedGroupId(part.group_id || selectedGroupId);
+        setEditingGroupChildId(part.id);
+        setSelected3DIsCustom(true);
+        setSelected3DIsWing(Boolean(part.is_wing));
+        const nextSel: Building3DOverride = {
+          id: part.id,
+          name: part.name,
+          short_name: part.short_name,
+          center_lat: part.center_lat,
+          center_lng: part.center_lng,
+          width_m: part.width_m,
+          depth_m: part.depth_m,
+          angle_deg: part.angle_deg,
+          height: part.height,
+          base_height: part.base_height,
+          color: part.color,
+          opacity: normalizeBuildingOpacity(part.opacity),
+          is_blank: Boolean(part.is_blank),
+          linked_node_id: part.linked_node_id ?? null,
+          polygon_ring: part.polygon_ring
+            ? part.polygon_ring.map(([lng, lat]) => [lng, lat])
+            : undefined,
+          group_id: part.group_id,
+        };
+        selected3DRef.current = nextSel;
+        setSelected3D(nextSel);
+        return;
+      }
+
+      const ov = overrides3DRef.current.overrides?.[memberId];
+      const baseFeat = dataset3D?.buildings?.features?.find(
+        (f) => f.properties.id === memberId
+      );
+      if (baseFeat?.properties) {
+        handleSelectBuilding3D(baseFeat.properties, {
+          forceChildDrillDown: true,
+        });
+      } else if (ov) {
+        setSelectedGroupId(ov.group_id || selectedGroupId);
+        setEditingGroupChildId(ov.id);
+        setSelected3DIsCustom(false);
+        setSelected3DIsWing(false);
+        selected3DRef.current = { ...ov };
+        setSelected3D({ ...ov });
+      }
+    },
+    [dataset3D, selectedGroupId, handleSelectBuilding3D]
+  );
+
+  const handleReturnToParentGroup = useCallback(() => {
+    const parentId =
+      activeChildParentGroup?.id ||
+      selected3D?.group_id ||
+      selectedElement?.group_id ||
+      selectedGroupId;
+    if (!parentId) return;
+    selected3DRef.current = null;
+    setSelected3D(null);
+    setSelectedElementId(null);
+    setEditVertices3D(false);
+    setEditingGroupChildId(null);
+    setSelectedGroupId(parentId);
+  }, [activeChildParentGroup, selected3D, selectedElement, selectedGroupId]);
+
+  const handleDeselectAll = useCallback(() => {
+    selected3DRef.current = null;
+    setSelected3D(null);
+    setSelectedElementId(null);
+    setSelectedGroupId(null);
+    setEditingGroupChildId(null);
+    commitMultiSelectedIds(new Set());
+    setSelectedWalkway(null);
+    setEditVertices3D(false);
     setSelectedSourceNodeId(null);
-  }, []);
+  }, [commitMultiSelectedIds]);
 
   // Unified layout-independent keyboard shortcuts using `e.code` + `useRef` (works 100% on BOTH Thai & English keyboards with ZERO stale closures!)
   const shortcutsStateRef = useRef({
@@ -3522,6 +5003,10 @@ export default function AdminMapPage() {
     selected3D,
     selectedElement,
     selectedElementId,
+    selectedGroupId,
+    editingGroupChildId,
+    multiSelectedCount: multiSelectedIds.size,
+    selectedGroup,
     selectedWalkway,
     selectedSourceNodeId,
     splitTrackId,
@@ -3554,12 +5039,20 @@ export default function AdminMapPage() {
     handleGlobalUndo,
     handleRedo3D,
     handleDuplicateSelected3D,
+    handleGroupSelected,
+    handleUngroupSelected,
+    handleDuplicateSelectedGroup,
+    handleDeleteSelectedGroup,
+    handleNudgeSelectedGroup,
+    handleRotateSelectedGroupBy,
+    handleReturnToParentGroup,
     handleToggleVertexEdit,
     nudgeSelected3D,
     updateSelected3DField,
     canSaveDraftPath,
     isSavingDraftPath,
     handleSaveDraftPath,
+    showToast,
   });
   shortcutsStateRef.current = {
     isReadOnly,
@@ -3567,6 +5060,10 @@ export default function AdminMapPage() {
     selected3D,
     selectedElement,
     selectedElementId,
+    selectedGroupId,
+    editingGroupChildId,
+    multiSelectedCount: multiSelectedIds.size,
+    selectedGroup,
     selectedWalkway,
     selectedSourceNodeId,
     splitTrackId,
@@ -3599,12 +5096,20 @@ export default function AdminMapPage() {
     handleGlobalUndo,
     handleRedo3D,
     handleDuplicateSelected3D,
+    handleGroupSelected,
+    handleUngroupSelected,
+    handleDuplicateSelectedGroup,
+    handleDeleteSelectedGroup,
+    handleNudgeSelectedGroup,
+    handleRotateSelectedGroupBy,
+    handleReturnToParentGroup,
     handleToggleVertexEdit,
     nudgeSelected3D,
     updateSelected3DField,
     canSaveDraftPath,
     isSavingDraftPath,
     handleSaveDraftPath,
+    showToast,
   };
 
   useEffect(() => {
@@ -3632,8 +5137,11 @@ export default function AdminMapPage() {
       // Ctrl/Cmd + S (e.code === 'KeyS') works in Thai & English even inside inputs! (Draft only)
       if (hasCtrl && e.code === "KeyS") {
         e.preventDefault();
-        if (!s.isReadOnly && s.hasAnyPendingSave && !s.isSavingAnyPending) {
-          void s.handleSaveAllPending();
+        if (!s.isReadOnly && !s.isSavingAnyPending) {
+          flushActiveEditableInput();
+          if (hasUnsaved3DRef.current || s.hasAnyPendingSave) {
+            void s.handleSaveAllPending();
+          }
         }
         return;
       }
@@ -3654,10 +5162,39 @@ export default function AdminMapPage() {
         return;
       }
 
-      // Ctrl/Cmd + D -> Duplicate selected 3D block (Draft only)
+      // Ctrl/Cmd + G -> Group selected items (works in BOTH Thai & English via e.code === 'KeyG')
+      if (hasCtrl && !e.shiftKey && e.code === "KeyG") {
+        e.preventDefault();
+        if (s.isReadOnly) {
+          s.showToast(
+            "error",
+            "โหมดดูอย่างเดียว (LIVE) — กรุณากด 'แก้ไขแมพจริง' หรือสลับเป็นฉบับร่างก่อนรวมกลุ่ม"
+          );
+          return;
+        }
+        s.handleGroupSelected();
+        return;
+      }
+
+      // Ctrl/Cmd + Shift + G -> Ungroup selected group (Thai & English safe)
+      if (hasCtrl && e.shiftKey && e.code === "KeyG") {
+        e.preventDefault();
+        if (!s.isReadOnly && s.selectedGroupId) {
+          s.handleUngroupSelected();
+        }
+        return;
+      }
+
+      // Ctrl/Cmd + D -> Duplicate selected 3D group or single 3D block (Draft only, Thai & English safe)
       if (hasCtrl && e.code === "KeyD") {
         e.preventDefault();
-        if (!s.isReadOnly && s.selected3D) s.handleDuplicateSelected3D();
+        if (!s.isReadOnly) {
+          if (s.selectedGroupId && !s.editingGroupChildId) {
+            s.handleDuplicateSelectedGroup();
+          } else if (s.selected3D) {
+            s.handleDuplicateSelected3D();
+          }
+        }
         return;
       }
 
@@ -3732,9 +5269,16 @@ export default function AdminMapPage() {
           s.handleModeChange("select");
           return;
         }
+        if (s.editingGroupChildId && s.selectedGroupId) {
+          e.preventDefault();
+          s.handleReturnToParentGroup();
+          return;
+        }
         if (
           s.selected3D ||
           s.selectedElementId ||
+          s.selectedGroupId ||
+          s.multiSelectedCount > 0 ||
           s.selectedWalkway ||
           s.selectedSourceNodeId !== null ||
           s.nodeModal ||
@@ -3833,6 +5377,48 @@ export default function AdminMapPage() {
         return;
       }
 
+      // Selected 3D Group micro-adjustments (respects lockedIds & group.locked!)
+      if (
+        s.selectedGroupId &&
+        !s.editingGroupChildId &&
+        !s.nodeModal &&
+        !s.edgeModal &&
+        !s.selectedGroup?.locked &&
+        !s.lockedIds.has(s.selectedGroupId)
+      ) {
+        const stepM = e.shiftKey ? 2 : 0.5;
+        if (e.code === "ArrowUp") {
+          e.preventDefault();
+          s.handleNudgeSelectedGroup(stepM, 0);
+          return;
+        }
+        if (e.code === "ArrowDown") {
+          e.preventDefault();
+          s.handleNudgeSelectedGroup(-stepM, 0);
+          return;
+        }
+        if (e.code === "ArrowLeft") {
+          e.preventDefault();
+          s.handleNudgeSelectedGroup(0, -stepM);
+          return;
+        }
+        if (e.code === "ArrowRight") {
+          e.preventDefault();
+          s.handleNudgeSelectedGroup(0, stepM);
+          return;
+        }
+        if (e.code === "BracketLeft") {
+          e.preventDefault();
+          s.handleRotateSelectedGroupBy(e.shiftKey ? -5 : -1);
+          return;
+        }
+        if (e.code === "BracketRight") {
+          e.preventDefault();
+          s.handleRotateSelectedGroupBy(e.shiftKey ? 5 : 1);
+          return;
+        }
+      }
+
       // Selected 3D block micro-adjustments (respects lockedIds!)
       if (
         s.selected3D &&
@@ -3928,7 +5514,11 @@ export default function AdminMapPage() {
           });
           return;
         }
-        if (s.selected3D) {
+        if (s.selectedGroupId && !s.editingGroupChildId) {
+          if (s.selectedGroup?.locked || s.lockedIds.has(s.selectedGroupId)) return;
+          e.preventDefault();
+          void s.handleDeleteSelectedGroup();
+        } else if (s.selected3D) {
           if (s.lockedIds.has(s.selected3D.id)) return;
           e.preventDefault();
           s.handleDeleteSelected3D();
@@ -3989,9 +5579,17 @@ export default function AdminMapPage() {
       ? surveys.find((s) => s.id === splitTrackId) ?? null
       : null;
 
-  // Memoized list of all 3D Buildings & Campus Elements for Adobe-style Layers Tab
+  // Memoized list of all 3D Groups, Buildings & Campus Elements for Adobe-style Layers Tab
   const studioLayers = useMemo<StudioLayerItem[]>(() => {
-    const items: StudioLayerItem[] = [];
+    const groupsById = new Map<string, Map3DGroup>();
+    const groupChildren = new Map<string, StudioLayerItem[]>();
+    for (const g of overrides3D.groups || []) {
+      if (!g?.id) continue;
+      groupsById.set(g.id, g);
+      groupChildren.set(g.id, []);
+    }
+
+    const standaloneItems: StudioLayerItem[] = [];
     const seen = new Set<string>();
 
     for (const part of overrides3D.custom_parts || []) {
@@ -3999,7 +5597,7 @@ export default function AdminMapPage() {
       const linkedNode = part.linked_node_id
         ? dbBuildings.find((b) => b.id === part.linked_node_id)
         : null;
-      items.push({
+      const item: StudioLayerItem = {
         id: part.id,
         name:
           linkedNode?.name ||
@@ -4007,14 +5605,22 @@ export default function AdminMapPage() {
           part.name ||
           (part.is_blank ? "บล็อกเปล่า" : part.id),
         kind: "custom_building",
-        subLabel: part.is_wing
-          ? "ปีกยื่น 3D"
-          : part.is_blank
-            ? "บล็อกเปล่า"
-            : "บล็อก 3D สร้างเอง",
+        subLabel: part.group_id
+          ? `ฐาน ${part.base_height}ม. · สูง ${part.height}ม.`
+          : part.is_wing
+            ? "ปีกยื่น 3D"
+            : part.is_blank
+              ? "บล็อกเปล่า"
+              : "บล็อก 3D สร้างเอง",
         color: part.color || "#0EA5E9",
         hidden: false,
-      });
+        groupId: part.group_id,
+      };
+      if (part.group_id && groupChildren.has(part.group_id)) {
+        groupChildren.get(part.group_id)!.push(item);
+      } else {
+        standaloneItems.push(item);
+      }
     }
 
     for (const feat of dataset3D?.buildings?.features || []) {
@@ -4026,7 +5632,8 @@ export default function AdminMapPage() {
       const linkedNode = linkedId
         ? dbBuildings.find((b) => b.id === linkedId)
         : null;
-      items.push({
+      const gid = ov?.group_id;
+      const item: StudioLayerItem = {
         id: p.id,
         name:
           linkedNode?.name ||
@@ -4036,14 +5643,22 @@ export default function AdminMapPage() {
           p.name ||
           p.id,
         kind: "building",
-        subLabel: p.is_wing
-          ? "ส่วนยื่นอาคาร"
-          : (ov?.is_blank ?? p.is_blank)
-            ? "บล็อกเปล่า"
-            : "อาคาร 3D หลัก",
+        subLabel: gid
+          ? `ฐาน ${ov?.base_height ?? p.base_height ?? 0}ม. · สูง ${ov?.height ?? p.height ?? 12}ม.`
+          : p.is_wing
+            ? "ส่วนยื่นอาคาร"
+            : (ov?.is_blank ?? p.is_blank)
+              ? "บล็อกเปล่า"
+              : "อาคาร 3D หลัก",
         color: ov?.color || p.color || "#94A3B8",
         hidden: Boolean(ov?.hidden),
-      });
+        groupId: gid,
+      };
+      if (gid && groupChildren.has(gid) && !ov?.hidden) {
+        groupChildren.get(gid)!.push(item);
+      } else {
+        standaloneItems.push(item);
+      }
     }
 
     const hiddenElSet = new Set(overrides3D.hidden_element_ids || []);
@@ -4051,34 +5666,65 @@ export default function AdminMapPage() {
       if (!el?.id || seen.has(el.id)) continue;
       seen.add(el.id);
       const pal = ELEMENT_PALETTE.find((x) => x.kind === el.kind);
-      items.push({
+      const item: StudioLayerItem = {
         id: el.id,
         name: el.name || pal?.label || el.kind,
         kind: "element",
         subLabel: pal?.label || el.kind,
         color: el.color || "#0F766E",
         hidden: hiddenElSet.has(el.id),
+        groupId: el.group_id,
+      };
+      if (el.group_id && groupChildren.has(el.group_id)) {
+        groupChildren.get(el.group_id)!.push(item);
+      } else {
+        standaloneItems.push(item);
+      }
+    }
+
+    const groupItems: StudioLayerItem[] = [];
+    for (const g of overrides3D.groups || []) {
+      if (!g?.id) continue;
+      const children = groupChildren.get(g.id) || [];
+      const linkedNode = g.linked_node_id
+        ? dbBuildings.find((b) => b.id === g.linked_node_id)
+        : null;
+      groupItems.push({
+        id: g.id,
+        name: linkedNode?.name || g.name || "กลุ่ม 3D",
+        kind: "group",
+        subLabel: `กลุ่ม ${children.length} ชิ้น${linkedNode ? " · เชื่อมอาคารแล้ว" : ""}`,
+        color: children[0]?.color || "#0F766E",
+        hidden: Boolean(g.hidden),
+        memberCount: children.length,
+        children,
       });
     }
 
-    return items;
+    return [...groupItems, ...standaloneItems];
   }, [dataset3D, overrides3D, dbBuildings]);
 
   const handleToggleLayerHidden = useCallback(
     (layer: StudioLayerItem) => {
+      if (layer.kind === "group") {
+        handleToggleGroupHidden(layer.id);
+        return;
+      }
       pushUndoSnapshot();
       if (layer.kind === "element") {
-        setOverrides3D((curr) => {
-          const prevHidden = curr.hidden_element_ids || [];
-          const exists = prevHidden.includes(layer.id);
-          return {
-            ...curr,
-            hidden_element_ids: exists
-              ? prevHidden.filter((id) => id !== layer.id)
-              : [...prevHidden, layer.id],
-          };
-        });
-        setHasUnsaved3D(true);
+        commitOverrides3D(
+          (curr) => {
+            const prevHidden = curr.hidden_element_ids || [];
+            const exists = prevHidden.includes(layer.id);
+            return {
+              ...curr,
+              hidden_element_ids: exists
+                ? prevHidden.filter((id) => id !== layer.id)
+                : [...prevHidden, layer.id],
+            };
+          },
+          { markUnsaved: true }
+        );
         return;
       }
 
@@ -4087,48 +5733,132 @@ export default function AdminMapPage() {
           (f) => f.properties.id === layer.id
         );
         const bp = baseFeat?.properties;
-        setOverrides3D((curr) => {
-          const existing = curr.overrides?.[layer.id];
-          const nextOv: Building3DOverride = existing
-            ? { ...existing, hidden: !existing.hidden }
-            : {
-              id: layer.id,
-              name: bp?.name || layer.name,
-              short_name: bp?.short_name || layer.name,
-              center_lat: bp?.center_lat ?? 17.1633,
-              center_lng: bp?.center_lng ?? 104.1581,
-              width_m: bp?.width_m ?? 24,
-              depth_m: bp?.depth_m ?? 18,
-              angle_deg: bp?.angle_deg ?? -24,
-              height: bp?.height ?? 14,
-              base_height: bp?.base_height ?? 0,
-              color: bp?.color ?? "#94A3B8",
-              linked_node_id: bp?.linked_node_id ?? null,
-              hidden: true,
+        commitOverrides3D(
+          (curr) => {
+            const existing = curr.overrides?.[layer.id];
+            const nextOv: Building3DOverride = existing
+              ? { ...existing, hidden: !existing.hidden }
+              : {
+                id: layer.id,
+                name: bp?.name || layer.name,
+                short_name: bp?.short_name || layer.name,
+                center_lat: bp?.center_lat ?? 17.1633,
+                center_lng: bp?.center_lng ?? 104.1581,
+                width_m: bp?.width_m ?? 24,
+                depth_m: bp?.depth_m ?? 18,
+                angle_deg: bp?.angle_deg ?? -24,
+                height: bp?.height ?? 14,
+                base_height: bp?.base_height ?? 0,
+                color: bp?.color ?? "#94A3B8",
+                linked_node_id: bp?.linked_node_id ?? null,
+                hidden: true,
+              };
+            return {
+              ...curr,
+              overrides: {
+                ...curr.overrides,
+                [layer.id]: nextOv,
+              },
             };
-          return {
-            ...curr,
-            overrides: {
-              ...curr.overrides,
-              [layer.id]: nextOv,
-            },
-          };
-        });
-        setHasUnsaved3D(true);
+          },
+          { markUnsaved: true }
+        );
       }
     },
-    [dataset3D, pushUndoSnapshot]
+    [dataset3D, pushUndoSnapshot, commitOverrides3D, handleToggleGroupHidden]
+  );
+
+  const handleToggleLayerMultiSelect = useCallback(
+    (layer: StudioLayerItem) => {
+      const nextSet = commitMultiSelectedIds((prev) =>
+        toggleMultiSelection(prev, layer.id, null)
+      );
+      if (nextSet.size >= 1) {
+        setSelectedGroupId(null);
+        setEditingGroupChildId(null);
+      }
+      if (nextSet.size >= 2) {
+        selected3DRef.current = null;
+        setSelected3D(null);
+        setSelectedElementId(null);
+        setSelectedWalkway(null);
+        setEditVertices3D(false);
+      }
+    },
+    [commitMultiSelectedIds]
+  );
+
+  const handleToggleLayerLock = useCallback(
+    (id: string) => {
+      const isGroup = (overrides3DRef.current.groups || []).some(
+        (g) => g.id === id
+      );
+      if (isGroup) {
+        handleToggleGroupLock(id);
+      } else {
+        toggleLockId(id);
+      }
+    },
+    [handleToggleGroupLock, toggleLockId]
   );
 
   const handleSelectLayerItem = useCallback(
-    (layer: StudioLayerItem) => {
+    (layer: StudioLayerItem, options?: { additive?: boolean }) => {
+      if (options?.additive && !isReadOnly) {
+        const activeSingleId =
+          selectedGroupId && !editingGroupChildId
+            ? selectedGroupId
+            : selected3DRef.current?.id || selectedElementId || null;
+        const nextSet = commitMultiSelectedIds((prev) =>
+          toggleMultiSelection(prev, layer.id, activeSingleId)
+        );
+        setSelectedGroupId(null);
+        setEditingGroupChildId(null);
+        if (nextSet.size >= 2) {
+          selected3DRef.current = null;
+          setSelected3D(null);
+          setSelectedElementId(null);
+          setSelectedWalkway(null);
+          setEditVertices3D(false);
+        }
+        return;
+      }
+
+      commitMultiSelectedIds(new Set());
       setSelectedWalkway(null);
       setEditVertices3D(false);
+      setMode("customize_3d");
       setPanel3DCollapsed(false);
       setPanel3DForcedOpen(true);
       setInspectorTab("properties");
 
+      if (layer.kind === "group") {
+        selected3DRef.current = null;
+        setSelected3D(null);
+        setSelectedElementId(null);
+        setSelectedGroupId(layer.id);
+        setEditingGroupChildId(null);
+        return;
+      }
+
+      // Clicking a child inside an expanded group folder enters Child Drill-Down directly!
+      if (layer.groupId) {
+        handleEnterChildDrillDown(
+          layer.id,
+          layer.kind === "element"
+            ? "element"
+            : layer.kind === "custom_building"
+              ? "custom_part"
+              : "override"
+        );
+        return;
+      }
+
+      setSelectedGroupId(null);
+      setEditingGroupChildId(null);
+
       if (layer.kind === "element") {
+        selected3DRef.current = null;
         setSelected3D(null);
         setSelectedElementId(layer.id);
         return;
@@ -4142,7 +5872,7 @@ export default function AdminMapPage() {
         if (part) {
           setSelected3DIsCustom(true);
           setSelected3DIsWing(Boolean(part.is_wing));
-          setSelected3D({
+          const nextSel: Building3DOverride = {
             id: part.id,
             name: part.name,
             short_name: part.short_name,
@@ -4154,9 +5884,16 @@ export default function AdminMapPage() {
             height: part.height,
             base_height: part.base_height,
             color: part.color,
+            opacity: normalizeBuildingOpacity(part.opacity),
+            is_blank: Boolean(part.is_blank),
             linked_node_id: part.linked_node_id ?? null,
-            polygon_ring: part.polygon_ring,
-          });
+            polygon_ring: part.polygon_ring
+              ? part.polygon_ring.map(([lng, lat]) => [lng, lat])
+              : undefined,
+            group_id: part.group_id,
+          };
+          selected3DRef.current = nextSel;
+          setSelected3D(nextSel);
         }
         return;
       }
@@ -4168,7 +5905,16 @@ export default function AdminMapPage() {
         handleSelectBuilding3D(baseFeat.properties);
       }
     },
-    [overrides3D.custom_parts, dataset3D, handleSelectBuilding3D]
+    [
+      isReadOnly,
+      selectedGroupId,
+      editingGroupChildId,
+      selectedElementId,
+      overrides3D.custom_parts,
+      dataset3D,
+      handleSelectBuilding3D,
+      handleEnterChildDrillDown,
+    ]
   );
 
   if (!authChecked) {
@@ -4184,7 +5930,9 @@ export default function AdminMapPage() {
     (mode === "customize_3d" ||
       panel3DForcedOpen ||
       selected3D !== null ||
-      selectedElement !== null) &&
+      selectedElement !== null ||
+      selectedGroupId !== null ||
+      multiSelectedIds.size > 0) &&
     !panel3DCollapsed;
 
   return (
@@ -4211,6 +5959,9 @@ export default function AdminMapPage() {
               overrides3D={overrides3D}
               selectedBuilding3DId={selected3D?.id ?? null}
               selected3D={selected3D}
+              selectedGroupId={selectedGroupId}
+              editingGroupChildId={editingGroupChildId}
+              multiSelectedIds={multiSelectedIds}
               lockedIds={lockedIds}
               editVertices3D={editVertices3D}
               activeVertexRing={activeVertexRing}
@@ -4321,7 +6072,11 @@ export default function AdminMapPage() {
               showSatelliteUnderlay={showSatelliteUnderlay}
               buildingOpacity={buildingOpacity}
               focusTarget={mapFocusTarget}
-              onSelectBuilding3D={(b) => {
+              onSelectBuilding3D={(b, opts) => {
+                if (opts?.shiftKey) {
+                  handleSelectBuilding3D(b, { shiftKey: true });
+                  return;
+                }
                 setSelectedElementId(null);
                 setSelectedWalkway(null);
                 setEditVertices3D(false);
@@ -4330,7 +6085,73 @@ export default function AdminMapPage() {
                 setInspectorTab("properties");
                 handleSelectBuilding3D(b);
               }}
-              onSelectElement={(elId) => {
+              onDoubleClickGroupMember={(b) => {
+                setSelectedElementId(null);
+                setSelectedWalkway(null);
+                setEditVertices3D(false);
+                setMode("customize_3d");
+                setPanel3DCollapsed(false);
+                setPanel3DForcedOpen(true);
+                setInspectorTab("properties");
+                handleSelectBuilding3D(b, { forceChildDrillDown: true });
+              }}
+              onSelectElement={(elId, opts) => {
+                const elObj = (overrides3DRef.current.custom_elements || []).find(
+                  (e) => e.id === elId
+                );
+                const elGroup = elObj?.group_id
+                  ? (overrides3DRef.current.groups || []).find(
+                      (g) => g.id === elObj.group_id
+                    ) ?? null
+                  : null;
+                if (opts?.shiftKey) {
+                  if (isReadOnly) {
+                    showToast(
+                      "error",
+                      "โหมดดูอย่างเดียว (LIVE) — กรุณากด 'แก้ไขแมพจริง' หรือสลับเป็นฉบับร่างก่อนเลือกหลายชิ้นเพื่อรวมกลุ่ม"
+                    );
+                    return;
+                  }
+                  const targetId = elGroup ? elGroup.id : elId;
+                  const activeSingleId =
+                    selectedGroupId && !editingGroupChildId
+                      ? selectedGroupId
+                      : selected3DRef.current?.id || selectedElementId || null;
+                  const nextSet = commitMultiSelectedIds((prev) =>
+                    toggleMultiSelection(prev, targetId, activeSingleId)
+                  );
+                  setSelectedGroupId(null);
+                  setEditingGroupChildId(null);
+                  if (nextSet.size >= 2) {
+                    selected3DRef.current = null;
+                    setSelected3D(null);
+                    setSelectedElementId(null);
+                    setSelectedWalkway(null);
+                    setEditVertices3D(false);
+                    setInspectorTab("properties");
+                  }
+                  setPanel3DCollapsed(false);
+                  setPanel3DForcedOpen(true);
+                  return;
+                }
+                if (elGroup) {
+                  commitMultiSelectedIds(new Set());
+                  selected3DRef.current = null;
+                  setSelected3D(null);
+                  setSelectedElementId(null);
+                  setSelectedWalkway(null);
+                  setEditVertices3D(false);
+                  setSelectedGroupId(elGroup.id);
+                  setEditingGroupChildId(null);
+                  setMode("customize_3d");
+                  setPanel3DCollapsed(false);
+                  setInspectorTab("properties");
+                  return;
+                }
+                commitMultiSelectedIds(new Set());
+                setSelectedGroupId(null);
+                setEditingGroupChildId(null);
+                selected3DRef.current = null;
                 setSelected3D(null);
                 setSelectedWalkway(null);
                 setEditVertices3D(false);
@@ -4343,6 +6164,9 @@ export default function AdminMapPage() {
               onDeselectAll={handleDeselectAll}
               onBeginTransform3D={pushUndoSnapshot}
               onLiveTransform3D={(patch) => updateSelected3DField(patch)}
+              onLiveTransformGroup={(nextPayload) =>
+                commitOverrides3D(nextPayload, { markUnsaved: true })
+              }
               onMapCenterChange={(lat, lng) => setMapViewportCenter([lat, lng])}
               onMapClick={handleMapClick}
               onNodeClick={handleNodeClick}
@@ -4542,6 +6366,13 @@ export default function AdminMapPage() {
               });
             }}
             onCancelPlacingArrival={() => setPlacingArrivalBuilding(null)}
+            multiSelectedCount={multiSelectedIds.size}
+            selectedGroupId={selectedGroupId}
+            selectedGroupName={selectedGroup?.name || activeChildParentGroup?.name || null}
+            editingGroupChild={Boolean(editingGroupChildId)}
+            onGroupSelected={handleGroupSelected}
+            onUngroupSelected={handleUngroupSelected}
+            onReturnToParentGroup={handleReturnToParentGroup}
             nodes={nodes}
             draftPathPointsCount={draftPathPoints.length}
             canSaveDraftPath={canSaveDraftPath}
@@ -5070,22 +6901,30 @@ export default function AdminMapPage() {
                   <p className="font-bold text-slate-700">คีย์ลัดมุมมอง (รองรับแป้นพิมพ์ไทย/อังกฤษ)</p>
                   <p>• กด <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">Tab</kbd> ซ่อน/แสดงแผงนี้</p>
                   <p>• กด <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">S</kbd> สลับดาวเทียม · <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">Q / E</kbd> หมุนกล้อง</p>
+                  <p>• กด <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">Ctrl + G</kbd> รวมกลุ่ม · <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">Ctrl + Shift + G</kbd> แยกกลุ่ม</p>
                   <p>• กด <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">Ctrl + S</kbd> บันทึกทันที · <kbd className="px-1.5 py-0.5 rounded bg-white border border-slate-200 font-mono">?</kbd> ดูคีย์ลัดทั้งหมด</p>
                 </div>
               </div>
             )}
 
-            {/* TAB: LAYERS (Isolated React.memo List with Visibility & Lock Controls) */}
+            {/* TAB: LAYERS (Isolated React.memo List with Group Folders, Multi-Select, Visibility & Lock Controls) */}
             {inspectorTab === "layers" && (
               <StudioLayersTab
                 layers={studioLayers}
                 selectedId={selected3D?.id || selectedElement?.id || null}
+                selectedGroupId={editingGroupChildId ? null : selectedGroupId}
+                multiSelectedIds={multiSelectedIds}
                 lockedIds={lockedIds}
                 search={layerSearch}
+                readOnly={isReadOnly}
                 onSearchChange={setLayerSearch}
                 onSelect={handleSelectLayerItem}
+                onToggleMultiSelect={handleToggleLayerMultiSelect}
+                onGroupSelected={handleGroupSelected}
+                onUngroup={handleUngroupById}
+                onClearMultiSelect={() => commitMultiSelectedIds(new Set())}
                 onToggleHidden={handleToggleLayerHidden}
-                onToggleLock={toggleLockId}
+                onToggleLock={handleToggleLayerLock}
               />
             )}
 
@@ -5143,6 +6982,602 @@ export default function AdminMapPage() {
                 )}
 
                 <div className={isReadOnly ? "pointer-events-none opacity-65 space-y-4" : "space-y-4"}>
+                  {/* Child Drill-Down Banner Pill when editing a single tier inside a group */}
+                  {editingGroupChildId && activeChildParentGroup && (
+                    <div className="rounded-xl border border-sky-300 bg-sky-50/90 p-2.5 flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-[10px] font-bold uppercase tracking-wide text-sky-700 inline-flex items-center gap-1">
+                          <Group className="w-3 h-3 shrink-0" />
+                          <span>โหมดแก้ชิ้นส่วนย่อยในกลุ่ม</span>
+                        </p>
+                        <p className="text-xs font-bold text-slate-800 truncate">
+                          {activeChildParentGroup.name}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handleReturnToParentGroup}
+                        className="h-8 px-2.5 rounded-lg bg-sky-600 hover:bg-sky-700 text-white text-[11px] font-bold inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
+                      >
+                        <ArrowLeft className="w-3 h-3" />
+                        <span>กลับไปทั้งกลุ่ม</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Multi-Select Grouping Card when >= 1 item selected */}
+                  {multiSelectedIds.size === 1 && (
+                    <div className="rounded-xl border border-teal-200 bg-teal-50/60 p-3 space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F766E]">
+                          <Group className="w-4 h-4 shrink-0" />
+                          <span>เลือกแล้ว 1 ชิ้น</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => commitMultiSelectedIds(new Set())}
+                          className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          ล้างการเลือก
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-600 leading-snug">
+                        กด <kbd className="px-1 py-0.5 rounded bg-white border border-teal-200 font-mono text-[10px]">Shift</kbd> + คลิก บล็อกชิ้นที่ 2 ขึ้นไป (หรือติ๊กในแท็บเลเยอร์) แล้วกดรวมกลุ่ม (<kbd className="px-1 py-0.5 rounded bg-white border border-teal-200 font-mono text-[10px]">Ctrl+G</kbd>)
+                      </p>
+                    </div>
+                  )}
+                  {multiSelectedIds.size >= 2 && (
+                    <div className="rounded-xl border border-teal-300 bg-teal-50/80 p-3 space-y-2.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F766E]">
+                          <Group className="w-4 h-4 shrink-0" />
+                          <span>เลือกหลายรายการ ({multiSelectedIds.size} ชิ้น)</span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => commitMultiSelectedIds(new Set())}
+                          className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          ล้างการเลือก
+                        </button>
+                      </div>
+                      <p className="text-[11px] text-slate-600 leading-snug">
+                        รวมบล็อกหลายชั้นเป็นกลุ่มเดียวเพื่อย้าย หมุน ย่อ-ขยาย ทำสำเนา และเชื่อมอาคารในฐานข้อมูลร่วมกันได้
+                      </p>
+                      <button
+                        type="button"
+                        onClick={handleGroupSelected}
+                        className="w-full h-9 px-3 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+                      >
+                        <Group className="w-4 h-4 shrink-0" />
+                        <span>รวมกลุ่ม {multiSelectedIds.size} ชิ้น (Ctrl+G)</span>
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Unified Group Properties Panel (when a Group is selected and NOT in Child Drill-Down) */}
+                  {selectedGroup && !editingGroupChildId && (() => {
+                    const grpLocked = Boolean(
+                      selectedGroup.locked || lockedIds.has(selectedGroup.id)
+                    );
+                    const grpMembers = selectedGroupMembers;
+                    const totalColorableCount = selectedGroupColorableIds.length;
+                    const checkedCount = activeCheckedGroupMemberIds.size;
+                    const allColorableChecked =
+                      totalColorableCount > 0 &&
+                      checkedCount === totalColorableCount;
+                    const isPartialChecked =
+                      checkedCount > 0 && checkedCount < totalColorableCount;
+                    const colorControlsDisabled =
+                      isReadOnly || grpLocked || checkedCount === 0;
+                    return (
+                      <div className="rounded-xl border border-teal-200 bg-white shadow-xs p-3 space-y-3">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[#0F766E]">
+                            <Group className="w-4 h-4 shrink-0" />
+                            <span>กลุ่ม 3D ({grpMembers.length} ชิ้น)</span>
+                          </span>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleGroupHidden(selectedGroup.id)}
+                              title={selectedGroup.hidden ? "แสดงทั้งกลุ่ม" : "ซ่อนทั้งกลุ่ม"}
+                              className={`w-7 h-7 rounded-lg border flex items-center justify-center cursor-pointer transition-colors ${
+                                selectedGroup.hidden
+                                  ? "bg-slate-200 border-slate-300 text-slate-600"
+                                  : "bg-white border-slate-200 text-slate-600 hover:bg-slate-100"
+                              }`}
+                            >
+                              {selectedGroup.hidden ? (
+                                <EyeOff className="w-3.5 h-3.5" />
+                              ) : (
+                                <Eye className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleGroupLock(selectedGroup.id)}
+                              title={grpLocked ? "ปลดล็อกกลุ่ม" : "ล็อกกลุ่มกันเผลอลาก/ลบ"}
+                              className={`w-7 h-7 rounded-lg border flex items-center justify-center cursor-pointer transition-colors ${
+                                grpLocked
+                                  ? "bg-amber-100 border-amber-300 text-amber-800"
+                                  : "bg-white border-slate-200 text-slate-600 hover:bg-slate-100"
+                              }`}
+                            >
+                              {grpLocked ? (
+                                <Lock className="w-3.5 h-3.5" />
+                              ) : (
+                                <Unlock className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedGroupId(null)}
+                              className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
+                        </div>
+
+                        {grpLocked && (
+                          <div className="rounded-lg bg-amber-50 border border-amber-200 px-2.5 py-1.5 flex items-center justify-between gap-2 text-[11px] font-bold text-amber-900">
+                            <span className="inline-flex items-center gap-1.5">
+                              <Lock className="w-3 h-3 text-amber-700" />
+                              <span>กลุ่มนี้ถูกล็อกอยู่</span>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => handleToggleGroupLock(selectedGroup.id)}
+                              className="px-2 py-0.5 rounded bg-white border border-amber-300 text-amber-800 hover:bg-amber-100 cursor-pointer"
+                            >
+                              ปลดล็อก
+                            </button>
+                          </div>
+                        )}
+
+                        {/* Group Name (In-Place Rename preserves linked_node_id) */}
+                        <div className="space-y-1">
+                          <label className="text-[11px] font-bold text-slate-600">
+                            ชื่อกลุ่ม / อาคาร
+                          </label>
+                          <input
+                            type="text"
+                            value={selectedGroup.name}
+                            onChange={(e) =>
+                              handleUpdateSelectedGroup({ name: e.target.value })
+                            }
+                            placeholder="เช่น โบสถ์หลวงพ่อเลไลย์"
+                            className="w-full h-9 px-3 rounded-lg bg-slate-50 border border-slate-200 focus:bg-white focus:border-[#0F766E] text-xs font-bold text-slate-900 focus:outline-none"
+                          />
+                        </div>
+
+                        {/* Single Linked Database Building */}
+                        <div className="space-y-1.5 pt-1 border-t border-slate-100">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-[11px] font-bold text-slate-600 inline-flex items-center gap-1">
+                              <Link2 className="w-3.5 h-3.5 text-[#0F766E]" />
+                              <span>เชื่อมข้อมูลอาคาร (1 จุดต่อกลุ่ม)</span>
+                            </span>
+                            {selectedGroup.linked_node_id ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleUpdateSelectedGroup(
+                                    { linked_node_id: null },
+                                    true
+                                  )
+                                }
+                                className="text-[10px] font-semibold text-rose-600 hover:underline cursor-pointer"
+                              >
+                                ยกเลิกเชื่อม
+                              </button>
+                            ) : null}
+                          </div>
+                          <SearchableBuildingSelect
+                            buildings={dbBuildings}
+                            value={selectedGroup.linked_node_id ?? 0}
+                            disabled={isReadOnly}
+                            referenceLat={selectedGroupBounds?.centerLat}
+                            referenceLng={selectedGroupBounds?.centerLng}
+                            placeholder="เลือกอาคารในฐานข้อมูล (ไม่บังคับ)"
+                            onChange={(bId) => {
+                              if (!bId) {
+                                handleUpdateSelectedGroup(
+                                  { linked_node_id: null },
+                                  true
+                                );
+                                return;
+                              }
+                              const matchedNode = dbBuildings.find(
+                                (n) => n.id === bId
+                              );
+                              handleUpdateSelectedGroup(
+                                {
+                                  linked_node_id: bId,
+                                  ...(matchedNode?.name
+                                    ? { name: matchedNode.name }
+                                    : {}),
+                                },
+                                true
+                              );
+                            }}
+                          />
+                        </div>
+
+                        {/* Group Primary Actions: Ungroup / Duplicate / Delete */}
+                        <div className="grid grid-cols-3 gap-1.5 pt-1 border-t border-slate-100">
+                          <button
+                            type="button"
+                            onClick={handleUngroupSelected}
+                            title="แยกกลุ่ม (Ctrl+Shift+G)"
+                            className="h-8 px-2 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Ungroup className="w-3.5 h-3.5 shrink-0" />
+                            <span>แยกกลุ่ม</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDuplicateSelectedGroup}
+                            title="คัดลอกทั้งกลุ่ม (Ctrl+D)"
+                            className="h-8 px-2 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Copy className="w-3.5 h-3.5 shrink-0" />
+                            <span>คัดลอก</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteSelectedGroup()}
+                            disabled={grpLocked}
+                            title="ลบทั้งกลุ่ม"
+                            className="h-8 px-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-rose-700 text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                          >
+                            <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                            <span>ลบกลุ่ม</span>
+                          </button>
+                        </div>
+
+                        {/* Group Transform Controls (Nudge / Rotate / Scale / Vertical) */}
+                        {selectedGroupBounds && (
+                          <div
+                            className={`space-y-2.5 pt-2 border-t border-slate-100 ${
+                              grpLocked ? "pointer-events-none opacity-50" : ""
+                            }`}
+                          >
+                            <div className="grid grid-cols-3 gap-1.5 text-center bg-slate-50 rounded-lg p-2 border border-slate-200/70">
+                              <div>
+                                <p className="text-[10px] text-slate-500">กว้าง × ลึก</p>
+                                <p className="text-[11px] font-bold text-slate-800 tabular-nums">
+                                  {selectedGroupBounds.widthM.toFixed(1)}×{selectedGroupBounds.depthM.toFixed(1)} ม.
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-[10px] text-slate-500">มุมกลุ่ม</p>
+                                <p className="text-[11px] font-bold text-slate-800 tabular-nums">
+                                  {selectedGroupBounds.angleDeg}°
+                                </p>
+                              </div>
+                              <div>
+                                <p className="text-[10px] text-slate-500">สูงรวม</p>
+                                <p className="text-[11px] font-bold text-slate-800 tabular-nums">
+                                  {selectedGroupBounds.minBaseHeight}–{selectedGroupBounds.maxHeight} ม.
+                                </p>
+                              </div>
+                            </div>
+
+                            {/* Position Nudge */}
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between">
+                                <span className="text-[11px] font-bold text-slate-600">
+                                  ขยับทั้งกลุ่ม ({nudgeStepM} ม.)
+                                </span>
+                                <div className="flex items-center gap-1">
+                                  {[0.5, 1, 5].map((step) => (
+                                    <button
+                                      key={step}
+                                      type="button"
+                                      onClick={() => setNudgeStepM(step)}
+                                      className={`px-1.5 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                                        nudgeStepM === step
+                                          ? "bg-[#0F766E] text-white"
+                                          : "bg-slate-100 text-slate-600 hover:bg-slate-200"
+                                      }`}
+                                    >
+                                      {step}ม.
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="grid grid-cols-4 gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => handleNudgeSelectedGroup(nudgeStepM, 0)}
+                                  className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center cursor-pointer"
+                                  title="เลื่อนขึ้นเหนือ"
+                                >
+                                  <ArrowUp className="w-3.5 h-3.5 text-slate-700" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleNudgeSelectedGroup(-nudgeStepM, 0)}
+                                  className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center cursor-pointer"
+                                  title="เลื่อนลงใต้"
+                                >
+                                  <ArrowDown className="w-3.5 h-3.5 text-slate-700" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleNudgeSelectedGroup(0, -nudgeStepM)}
+                                  className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center cursor-pointer"
+                                  title="เลื่อนซ้ายตะวันตก"
+                                >
+                                  <ArrowLeft className="w-3.5 h-3.5 text-slate-700" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleNudgeSelectedGroup(0, nudgeStepM)}
+                                  className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 flex items-center justify-center cursor-pointer"
+                                  title="เลื่อนขวาตะวันออก"
+                                >
+                                  <ArrowRight className="w-3.5 h-3.5 text-slate-700" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {/* Rotate & Uniform Footprint Scale */}
+                            <div className="grid grid-cols-2 gap-2">
+                              <div className="space-y-1">
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  หมุนทั้งกลุ่ม
+                                </span>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRotateSelectedGroupBy(-15)}
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>-15°</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleRotateSelectedGroupBy(15)}
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                  >
+                                    <RotateCw className="w-3 h-3" />
+                                    <span>+15°</span>
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="space-y-1">
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  สเกลขนาดฐาน
+                                </span>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleScaleSelectedGroupBy(0.9)}
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                  >
+                                    <Minimize2 className="w-3 h-3" />
+                                    <span>-10%</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleScaleSelectedGroupBy(1.1)}
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                  >
+                                    <Maximize2 className="w-3 h-3" />
+                                    <span>+10%</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+
+                            {/* Vertical Base Offset & Height Scale */}
+                            <div className="grid grid-cols-2 gap-2">
+                              <div className="space-y-1">
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  ยก/ลดฐานทั้งกลุ่ม
+                                </span>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAdjustSelectedGroupVertical({
+                                        deltaBaseM: -1,
+                                      })
+                                    }
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                  >
+                                    <ArrowDownToLine className="w-3 h-3" />
+                                    <span>-1ม.</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAdjustSelectedGroupVertical({
+                                        deltaBaseM: 1,
+                                      })
+                                    }
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 inline-flex items-center justify-center gap-0.5 cursor-pointer"
+                                  >
+                                    <ArrowUpFromLine className="w-3 h-3" />
+                                    <span>+1ม.</span>
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="space-y-1">
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  สเกลความสูงรวม
+                                </span>
+                                <div className="grid grid-cols-2 gap-1">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAdjustSelectedGroupVertical({
+                                        heightScale: 0.9,
+                                      })
+                                    }
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 cursor-pointer"
+                                  >
+                                    90%
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleAdjustSelectedGroupVertical({
+                                        heightScale: 1.1,
+                                      })
+                                    }
+                                    className="h-7 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-bold text-slate-700 cursor-pointer"
+                                  >
+                                    110%
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+
+                        {/* Member Tiers Checklist + Pencil Drill-Down */}
+                        <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-[11px] font-bold text-slate-600 tabular-nums">
+                              ชิ้นส่วนในกลุ่ม (เลือก {checkedCount}/{totalColorableCount})
+                            </p>
+                            <button
+                              type="button"
+                              disabled={
+                                totalColorableCount === 0 ||
+                                grpLocked ||
+                                isReadOnly
+                              }
+                              onClick={handleToggleAllGroupMembers}
+                              className="text-[11px] font-bold text-[#0F766E] hover:text-[#115E59] hover:underline disabled:opacity-40 disabled:no-underline disabled:cursor-not-allowed cursor-pointer transition-colors"
+                            >
+                              {allColorableChecked ? "ล้างทั้งหมด" : "เลือกทั้งหมด"}
+                            </button>
+                          </div>
+                          <div className="max-h-44 overflow-y-auto divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/50">
+                            {grpMembers.map((m, idx) => {
+                              const part =
+                                m.kind === "custom_part"
+                                  ? overrides3D.custom_parts.find((p) => p.id === m.id)
+                                  : undefined;
+                              const ov =
+                                m.kind === "override"
+                                  ? overrides3D.overrides[m.id]
+                                  : undefined;
+                              const el =
+                                m.kind === "element"
+                                  ? (overrides3D.custom_elements || []).find(
+                                      (e) => e.id === m.id
+                                    )
+                                  : undefined;
+                              const label =
+                                part?.name ||
+                                ov?.name ||
+                                el?.name ||
+                                `ชั้นที่ ${idx + 1}`;
+                              const color =
+                                part?.color ||
+                                ov?.color ||
+                                el?.color ||
+                                (m.elementKind === "tree" ? "#22C55E" : "#64748B");
+                              const isColorable = isColorableGroupMember(m);
+                              const isChecked =
+                                isColorable &&
+                                activeCheckedGroupMemberIds.has(m.id);
+                              return (
+                                <div
+                                  key={m.id}
+                                  className={`w-full px-2.5 py-1.5 flex items-center gap-2 transition-colors ${
+                                    isChecked && isPartialChecked
+                                      ? "bg-teal-50/70 hover:bg-teal-50"
+                                      : "hover:bg-sky-50"
+                                  }`}
+                                >
+                                  <label
+                                    onClick={(e) => e.stopPropagation()}
+                                    title={
+                                      isColorable
+                                        ? undefined
+                                        : "องค์ประกอบประเภทนี้ไม่รองรับการเปลี่ยนสี"
+                                    }
+                                    className={`flex items-center gap-2 min-w-0 flex-1 ${
+                                      isColorable && !grpLocked && !isReadOnly
+                                        ? "cursor-pointer"
+                                        : "cursor-not-allowed opacity-70"
+                                    }`}
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={isChecked}
+                                      disabled={
+                                        !isColorable || grpLocked || isReadOnly
+                                      }
+                                      onChange={() =>
+                                        handleToggleGroupMemberChecked(m.id)
+                                      }
+                                      onClick={(e) => e.stopPropagation()}
+                                      aria-label={`เลือก ${label} สำหรับเปลี่ยนสี`}
+                                      className="w-3.5 h-3.5 rounded border-slate-300 text-[#0F766E] accent-[#0F766E] cursor-pointer disabled:cursor-not-allowed shrink-0"
+                                    />
+                                    <span
+                                      className="w-2.5 h-2.5 rounded-sm shrink-0 border border-black/15"
+                                      style={{ backgroundColor: color }}
+                                    />
+                                    <div className="min-w-0 flex-1 text-left">
+                                      <p className="text-[11px] font-bold text-slate-800 truncate">
+                                        {label}
+                                      </p>
+                                      <p className="text-[10px] text-slate-500 tabular-nums">
+                                        ฐาน {m.base_height ?? 0} ม. · สูง {m.height ?? 0} ม.
+                                      </p>
+                                    </div>
+                                  </label>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleEnterChildDrillDown(m.id, m.kind);
+                                    }}
+                                    title={`แก้ไขเฉพาะชิ้น: ${label}`}
+                                    aria-label={`แก้ไขเฉพาะชิ้น ${label}`}
+                                    className="w-6 h-6 rounded-md hover:bg-sky-100 text-slate-400 hover:text-sky-700 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                                  >
+                                    <Pencil className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        {/* Batch Color Picker Using Shared MRU StudioColorPalette */}
+                        <div className="space-y-1.5 pt-2 border-t border-slate-100">
+                          <StudioColorPalette
+                            title={`เปลี่ยนสีบล็อกที่เลือก (${checkedCount} ชิ้น)`}
+                            currentColor={groupPaletteCurrentColor}
+                            recentColors={recentColors3D}
+                            presetLabels={WALL_MAP_COLOR_LABELS}
+                            disabled={colorControlsDisabled}
+                            onBeforePick={handleBeforePickGroupColor}
+                            onPreviewColor={handlePreviewGroupColor}
+                            onSelectSwatch={handleSelectGroupColorSwatch}
+                            onCommitRecentColor={recordRecentColor3D}
+                          />
+                          {checkedCount === 0 && !grpLocked && !isReadOnly && (
+                            <p className="text-[10.5px] font-medium text-slate-500">
+                              ติ๊กเลือกบล็อกอย่างน้อย 1 ชิ้นเพื่อเปลี่ยนสี
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })()}
+
                   {/* Lock Status Warning Banner if selected item is locked */}
                   {((selected3D && lockedIds.has(selected3D.id)) ||
                     (selectedElement && lockedIds.has(selectedElement.id))) && (
@@ -5561,7 +7996,10 @@ export default function AdminMapPage() {
                     </div>
                   )}
 
-                  {!selected3D && !selectedElement ? (
+                  {!selected3D &&
+                  !selectedElement &&
+                  !selectedGroup &&
+                  multiSelectedIds.size < 2 ? (
                     <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center space-y-1.5">
                       <Box className="w-7 h-7 text-slate-400 mx-auto" />
                       <p className="text-xs font-bold text-slate-600">
@@ -5593,6 +8031,100 @@ export default function AdminMapPage() {
                             {selected3D.id}
                           </span>
                         </div>
+
+                        {/* Rename Existing Linked Building In-Place (distinct from Re-linking) */}
+                        {selected3D.linked_node_id && !selected3DIsWing && (() => {
+                          const linkedBuilding = dbBuildings.find(
+                            (b) => b.id === selected3D.linked_node_id
+                          );
+                          const currentNameValue =
+                            selected3D.name ?? linkedBuilding?.name ?? "";
+                          const trimmedName = currentNameValue.trim().toLowerCase();
+                          const duplicateOtherBuilding = trimmedName
+                            ? dbBuildings.find(
+                                (b) =>
+                                  b.id !== selected3D.linked_node_id &&
+                                  b.name.trim().toLowerCase() === trimmedName
+                              ) ?? null
+                            : null;
+                          return (
+                            <div className="rounded-lg bg-white/95 border border-sky-200 p-2.5 space-y-1.5">
+                              <div className="flex items-center justify-between gap-2">
+                                <label className="flex items-center gap-1.5 text-[11px] font-bold text-slate-800">
+                                  <Pencil className="w-3.5 h-3.5 text-sky-700 shrink-0" />
+                                  <span>แก้ชื่ออาคารที่ผูกอยู่</span>
+                                </label>
+                                <span className="text-[10px] font-mono font-bold text-sky-700 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded">
+                                  อาคาร #{selected3D.linked_node_id}
+                                </span>
+                              </div>
+                              <input
+                                type="text"
+                                value={currentNameValue}
+                                onChange={(e) => {
+                                  const nextName = e.target.value;
+                                  updateSelected3DField({
+                                    name: nextName,
+                                    short_name: nextName,
+                                  });
+                                }}
+                                placeholder="พิมพ์ชื่ออาคารที่ต้องการเปลี่ยน..."
+                                className="w-full min-h-[36px] px-3 rounded-lg bg-white border border-slate-300 text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-sky-500"
+                              />
+                              <p className="text-[10.5px] leading-snug text-slate-600">
+                                กำลังผูกกับอาคาร #{selected3D.linked_node_id} · การแก้ชื่อจะเปลี่ยนชื่ออาคารเดิมในฐานข้อมูล ไม่สร้างรายการใหม่
+                              </p>
+                              {duplicateOtherBuilding && (
+                                <div className="rounded-lg border border-amber-300 bg-amber-50 p-2 space-y-1.5">
+                                  <div className="flex items-start gap-1.5 text-[10.5px] text-amber-900 leading-snug">
+                                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0 mt-0.5" />
+                                    <span>
+                                      มีอาคารชื่อ &ldquo;{duplicateOtherBuilding.name}&rdquo; (#
+                                      {duplicateOtherBuilding.id}) อยู่ในเวอร์ชันนี้แล้ว
+                                    </span>
+                                  </div>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const dupCat = duplicateOtherBuilding.category_id
+                                        ? categories.find(
+                                            (c) =>
+                                              c.id === duplicateOtherBuilding.category_id
+                                          )
+                                        : null;
+                                      const patch: Partial<Building3DOverride> = {
+                                        linked_node_id: duplicateOtherBuilding.id,
+                                        is_blank: false,
+                                        name: duplicateOtherBuilding.name,
+                                        short_name: duplicateOtherBuilding.name,
+                                      };
+                                      if (dupCat?.color_hex) {
+                                        patch.color = dupCat.color_hex;
+                                      }
+                                      updateSelected3DField(patch, undefined, true);
+                                      showToast(
+                                        "success",
+                                        `เปลี่ยนไปผูกกับอาคาร "${duplicateOtherBuilding.name}" (#${duplicateOtherBuilding.id}) แล้ว`
+                                      );
+                                    }}
+                                    className="w-full min-h-[30px] px-2.5 rounded-md bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold inline-flex items-center justify-center gap-1 cursor-pointer"
+                                  >
+                                    <Link2 className="w-3 h-3" />
+                                    <span>
+                                      เปลี่ยนไปผูกอาคาร #{duplicateOtherBuilding.id} แทน
+                                    </span>
+                                  </button>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })()}
+
+                        {selected3D.linked_node_id && selected3DIsWing && (
+                          <div className="rounded-lg bg-white/80 border border-slate-200 px-2.5 py-2 text-[10.5px] text-slate-600">
+                            ปีกยื่นของอาคาร #{selected3D.linked_node_id} · หากต้องการเปลี่ยนชื่ออาคารหลัก กรุณาเลือกที่ตัวอาคารหลัก
+                          </div>
+                        )}
 
                         <BuildingPicker3D
                           buildings={dbBuildings}
@@ -6327,44 +8859,20 @@ export default function AdminMapPage() {
                         </button>
                       </div>
 
-                      {/* Wall Map Color Presets + Color Picker */}
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-xs font-bold text-slate-700">
-                          <span>สีบล็อก (โทนสีแผนผัง รพ.)</span>
-                          <input
-                            type="color"
-                            value={selected3D.color || "#E2E8F0"}
-                            onClick={pushUndoSnapshot}
-                            onChange={(e) =>
-                              updateSelected3DField({ color: e.target.value })
-                            }
-                            className="w-7 h-6 rounded border border-slate-200 cursor-pointer"
-                            aria-label="เลือกสีบล็อกอิสระ"
-                          />
-                        </div>
-                        <div className="grid grid-cols-6 gap-1.5">
-                          {WALL_MAP_COLOR_PRESETS.map((preset) => (
-                            <button
-                              key={preset.color}
-                              type="button"
-                              onClick={() =>
-                                updateSelected3DField(
-                                  { color: preset.color },
-                                  undefined,
-                                  true
-                                )
-                              }
-                              title={preset.label}
-                              className={`h-7 rounded-lg border-2 cursor-pointer transition-transform ${selected3D.color?.toLowerCase() ===
-                                preset.color.toLowerCase()
-                                ? "border-sky-600 scale-105"
-                                : "border-slate-200 hover:scale-105"
-                                }`}
-                              style={{ backgroundColor: preset.color }}
-                            />
-                          ))}
-                        </div>
-                      </div>
+                      {/* Wall Map MRU Color Swatch Palette + Color Picker */}
+                      <StudioColorPalette
+                        currentColor={selected3D.color || "#E2E8F0"}
+                        recentColors={recentColors3D}
+                        presetLabels={WALL_MAP_COLOR_LABELS}
+                        onBeforePick={pushUndoSnapshot}
+                        onPreviewColor={(color) =>
+                          updateSelected3DField({ color })
+                        }
+                        onSelectSwatch={(color) =>
+                          updateSelected3DField({ color }, undefined, true)
+                        }
+                        onCommitRecentColor={recordRecentColor3D}
+                      />
 
                       {/* Delete / Reset Selected Building */}
                       <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
@@ -7588,8 +10096,10 @@ export default function AdminMapPage() {
                     ["Ctrl + S", "บันทึกงาน 3D และเส้นที่วาดค้างไว้"],
                     ["Ctrl + Z", "เลิกทำ (Undo)"],
                     ["Ctrl + Y", "ทำซ้ำ (Redo)"],
-                    ["Ctrl + D", "คัดลอกบล็อก 3D ที่เลือก"],
-                    ["Delete", "ลบวัตถุที่เลือก"],
+                    ["Ctrl + D", "คัดลอกกลุ่ม / บล็อก 3D ที่เลือก"],
+                    ["Ctrl + G", "รวมกลุ่มชิ้นส่วนที่เลือก (>= 2 ชิ้น)"],
+                    ["Ctrl + Shift + G", "แยกกลุ่มที่เลือกเป็นชิ้นอิสระ"],
+                    ["Delete", "ลบวัตถุ / กลุ่มที่เลือก"],
                     ["Esc", "ยกเลิกการเลือก / กลับโหมดเมาส์"],
                   ].map(([key, desc]) => (
                     <div key={key} className="flex items-center justify-between gap-2">
@@ -7656,6 +10166,7 @@ export default function AdminMapPage() {
         onClose={() => setGraphHealthOpen(false)}
         nodes={nodes}
         edges={edges}
+        report={graphHealthReport}
         versionName={activeVersion?.name}
         onFocusLocation={({ lat, lng }) => {
           setMapFocusTarget({ lat, lng, seq: Date.now() });

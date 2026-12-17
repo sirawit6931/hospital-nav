@@ -6,7 +6,7 @@ import {
   type NavigationLandmark,
 } from "./landmarks";
 
-export type NavDirectionKind = "straight" | "left" | "right" | "arrive";
+export type NavDirectionKind = "straight" | "left" | "right" | "uturn" | "arrive";
 
 export interface NavigationStep {
   index: number;
@@ -39,13 +39,14 @@ export interface ActiveNavigationProgress {
 
 export type NavigationLang = "th" | "en";
 
-function classifyTurnAngle(
+export function classifyTurnAngle(
   prevBearing: number,
   nextBearing: number
-): NavDirectionKind {
+): Exclude<NavDirectionKind, "arrive"> {
   const diff = ((nextBearing - prevBearing + 540) % 360) - 180;
-  if (diff >= 25 && diff <= 165) return "right";
-  if (diff <= -25 && diff >= -165) return "left";
+  if (Math.abs(diff) > 155) return "uturn";
+  if (diff >= 28) return "right";
+  if (diff <= -28) return "left";
   return "straight";
 }
 
@@ -60,6 +61,31 @@ export interface PolylineProjectionResult {
   crossTrackSide: -1 | 0 | 1;
 }
 
+export interface ContinuityProjectionOptions {
+  /** Last known 1D progress along polyline (meters). */
+  hintS?: number | null;
+  /** Backward search window from hintS (meters, default 18). */
+  searchWindowBackM?: number;
+  /** Forward search window from hintS (meters, default 25). */
+  searchWindowForwardM?: number;
+  /** Optional verified heading (0-360° true North) to gently penalize opposite-direction parallel segments. */
+  headingDeg?: number | null;
+  /** Weight applied to |s - hintS| in combined continuity score (default 0.35). */
+  alongTrackWeight?: number;
+  /** When true (navigation start seeding), bias initial projection near s ≈ 0 so U-shaped routes lock at start. */
+  biasNearStart?: boolean;
+}
+
+export interface RouteEdgeInterval {
+  startS: number;
+  endS: number;
+  isCovered: boolean;
+  isIndoorPassthrough: boolean;
+  instruction?: string;
+}
+
+export const SUB_TURN_GROUP_WINDOW_M = 8;
+
 export interface SampledPolylinePose {
   point: [number, number];
   bearingDeg: number;
@@ -73,6 +99,8 @@ export interface RouteProgressOptions {
   lockedProgressS?: number | null;
   /** Raw perpendicular distance from GPS to route polyline (meters), for diagnostics/HUD. */
   rawDistanceFromPathM?: number | null;
+  /** When true, latches UI progression at the final arrival step so GPS drift never reverts earlier steps. */
+  forceArrived?: boolean;
 }
 
 export const HEADING_DEADBAND_DEG = 8;
@@ -281,6 +309,178 @@ export function projectPointOntoPolyline(
 }
 
 /**
+ * Continuity-aware polyline projection: restricts segment candidates to a local along-track
+ * window `[hintS - back, hintS + forward]` and ranks candidates by combined cost
+ * `score = crossTrackDist + 0.35 * |s - hintS| + headingPenalty`, while ALWAYS returning the
+ * true perpendicular `distanceFromRouteMeters` (never the penalized score).
+ * Falls back to global `projectPointOntoPolyline` if no hintS is supplied or no segment falls in window.
+ */
+export function projectPointOntoPolylineWithContinuity(
+  point: [number, number],
+  polyline: [number, number][],
+  precomputedCum?: number[],
+  options?: ContinuityProjectionOptions
+): PolylineProjectionResult {
+  if (!polyline || polyline.length <= 1) {
+    return projectPointOntoPolyline(point, polyline, precomputedCum);
+  }
+
+  const biasNearStart = Boolean(options?.biasNearStart);
+  const hasHint =
+    biasNearStart ||
+    (typeof options?.hintS === "number" && Number.isFinite(options.hintS));
+  if (!hasHint) {
+    return projectPointOntoPolyline(point, polyline, precomputedCum);
+  }
+
+  const cum =
+    precomputedCum && precomputedCum.length === polyline.length
+      ? precomputedCum
+      : computeCumulativeDistances(polyline);
+  const totalLengthMeters = cum[cum.length - 1] || 0;
+
+  const hintS = biasNearStart
+    ? 0
+    : Math.max(0, Math.min(totalLengthMeters, options!.hintS as number));
+  const backM = Math.max(0, options?.searchWindowBackM ?? (biasNearStart ? 0 : 18));
+  const forwardM = Math.max(
+    5,
+    options?.searchWindowForwardM ?? (biasNearStart ? 35 : 25)
+  );
+  const alongWeight = options?.alongTrackWeight ?? 0.35;
+  const headingDeg =
+    typeof options?.headingDeg === "number" && Number.isFinite(options.headingDeg)
+      ? ((options.headingDeg % 360) + 360) % 360
+      : null;
+
+  const windowMinS = Math.max(0, hintS - backM);
+  const windowMaxS = Math.min(totalLengthMeters, hintS + forwardM);
+
+  let bestScore = Infinity;
+  let bestDistM = Infinity;
+  let bestSegIdx = -1;
+  let bestT = 0;
+  let bestProjected: [number, number] = polyline[0];
+  let bestCrossTrackSide: -1 | 0 | 1 = 0;
+  let bestAlongS = hintS;
+
+  for (let i = 0; i < polyline.length - 1; i++) {
+    const segStartS = cum[i];
+    const segEndS = cum[i + 1];
+    // Skip segments completely outside the continuity window
+    if (segEndS < windowMinS || segStartS > windowMaxS) {
+      continue;
+    }
+
+    const a = polyline[i];
+    const b = polyline[i + 1];
+    const cosLat = Math.cos(((a[0] + b[0]) * 0.5 * Math.PI) / 180);
+    const mLat = 111320;
+    const mLng = 111320 * cosLat;
+    const bx = (b[1] - a[1]) * mLng;
+    const by = (b[0] - a[0]) * mLat;
+    const px = (point[1] - a[1]) * mLng;
+    const py = (point[0] - a[0]) * mLat;
+    const lenSq = bx * bx + by * by;
+    const t =
+      lenSq <= 1e-9 ? 0 : Math.max(0, Math.min(1, (px * bx + py * by) / lenSq));
+    const proj: [number, number] = [
+      a[0] + t * (b[0] - a[0]),
+      a[1] + t * (b[1] - a[1]),
+    ];
+    const d = calculateDistanceMeters(point[0], point[1], proj[0], proj[1]);
+    const segLen = segEndS - segStartS;
+    const alongS = Math.max(0, Math.min(totalLengthMeters, segStartS + t * segLen));
+
+    let headingPenalty = 0;
+    if (headingDeg !== null && segLen >= 1.0) {
+      const segBearing = calculateBearing(a[0], a[1], b[0], b[1]);
+      const angleDiff = Math.abs(shortestAngleDeltaDeg(segBearing, headingDeg));
+      if (angleDiff > 110) {
+        headingPenalty = 6 + ((angleDiff - 110) / 70) * 8; // 6..14m gentle opposite-leg penalty
+      }
+    }
+
+    const score = d + alongWeight * Math.abs(alongS - hintS) + headingPenalty;
+    if (score < bestScore) {
+      bestScore = score;
+      bestDistM = d; // True perpendicular cross-track distance (NOT penalized score!)
+      bestSegIdx = i;
+      bestT = t;
+      bestProjected = proj;
+      bestAlongS = alongS;
+      const cross = bx * py - by * px;
+      bestCrossTrackSide = Math.abs(cross) < 1e-3 ? 0 : cross > 0 ? 1 : -1;
+    }
+  }
+
+  if (bestSegIdx < 0) {
+    return projectPointOntoPolyline(point, polyline, cum);
+  }
+
+  return {
+    point: bestProjected,
+    distanceFromRouteMeters: bestDistM,
+    alongDistanceMeters: bestAlongS,
+    segmentIndex: bestSegIdx,
+    t: bestT,
+    totalLengthMeters,
+    crossTrackSide: bestCrossTrackSide,
+  };
+}
+
+/**
+ * Extracts `[startS, endS, isCovered, isIndoorPassthrough]` intervals along `route.path`
+ * from `route.route_edges` and `route.route_nodes` (handling optional leading `snapped_start`).
+ */
+export function extractRouteEdgeIntervals(
+  route: RouteResponse | null
+): RouteEdgeInterval[] {
+  const path = route?.path ?? [];
+  const edges = route?.route_edges ?? [];
+  if (path.length < 2 || edges.length === 0) return [];
+
+  const cum = computeCumulativeDistances(path);
+  const nodeCount = route?.route_nodes?.length ?? 0;
+  const offset =
+    nodeCount > 0 && path.length >= nodeCount ? path.length - nodeCount : 0;
+
+  const intervals: RouteEdgeInterval[] = [];
+  for (let i = 0; i < edges.length; i++) {
+    const edge = edges[i];
+    const startIdx = Math.min(cum.length - 1, i + offset);
+    const endIdx = Math.min(cum.length - 1, i + 1 + offset);
+    if (endIdx <= startIdx) continue;
+    intervals.push({
+      startS: cum[startIdx],
+      endS: cum[endIdx],
+      isCovered: Boolean(edge.is_covered),
+      isIndoorPassthrough: Boolean(edge.is_indoor_passthrough),
+      instruction: edge.instruction?.trim() || undefined,
+    });
+  }
+
+  // If a leading snapped_start segment exists and matches the first edge, extend coverage to s = 0
+  if (offset === 1 && intervals.length > 0 && cum.length >= 2) {
+    const firstEdge = edges[0];
+    if (
+      route?.snapped_start?.edge_id === firstEdge.id ||
+      firstEdge.is_covered ||
+      firstEdge.is_indoor_passthrough
+    ) {
+      intervals.unshift({
+        startS: 0,
+        endS: cum[1],
+        isCovered: Boolean(firstEdge.is_covered),
+        isIndoorPassthrough: Boolean(firstEdge.is_indoor_passthrough),
+      });
+    }
+  }
+
+  return intervals;
+}
+
+/**
  * Samples exact [lat, lng] and segment tangent bearing at 1D distance `distanceM` along `polyline`.
  */
 export function samplePointAndBearingAtDistance(
@@ -434,6 +634,11 @@ export function buildActiveNavigationSteps(
   ];
 
   let prevBearing = firstBearing;
+  let curveRefBearing = firstBearing;
+  let curveStartIdx = 0;
+  let curveStartDistM = 0;
+  let curveSign = 0; // +1 right, -1 left, 0 none
+
   for (let i = 1; i < pts.length - 1; i++) {
     const segLen = calculateDistanceMeters(
       pts[i][0],
@@ -448,17 +653,117 @@ export function buildActiveNavigationSteps(
       pts[i + 1][0],
       pts[i + 1][1]
     );
-    const turn = classifyTurnAngle(prevBearing, nextBearing);
-    if (turn !== "straight") {
+    const immediateTurn = classifyTurnAngle(prevBearing, nextBearing);
+    if (immediateTurn !== "straight") {
       maneuvers.push({
         ptIndex: i,
-        direction: turn,
+        direction: immediateTurn,
         bearingAfter: nextBearing,
         distAtPoint: cum[i],
       });
+      prevBearing = nextBearing;
+      curveRefBearing = nextBearing;
+      curveStartIdx = i;
+      curveStartDistM = cum[i];
+      curveSign = 0;
+      continue;
     }
+
+    // Accumulate closely spaced same-direction sub-turns within SUB_TURN_GROUP_WINDOW_M (8m)
+    // so multi-vertex smooth curves (e.g., three consecutive 20° vertices) are detected as a turn.
+    const stepDelta = shortestAngleDeltaDeg(prevBearing, nextBearing);
+    const stepSign = Math.abs(stepDelta) >= 6 ? (stepDelta > 0 ? 1 : -1) : 0;
+
+    if (stepSign !== 0) {
+      if (
+        curveSign === 0 ||
+        curveSign !== stepSign ||
+        cum[i] - curveStartDistM > SUB_TURN_GROUP_WINDOW_M
+      ) {
+        curveRefBearing = prevBearing;
+        curveStartIdx = i;
+        curveStartDistM = cum[i];
+        curveSign = stepSign;
+      }
+
+      const cumulativeTurn = classifyTurnAngle(curveRefBearing, nextBearing);
+      if (cumulativeTurn !== "straight") {
+        const apexIdx = Math.round((curveStartIdx + i) / 2);
+        maneuvers.push({
+          ptIndex: apexIdx,
+          direction: cumulativeTurn,
+          bearingAfter: nextBearing,
+          distAtPoint: cum[apexIdx],
+        });
+        curveRefBearing = nextBearing;
+        curveStartIdx = i;
+        curveStartDistM = cum[i];
+        curveSign = 0;
+      }
+    } else if (cum[i] - curveStartDistM > SUB_TURN_GROUP_WINDOW_M) {
+      curveRefBearing = nextBearing;
+      curveStartIdx = i;
+      curveStartDistM = cum[i];
+      curveSign = 0;
+    }
+
     prevBearing = nextBearing;
   }
+
+  // Extract concise contextual cues from route_edges / route_nodes (covered, indoor passthrough, elevator/stairs)
+  const edgeIntervals = extractRouteEdgeIntervals(route);
+  const routeNodes = route?.route_nodes ?? [];
+  const nodeOffset =
+    routeNodes.length > 0 && pts.length >= routeNodes.length
+      ? pts.length - routeNodes.length
+      : 0;
+
+  const findStepContextCue = (startDistM: number, endDistM: number): string | null => {
+    // 1. Check for elevator / stairs transition node inside this step span
+    for (let nIdx = 0; nIdx < routeNodes.length; nIdx++) {
+      const node = routeNodes[nIdx];
+      const ptIdx = nIdx + nodeOffset;
+      if (ptIdx < 0 || ptIdx >= cum.length) continue;
+      const d = cum[ptIdx];
+      if (d < startDistM - 1 || d > endDistM + 1) continue;
+      if (node.node_type === "elevator") {
+        const fl = node.floor?.trim();
+        return isEn
+          ? fl
+            ? `via elevator (${fl})`
+            : "via elevator"
+          : fl
+            ? `ใช้ลิฟต์ (${fl})`
+            : "ใช้ลิฟต์";
+      }
+      if (node.node_type === "stairs") {
+        const fl = node.floor?.trim();
+        return isEn
+          ? fl
+            ? `via stairs (${fl})`
+            : "via stairs"
+          : fl
+            ? `ใช้บันได (${fl})`
+            : "ใช้บันได";
+      }
+    }
+
+    // 2. Check if this step enters an indoor passthrough or covered walkway interval
+    let hasIndoor = false;
+    let hasCovered = false;
+    for (const iv of edgeIntervals) {
+      if (iv.endS <= startDistM + 1 || iv.startS >= endDistM - 1) continue;
+      if (iv.isIndoorPassthrough) hasIndoor = true;
+      else if (iv.isCovered) hasCovered = true;
+    }
+    if (hasIndoor) {
+      return isEn ? "through indoor corridor" : "ผ่านทางเดินใต้อาคาร";
+    }
+    if (hasCovered) {
+      return isEn ? "along covered walkway" : "ตามทางเดินมีหลังคา";
+    }
+    return null;
+  };
 
   const steps: NavigationStep[] = [];
   let lastLandmarkId: string | null = null;
@@ -478,6 +783,9 @@ export function buildActiveNavigationSteps(
       } else if (curr.direction === "right") {
         title = "Turn right";
         instruction = "Turn right";
+      } else if (curr.direction === "uturn") {
+        title = "Make a U-turn";
+        instruction = "Make a U-turn";
       } else if (m === 0) {
         title = "Head straight ahead";
         instruction = "Walk straight ahead along the walkway";
@@ -491,6 +799,9 @@ export function buildActiveNavigationSteps(
       } else if (curr.direction === "right") {
         title = "เลี้ยวขวา";
         instruction = "เลี้ยวขวา";
+      } else if (curr.direction === "uturn") {
+        title = "กลับหลังหัน";
+        instruction = "กลับหลังหัน";
       } else if (m === 0) {
         title = "เดินตรงไปข้างหน้า";
         instruction = "เดินตรงไปตามทางเดิน";
@@ -501,7 +812,9 @@ export function buildActiveNavigationSteps(
     if (
       landmarks &&
       landmarks.length > 0 &&
-      (curr.direction === "left" || curr.direction === "right")
+      (curr.direction === "left" ||
+        curr.direction === "right" ||
+        curr.direction === "uturn")
     ) {
       const lm = findNearbyLandmark(
         pts[curr.ptIndex],
@@ -516,6 +829,14 @@ export function buildActiveNavigationSteps(
           ? `${instruction} near ${phrase}`
           : `${instruction} ใกล้${phrase}`;
       }
+    }
+
+    // Append concise contextual cue (elevator/stairs/covered/indoor) without cluttering
+    const contextCue = findStepContextCue(curr.distAtPoint, nextDist);
+    if (contextCue && !instruction.toLowerCase().includes(contextCue.toLowerCase())) {
+      instruction = isEn
+        ? `${instruction} (${contextCue})`
+        : `${instruction} (${contextCue})`;
     }
 
     steps.push({
@@ -557,13 +878,14 @@ export function computeRouteProgress(
   point: [number, number],
   polyline: [number, number][],
   steps: NavigationStep[],
-  arrivalThresholdM = 15,
+  arrivalThresholdM = 5,
   options?: RouteProgressOptions
 ): ActiveNavigationProgress | null {
   if (!polyline || polyline.length === 0 || steps.length === 0) return null;
 
   const cum = computeCumulativeDistances(polyline);
   const totalDistanceM = cum[cum.length - 1] || 0;
+  const forceArrived = Boolean(options?.forceArrived);
 
   if (polyline.length === 1) {
     const dist = calculateDistanceMeters(
@@ -572,21 +894,22 @@ export function computeRouteProgress(
       polyline[0][0],
       polyline[0][1]
     );
+    const arrived = forceArrived || dist <= arrivalThresholdM;
     return {
       snappedPoint: polyline[0],
       passedPath: [polyline[0]],
       remainingPath: [polyline[0]],
       traveledDistanceM: 0,
       totalDistanceM: 0,
-      remainingDistanceM: dist,
+      remainingDistanceM: arrived ? 0 : dist,
       remainingMinutes: 1,
       distanceFromPathM: dist,
       currentSegmentBearingDeg: 0,
       activeStepIndex: 0,
       activeStep: steps[0],
       nextStep: null,
-      distanceToNextTurnM: Math.round(dist),
-      hasArrived: dist < arrivalThresholdM,
+      distanceToNextTurnM: arrived ? 0 : Math.round(dist),
+      hasArrived: arrived,
     };
   }
 
@@ -597,7 +920,19 @@ export function computeRouteProgress(
   let currentSegmentBearingDeg: number;
   let hasArrived: boolean;
 
-  if (
+  if (forceArrived) {
+    bestSegIdx = polyline.length - 2;
+    bestProjected = polyline[polyline.length - 1];
+    traveledDistanceM = totalDistanceM;
+    bestDistM = 0;
+    currentSegmentBearingDeg = calculateBearing(
+      polyline[bestSegIdx][0],
+      polyline[bestSegIdx][1],
+      polyline[bestSegIdx + 1][0],
+      polyline[bestSegIdx + 1][1]
+    );
+    hasArrived = true;
+  } else if (
     typeof options?.lockedProgressS === "number" &&
     Number.isFinite(options.lockedProgressS)
   ) {
@@ -619,7 +954,7 @@ export function computeRouteProgress(
         ? options.rawDistanceFromPathM
         : 0;
     const remainingM = Math.max(0, totalDistanceM - traveledDistanceM);
-    hasArrived = remainingM < arrivalThresholdM;
+    hasArrived = remainingM <= arrivalThresholdM;
   } else {
     const proj = projectPointOntoPolyline(point, polyline, cum);
     bestDistM = proj.distanceFromRouteMeters;
@@ -646,7 +981,7 @@ export function computeRouteProgress(
     );
     const remainingM = Math.max(0, totalDistanceM - traveledDistanceM);
     hasArrived =
-      directDistToEnd < arrivalThresholdM || remainingM < 5;
+      directDistToEnd <= arrivalThresholdM || remainingM <= arrivalThresholdM;
   }
 
   const remainingDistanceM = Math.max(0, totalDistanceM - traveledDistanceM);
@@ -706,6 +1041,8 @@ export function speakThaiNavigation(text: string, enabled: boolean): void {
 let cachedSpeechVoices: SpeechSynthesisVoice[] = [];
 let voicesListenerAttached = false;
 let speechUnlocked = false;
+let pendingSpeechTimerId: number | null = null;
+let speechRequestSeq = 0;
 
 function refreshCachedVoices(): SpeechSynthesisVoice[] {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) {
@@ -784,7 +1121,12 @@ export function speakNavigation(
     if (typeof synth.resume === "function") {
       synth.resume();
     }
-    synth.cancel();
+
+    if (pendingSpeechTimerId !== null) {
+      window.clearTimeout(pendingSpeechTimerId);
+      pendingSpeechTimerId = null;
+    }
+    const reqSeq = ++speechRequestSeq;
 
     const utterance = new SpeechSynthesisUtterance(clean);
     const speechLang = lang === "en" ? "en-US" : "th-TH";
@@ -801,14 +1143,38 @@ export function speakNavigation(
       utterance.voice = matchedVoice;
     }
 
-    synth.speak(utterance);
+    // Only cancel + wait 60ms if speech is actively playing or queued.
+    // When idle, call synth.speak() synchronously so iOS Safari keeps the user-gesture unlock intact.
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
+      pendingSpeechTimerId = window.setTimeout(() => {
+        pendingSpeechTimerId = null;
+        if (reqSeq !== speechRequestSeq) return;
+        try {
+          if (typeof synth.resume === "function") {
+            synth.resume();
+          }
+          synth.speak(utterance);
+        } catch {
+          // Ignore browser speech errors gracefully
+        }
+      }, 60);
+    } else {
+      synth.speak(utterance);
+    }
   } catch {
     // Ignore browser speech errors gracefully
   }
 }
 
 export function stopThaiNavigationSpeech(): void {
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  if (typeof window === "undefined") return;
+  speechRequestSeq += 1;
+  if (pendingSpeechTimerId !== null) {
+    window.clearTimeout(pendingSpeechTimerId);
+    pendingSpeechTimerId = null;
+  }
+  if (!("speechSynthesis" in window)) return;
   try {
     window.speechSynthesis.cancel();
   } catch {

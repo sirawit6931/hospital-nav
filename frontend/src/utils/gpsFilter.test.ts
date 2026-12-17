@@ -1,17 +1,28 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
-  createHospitalGpsFilter,
-  PROGRESS_MAX_WALK_SPEED_MPS,
-  VELOCITY_LEAD_MAX_M,
+  ARRIVAL_DISTANCE_M,
+  ARRIVAL_LOCKED_REMAINING_M,
   COVERED_WALKWAY_MAX_STEP_M,
+  MAX_GPS_READING_AGE_MS,
+  PROGRESS_MAX_WALK_SPEED_MPS,
+  REROUTE_MAX_ACCURACY_M,
+  VELOCITY_LEAD_MAX_M,
+  createHospitalGpsFilter,
+  getOffPathRerouteThresholdM,
 } from "./gpsFilter";
 import {
   buildActiveNavigationSteps,
+  classifyTurnAngle,
   computePathAlignedHeading,
   computeRouteProgress,
   projectPointOntoPolyline,
+  projectPointOntoPolylineWithContinuity,
 } from "../lib/navigation";
+import {
+  computeAndroidTiltCompensatedHeading,
+  extractCompassHeadingFromOrientation,
+} from "../lib/hospital";
 import type { RouteResponse } from "../lib/api";
 
 const ORIGIN: [number, number] = [17.1633, 104.158];
@@ -727,5 +738,609 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
       { activeRoutePath: L_ROUTE, isNavigating: true }
     );
     assert.equal(rNewRoute.routeLockState, "ON_PATH_LOCKED");
+  });
+
+  it("does NOT trigger arrival at 14m, 10m, or on a single 6m sample, and blocks back-of-building wall false arrivals", () => {
+    const filter = createHospitalGpsFilter();
+    const destPin = L_ROUTE[L_ROUTE.length - 1]; // (60m North, 60m East) -> total route length 120m
+    let t = 1_700_002_000_000;
+
+    // 14m before destination (s = 106m -> east = 46m)
+    const p14 = offsetLatLng(60, 46);
+    const r14 = filter.process(
+      { lat: p14[0], lng: p14[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(r14.routeLockState, "ON_PATH_LOCKED");
+    assert.equal(r14.hasArrived, false, "Must NOT trigger arrival at 14m");
+
+    // Walk forward to 10m before destination (s = 110m -> east = 50m) -> still > 8m remaining
+    t += 3000;
+    const p10 = offsetLatLng(60, 50);
+    const r10 = filter.process(
+      { lat: p10[0], lng: p10[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(r10.hasArrived, false, "Must NOT trigger arrival at 10m");
+
+    // 1st sample at 6m before destination (<= 8m remaining & <= 12m euclidean) -> must wait for 2nd confirming sample
+    t += 3000;
+    const p6 = offsetLatLng(60, 54);
+    const r6First = filter.process(
+      { lat: p6[0], lng: p6[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(
+      r6First.hasArrived,
+      false,
+      "1st confirming sample at 6m must NOT latch arrival yet (needs 2 consecutive samples)"
+    );
+    assert.equal(filter.isArrived(), false);
+
+    // Back-of-building wall guard: U-shaped route where s = 10m is only 3m Euclidean from destination pin,
+    // while remainingAlongRouteM is ~90m (> 15m guard) -> MUST NOT trigger arrival even after multiple fixes!
+    const uRoute: [number, number][] = [
+      offsetLatLng(0, 0),
+      offsetLatLng(50, 0),
+      offsetLatLng(50, 3),
+      offsetLatLng(10, 3),
+    ];
+    const uDestPin = uRoute[uRoute.length - 1];
+    const uFilter = createHospitalGpsFilter();
+    let tU = 1_700_002_050_000;
+    const pBackWall = offsetLatLng(10, 0); // 3m from uDestPin, but remainingAlongRouteM ~ 83m
+    for (let i = 0; i < 4; i++) {
+      tU += 1500;
+      const rBackWall = uFilter.process(
+        { lat: pBackWall[0], lng: pBackWall[1], accuracy: 8, timestamp: tU },
+        { activeRoutePath: uRoute, isNavigating: true, destinationCoords: uDestPin }
+      );
+      assert.equal(
+        rBackWall.hasArrived,
+        false,
+        `Back-of-building wall pass #${i + 1} (remaining > 15m) must NEVER trigger arrival`
+      );
+    }
+    assert.equal(uFilter.isArrived(), false);
+  });
+
+  it("does NOT trigger arrival while OFF_PATH on a noisy 35m accuracy GPS spike near the red pin", () => {
+    const filter = createHospitalGpsFilter();
+    // Place red destination pin 32m off the route (> ROUTE_LOCK_NOISY_MAX_M = 28m) so user stays genuinely OFF_PATH
+    const destPin = offsetLatLng(60, 92);
+    let t = 1_700_002_100_000;
+
+    // Start OFF_PATH 18m away from destPin (50m off the route) with crisp 8m outdoor GPS
+    const pStartOff = offsetLatLng(60, 110);
+    const r0 = filter.process(
+      { lat: pStartOff[0], lng: pStartOff[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(r0.routeLockState, "OFF_PATH");
+    assert.equal(r0.hasArrived, false);
+
+    // Noisy 35m accuracy spike landing 2m from the red destination pin -> MUST NOT trigger arrival
+    for (let i = 1; i <= 4; i++) {
+      t += 2000;
+      const pNoisyClose = offsetLatLng(60, 94); // 2m from destPin, 34m from route
+      const rNoisy = filter.process(
+        { lat: pNoisyClose[0], lng: pNoisyClose[1], accuracy: 35, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+      );
+      assert.equal(rNoisy.routeLockState, "OFF_PATH");
+      assert.equal(
+        rNoisy.hasArrived,
+        false,
+        `Noisy 35m accuracy spike #${i} while OFF_PATH must NOT trigger premature arrival`
+      );
+    }
+    assert.equal(filter.isArrived(), false);
+  });
+
+  it("triggers arrival after 2 confirming samples (ON_PATH_LOCKED, canopy entrance, and accurate OFF_PATH) and latches against drift", () => {
+    // Part A: ON_PATH_LOCKED arrival after 2 consecutive confirming samples + latch against 18m drift
+    const filterLocked = createHospitalGpsFilter();
+    const destPin = L_ROUTE[L_ROUTE.length - 1];
+    const steps = buildActiveNavigationSteps(buildMockRouteResponse(L_ROUTE), "th");
+    let t = 1_700_002_200_000;
+
+    // 1st fix at 3.5m before destination (s = 116.5m) -> confirming (#1), not yet latched
+    const pNear = offsetLatLng(60, 56.5);
+    const rFirst = filterLocked.process(
+      { lat: pNear[0], lng: pNear[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(rFirst.routeLockState, "ON_PATH_LOCKED");
+    assert.equal(rFirst.hasArrived, false, "1st sample must wait for 2nd confirming sample");
+
+    // 2nd consecutive fix at 3.5m -> latches arrival cleanly
+    t += 1500;
+    const rArrived = filterLocked.process(
+      { lat: pNear[0], lng: pNear[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(rArrived.routeLockState, "ON_PATH_LOCKED");
+    assert.equal(rArrived.hasArrived, true, "2nd consecutive sample <= 8m/12m must latch arrival");
+    assert.ok(
+      rArrived.distanceToDestinationMeters !== null &&
+        rArrived.distanceToDestinationMeters <= ARRIVAL_LOCKED_REMAINING_M,
+      `Expected arrival distance <= ${ARRIVAL_LOCKED_REMAINING_M}m, got ${rArrived.distanceToDestinationMeters}`
+    );
+
+    // Subsequent GPS drift 18m away (good & noisy fixes) must NEVER revert hasArrived or trigger reroute
+    const pDrift = offsetLatLng(60, 42); // 18m back along corridor
+    for (let i = 1; i <= 5; i++) {
+      t += 1500;
+      const rDrift = filterLocked.process(
+        { lat: pDrift[0], lng: pDrift[1], accuracy: i % 2 === 0 ? 10 : 35, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+      );
+      assert.equal(rDrift.hasArrived, true, `Drift fix #${i} must keep hasArrived latched true`);
+      assert.equal(rDrift.shouldReroute, false, "Must never Auto-Reroute after arrival is latched");
+    }
+
+    // Also verify computeRouteProgress with forceArrived: true keeps UI on final arrival step
+    const latchedProgress = computeRouteProgress(pDrift, L_ROUTE, steps, ARRIVAL_DISTANCE_M, {
+      forceArrived: true,
+    });
+    assert.ok(latchedProgress);
+    assert.equal(latchedProgress.hasArrived, true);
+    assert.equal(latchedProgress.activeStepIndex, steps.length - 1);
+    assert.equal(latchedProgress.distanceToNextTurnM, 0);
+
+    // Resetting via notifyRouteChanged cleanly clears the arrival latch
+    filterLocked.notifyRouteChanged();
+    assert.equal(filterLocked.isArrived(), false);
+
+    // Part B: Weak canopy entrance (accuracy = 50m, remaining <= 6m & euclidean <= 15m) confirms on 2nd sample
+    const filterCanopy = createHospitalGpsFilter();
+    let tCanopy = 1_700_002_250_000;
+    const pCanopyStart = offsetLatLng(60, 55); // s = 115m -> 5m remaining
+    filterCanopy.process(
+      { lat: pCanopyStart[0], lng: pCanopyStart[1], accuracy: 50, timestamp: tCanopy },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(filterCanopy.isArrived(), false, "1st canopy fix must wait for 2nd fix");
+    tCanopy += 1500;
+    const rCanopy2 = filterCanopy.process(
+      { lat: pCanopyStart[0], lng: pCanopyStart[1], accuracy: 50, timestamp: tCanopy },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    assert.equal(rCanopy2.hasArrived, true, "2nd canopy fix (<= 6m remaining, <= 15m euclidean) must latch arrival");
+
+    // Part C: High-accuracy OFF_PATH arrival (accuracy <= 15m & distance <= 5m) requires 2 samples + latches against 20m drift
+    const filterOff = createHospitalGpsFilter();
+    const offDestPin = offsetLatLng(60, 82);
+    let tOff = 1_700_002_300_000;
+
+    // 1st fix OFF_PATH 4m from offDestPin with good 10m GPS -> waits for 2nd sample
+    const pOffArr = offsetLatLng(60, 86);
+    const rOff1 = filterOff.process(
+      { lat: pOffArr[0], lng: pOffArr[1], accuracy: 10, timestamp: tOff },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: offDestPin }
+    );
+    assert.equal(rOff1.routeLockState, "OFF_PATH");
+    assert.equal(rOff1.hasArrived, false, "1st OFF_PATH sample must wait for 2nd confirming sample");
+
+    tOff += 1500;
+    const rOffArr = filterOff.process(
+      { lat: pOffArr[0], lng: pOffArr[1], accuracy: 10, timestamp: tOff },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: offDestPin }
+    );
+    assert.equal(rOffArr.routeLockState, "OFF_PATH");
+    assert.equal(rOffArr.hasArrived, true, "2nd high-accuracy OFF_PATH <= 5m sample must latch arrival");
+    assert.ok(
+      rOffArr.distanceToDestinationMeters !== null &&
+        rOffArr.distanceToDestinationMeters <= ARRIVAL_DISTANCE_M
+    );
+
+    // Drift 20m away from destination -> remains latched true and never reroutes
+    tOff += 4000;
+    const pOffDrift = offsetLatLng(60, 102);
+    const rOffDrift = filterOff.process(
+      { lat: pOffDrift[0], lng: pOffDrift[1], accuracy: 10, timestamp: tOff },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: offDestPin }
+    );
+    assert.equal(rOffDrift.hasArrived, true, "OFF_PATH arrival must remain latched after 20m drift");
+    assert.equal(rOffDrift.shouldReroute, false);
+
+    // Part D: Unverified PDR-only steps into <= 5m must NEVER trigger arrival on their own
+    const filterPdrOnly = createHospitalGpsFilter();
+    let tPdr = 1_700_002_350_000;
+    const p10Before = offsetLatLng(60, 50); // s = 110m (10m before destination)
+    filterPdrOnly.process(
+      { lat: p10Before[0], lng: p10Before[1], accuracy: 10, timestamp: tPdr },
+      { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
+    );
+    for (let i = 0; i < 15; i++) {
+      tPdr += 550;
+      const pdrStep = filterPdrOnly.applyPdrStep(0.65, tPdr);
+      assert.ok(pdrStep !== null);
+      assert.equal(
+        pdrStep.hasArrived,
+        false,
+        "Unverified PDR-only steps must never trigger arrival modal without GPS confirmation"
+      );
+    }
+    assert.equal(filterPdrOnly.isArrived(), false);
+  });
+
+  it("rejects stale (> 8000ms during active nav) and out-of-order GPS timestamps without corrupting locked state", () => {
+    const filter = createHospitalGpsFilter();
+    let wallNow = 1_700_003_000_000;
+
+    // Valid initial lock at s = 20m
+    const p20 = offsetLatLng(20, 0);
+    const r0 = filter.process(
+      { lat: p20[0], lng: p20[1], accuracy: 8, timestamp: wallNow - 500 },
+      { activeRoutePath: L_ROUTE, isNavigating: true, nowMs: wallNow }
+    );
+    assert.equal(r0.accepted, true);
+    assert.equal(r0.routeLockState, "ON_PATH_LOCKED");
+    const lockedS = r0.lockedProgressS!;
+
+    // Stale reading (12s old > MAX_GPS_READING_AGE_MS = 8000ms) -> rejected as stale_timestamp
+    wallNow += 2000;
+    const pStale = offsetLatLng(50, 25);
+    const rStale = filter.process(
+      { lat: pStale[0], lng: pStale[1], accuracy: 8, timestamp: wallNow - (MAX_GPS_READING_AGE_MS + 4000) },
+      { activeRoutePath: L_ROUTE, isNavigating: true, nowMs: wallNow }
+    );
+    assert.equal(rStale.accepted, false);
+    assert.equal(rStale.reason, "stale_timestamp");
+    assert.equal(rStale.routeLockState, "ON_PATH_LOCKED");
+    assert.equal(rStale.lockedProgressS, lockedS);
+
+    // Out-of-order / duplicate timestamp (<= lastAcceptedTimestamp) -> rejected
+    const rOutOfOrder = filter.process(
+      { lat: offsetLatLng(35, 0)[0], lng: offsetLatLng(35, 0)[1], accuracy: 8, timestamp: r0.timestamp - 100 },
+      { activeRoutePath: L_ROUTE, isNavigating: true, nowMs: wallNow }
+    );
+    assert.equal(rOutOfOrder.accepted, false);
+    assert.equal(rOutOfOrder.reason, "stale_timestamp");
+    assert.equal(rOutOfOrder.lockedProgressS, lockedS);
+
+    // Mock GPS mode is NEVER blocked by stale timestamps
+    const rMock = filter.process(
+      { lat: pStale[0], lng: pStale[1], accuracy: 5, timestamp: wallNow - 60_000 },
+      { activeRoutePath: L_ROUTE, isNavigating: true, isMockGps: true, nowMs: wallNow }
+    );
+    assert.equal(rMock.accepted, true);
+    assert.equal(rMock.reason, "mock_bypass");
+  });
+
+  it("enforces accuracy-scaled OFF_PATH reroute thresholds (<=15m: 14m, 15-25m: max(18,0.85*acc), >25m: suppressed)", () => {
+    assert.equal(getOffPathRerouteThresholdM(10), 14);
+    assert.equal(getOffPathRerouteThresholdM(15), 14);
+    assert.equal(getOffPathRerouteThresholdM(20), 18); // max(18, 17) = 18
+    assert.ok(Math.abs(getOffPathRerouteThresholdM(24) - 20.4) < 1e-6);
+    assert.equal(getOffPathRerouteThresholdM(26), Infinity);
+    assert.equal(REROUTE_MAX_ACCURACY_M, 25);
+
+    // 1. Accuracy 28m (> 25m) while genuinely OFF_PATH 24m away -> MUST NOT trigger Auto-Reroute
+    const fSuppressed = createHospitalGpsFilter();
+    let t = 1_700_004_000_000;
+    const pStartOff = offsetLatLng(20, 24);
+    fSuppressed.process(
+      { lat: pStartOff[0], lng: pStartOff[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    for (let i = 0; i < 5; i++) {
+      t += 1500;
+      const r = fSuppressed.process(
+        { lat: pStartOff[0], lng: pStartOff[1], accuracy: 28, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      );
+      assert.equal(r.shouldReroute, false, `accuracy=28m (>25m) must suppress auto-reroute (#${i + 1})`);
+    }
+
+    // 2. Accuracy 24m (threshold = 20.4m): 17m off-path -> MUST NOT reroute; 22m off-path sustained >= 4.5s -> triggers reroute
+    const fModerate = createHospitalGpsFilter();
+    let tM = 1_700_004_100_000;
+    const p17 = offsetLatLng(20, 17);
+    fModerate.process(
+      { lat: p17[0], lng: p17[1], accuracy: 8, timestamp: tM },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    for (let i = 0; i < 4; i++) {
+      tM += 1600;
+      const r = fModerate.process(
+        { lat: p17[0], lng: p17[1], accuracy: 24, timestamp: tM },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      );
+      assert.equal(r.shouldReroute, false, "17m off-path at 24m accuracy (< 20.4m threshold) must NOT reroute");
+    }
+
+    const p23 = offsetLatLng(20, 23);
+    let triggered = false;
+    for (let i = 0; i < 5; i++) {
+      tM += 1600;
+      const r = fModerate.process(
+        { lat: p23[0], lng: p23[1], accuracy: 24, timestamp: tM },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      );
+      if (r.shouldReroute) triggered = true;
+    }
+    assert.equal(triggered, true, "23m off-path at 24m accuracy (> 20.4m threshold) sustained >= 4.5s must reroute");
+  });
+
+  it("restricts PDR budget reset to accuracy <= 20m (proportional decay 20-30m, no reset > 30m) and adapts 2D EMA + anti-teleport", () => {
+    const filter = createHospitalGpsFilter();
+    let t = 1_700_005_000_000;
+    const p10 = offsetLatLng(10, 0);
+    filter.process(
+      { lat: p10[0], lng: p10[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+
+    // Advance 6 PDR steps (~3.9m unverified)
+    for (let i = 0; i < 6; i++) {
+      t += 550;
+      filter.applyPdrStep(0.65, t);
+    }
+    const beforeNoisy = filter.getPdrDiagnostics().unverifiedAdvanceM;
+    assert.ok(beforeNoisy > 3.5);
+
+    // Noisy 35m fix -> MUST NOT reset unverified PDR advance
+    t += 1500;
+    filter.process(
+      { lat: offsetLatLng(14, 0)[0], lng: offsetLatLng(14, 0)[1], accuracy: 35, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(
+      filter.getPdrDiagnostics().unverifiedAdvanceM,
+      beforeNoisy,
+      "35m fix must NOT reset PDR unverified budget"
+    );
+
+    // Moderate 25m fix -> proportional partial decay (not zeroed)
+    t += 1500;
+    filter.process(
+      { lat: offsetLatLng(18, 0)[0], lng: offsetLatLng(18, 0)[1], accuracy: 25, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    const afterDecay = filter.getPdrDiagnostics().unverifiedAdvanceM;
+    assert.ok(
+      afterDecay > 0 && afterDecay < beforeNoisy,
+      `Expected proportional decay at 25m accuracy, got ${afterDecay} (was ${beforeNoisy})`
+    );
+
+    // Trusted 18m fix (<= 20m) -> full reset to 0
+    t += 1500;
+    filter.process(
+      { lat: offsetLatLng(22, 0)[0], lng: offsetLatLng(22, 0)[1], accuracy: 18, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(filter.getPdrDiagnostics().unverifiedAdvanceM, 0);
+
+    // Anti-teleport: 32m jump in 2s (16 m/s > 4.5 m/s) at good accuracy 10m -> rejected as teleport
+    const fTp = createHospitalGpsFilter();
+    let tTp = 1_700_005_100_000;
+    const pOrigin = offsetLatLng(0, 0);
+    fTp.process({ lat: pOrigin[0], lng: pOrigin[1], accuracy: 10, timestamp: tTp });
+    tTp += 2000;
+    const pJump32 = offsetLatLng(32, 0);
+    const rTp = fTp.process({ lat: pJump32[0], lng: pJump32[1], accuracy: 10, timestamp: tTp });
+    assert.equal(rTp.reason, "anti_teleport_ignored");
+
+    // Re-acquisition jitter under max(10, acc * 0.9): 30m jump at 35m accuracy (31.5m allowance) -> NOT falsely rejected
+    tTp += 2000;
+    const pReacq = offsetLatLng(30, 0);
+    const rReacq = fTp.process({ lat: pReacq[0], lng: pReacq[1], accuracy: 35, timestamp: tTp });
+    assert.equal(rReacq.reason, "accepted");
+  });
+
+  it("unifies turn angle classification (28-155 deg left/right, >155 deg U-turn) and gates iOS webkitCompassAccuracy", () => {
+    assert.equal(classifyTurnAngle(0, 20), "straight");
+    assert.equal(classifyTurnAngle(0, 28), "right");
+    assert.equal(classifyTurnAngle(0, 90), "right");
+    assert.equal(classifyTurnAngle(0, 155), "right");
+    assert.equal(classifyTurnAngle(0, 156), "uturn");
+    assert.equal(classifyTurnAngle(0, 180), "uturn");
+    assert.equal(classifyTurnAngle(0, 204), "uturn"); // -156 deg
+    assert.equal(classifyTurnAngle(0, 205), "left");  // -155 deg
+    assert.equal(classifyTurnAngle(0, 332), "left");  // -28 deg
+    assert.equal(classifyTurnAngle(0, 340), "straight");
+
+    // Verify buildActiveNavigationSteps produces a Thai/English U-turn step on a 180 deg hairpin
+    const hairpin: [number, number][] = [
+      offsetLatLng(0, 0),
+      offsetLatLng(40, 0),
+      offsetLatLng(10, 0),
+    ];
+    const thSteps = buildActiveNavigationSteps(buildMockRouteResponse(hairpin), "th");
+    assert.ok(thSteps.some((s) => s.direction === "uturn" && s.title === "กลับหลังหัน"));
+    const enSteps = buildActiveNavigationSteps(buildMockRouteResponse(hairpin), "en");
+    assert.ok(enSteps.some((s) => s.direction === "uturn" && s.title === "Make a U-turn"));
+
+    // iOS webkitCompassAccuracy gate: reject < 0 or > 35, accept 0..35
+    const makeWebkitEvent = (heading: number, accuracy?: number) =>
+      ({
+        webkitCompassHeading: heading,
+        webkitCompassAccuracy: accuracy,
+        alpha: null,
+        absolute: false,
+      }) as unknown as DeviceOrientationEvent;
+
+    assert.equal(extractCompassHeadingFromOrientation(makeWebkitEvent(90, -1)), null);
+    assert.equal(extractCompassHeadingFromOrientation(makeWebkitEvent(90, 42)), null);
+    const valid = extractCompassHeadingFromOrientation(makeWebkitEvent(120, 15));
+    assert.ok(valid !== null && valid.source === "webkit" && valid.headingDeg === 120);
+  });
+
+  it("prevents parallel-corridor / U-turn multipath jumps via continuity projection and biases seedNavigationStart near s ≈ 0", () => {
+    // Parallel U-shaped corridor around an 8-floor building (12m apart):
+    // Leg 0: (0,0) -> (60m N, 0) [s = 0..60m, Northbound]
+    // Leg 1: (60m N, 0) -> (60m N, 12m E) [s = 60..72m]
+    // Leg 2: (60m N, 12m E) -> (0, 12m E) [s = 72..132m, Southbound]
+    const uCorridor: [number, number][] = [
+      offsetLatLng(0, 0),
+      offsetLatLng(60, 0),
+      offsetLatLng(60, 12),
+      offsetLatLng(0, 12),
+    ];
+
+    // 1. seedNavigationStart at (2m N, 5m E) — closer to start leg (5m) than end leg (7m),
+    //    and even at (2m N, 7m E) closer to destination leg (5m vs 7m) should still lock near s ≈ 0!
+    const fSeed = createHospitalGpsFilter();
+    const seeded = fSeed.seedNavigationStart(offsetLatLng(2, 7), 12, uCorridor, 1_700_006_000_000);
+    assert.equal(seeded.routeLockState, "ON_PATH_LOCKED");
+    assert.ok(
+      seeded.lockedProgressS !== null && seeded.lockedProgressS < 10,
+      `seedNavigationStart on U-corridor must lock near s ≈ 0, got s=${seeded.lockedProgressS}`
+    );
+
+    // 2. While walking Northbound at s = 20m, a multipath spike lands right on the opposite leg (20m N, 11m E, only 1m from Leg 2 at s=112m!)
+    const fCont = createHospitalGpsFilter();
+    let t = 1_700_006_100_000;
+    const r0 = fCont.process(
+      { lat: offsetLatLng(20, 0)[0], lng: offsetLatLng(20, 0)[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: uCorridor, isNavigating: true, compassHeadingDeg: 0 }
+    );
+    assert.equal(r0.routeLockState, "ON_PATH_LOCKED");
+    assert.ok(r0.lockedProgressS !== null && Math.abs(r0.lockedProgressS - 20) < 0.5);
+
+    // Continuity projection must stay on Leg 0 (s ≈ 20m) and report TRUE perpendicular distance (~11m), NOT penalized score!
+    const contProj = projectPointOntoPolylineWithContinuity(
+      offsetLatLng(20, 11),
+      uCorridor,
+      undefined,
+      { hintS: 20, searchWindowBackM: 18, searchWindowForwardM: 25, headingDeg: 0 }
+    );
+    assert.ok(contProj.alongDistanceMeters < 45, `Must stay on Leg 0, got s=${contProj.alongDistanceMeters}`);
+    assert.ok(
+      Math.abs(contProj.distanceFromRouteMeters - 11) < 0.5,
+      `Must return true cross-track distance ~11m (not penalized score), got ${contProj.distanceFromRouteMeters}`
+    );
+
+    // Process the multipath spike through gpsFilter -> s must NOT jump toward s=112m
+    t += 1500;
+    const rSpike = fCont.process(
+      { lat: offsetLatLng(20, 11)[0], lng: offsetLatLng(20, 11)[1], accuracy: 22, timestamp: t },
+      { activeRoutePath: uCorridor, isNavigating: true, compassHeadingDeg: 0 }
+    );
+    assert.equal(rSpike.routeLockState, "ON_PATH_LOCKED");
+    assert.ok(
+      rSpike.lockedProgressS !== null && rSpike.lockedProgressS < 25,
+      `Multipath spike on parallel leg must NOT jump s to opposite leg (got s=${rSpike.lockedProgressS})`
+    );
+  });
+
+  it("releases QR anchor via releaseQrAnchorWithBlend without resetting ON_PATH_LOCKED or accumulated PDR progress", () => {
+    const filter = createHospitalGpsFilter();
+    let t = 1_700_007_000_000;
+
+    // Seed at QR starting point (s = 0m)
+    filter.reset(L_ROUTE[0]);
+    const seeded = filter.seedNavigationStart(L_ROUTE[0], 5, L_ROUTE, t);
+    assert.equal(seeded.routeLockState, "ON_PATH_LOCKED");
+    assert.equal(seeded.lockedProgressS, 0);
+
+    // Patient walks 10 steps (~6.5m) with PDR while QR anchor is still holding
+    for (let i = 0; i < 10; i++) {
+      t += 550;
+      filter.applyPdrStep(0.65, t, 0);
+    }
+
+    // Now live GPS arrives 14m north (accuracy 12m) -> releaseQrAnchorWithBlend must preserve ON_PATH_LOCKED & s >= 6.5m
+    t += 1000;
+    const pLive = offsetLatLng(14, 2);
+    const res = filter.releaseQrAnchorWithBlend(
+      { lat: pLive[0], lng: pLive[1], accuracy: 12, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, nowMs: t }
+    );
+    assert.equal(res.accepted, true);
+    assert.equal(res.routeLockState, "ON_PATH_LOCKED");
+    assert.equal(res.isSnappedToRoute, true);
+    assert.ok(
+      res.lockedProgressS !== null && res.lockedProgressS >= 6.4 && res.lockedProgressS <= 14.5,
+      `Soft-handoff must preserve PDR progress (~6.5m) and blend smoothly forward, got s=${res.lockedProgressS}`
+    );
+  });
+
+  it("suppresses noisy off-route unlock and Auto-Reroute inside covered/indoor-passthrough route intervals", () => {
+    const filter = createHospitalGpsFilter();
+    const intervals = [
+      { startS: 10, endS: 50, isCovered: true, isIndoorPassthrough: true },
+    ];
+    let t = 1_700_008_000_000;
+
+    // Lock inside the indoor passthrough interval at s = 20m
+    const r0 = filter.process(
+      { lat: offsetLatLng(20, 0)[0], lng: offsetLatLng(20, 0)[1], accuracy: 10, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true, routeIntervals: intervals }
+    );
+    assert.equal(r0.routeLockState, "ON_PATH_LOCKED");
+
+    // 5 consecutive 22m sideways GPS reflections (accuracy 14m) while inside indoor passthrough -> MUST stay locked & NOT reroute
+    const pReflected = offsetLatLng(24, 22);
+    for (let i = 0; i < 5; i++) {
+      t += 1500;
+      const r = filter.process(
+        { lat: pReflected[0], lng: pReflected[1], accuracy: 14, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true, routeIntervals: intervals }
+      );
+      assert.equal(r.routeLockState, "ON_PATH_LOCKED", `Indoor passthrough fix #${i + 1} must stay locked`);
+      assert.equal(r.shouldReroute, false, `Indoor passthrough fix #${i + 1} must suppress reroute`);
+    }
+  });
+
+  it("computes Android 3D tilt-compensated compass accurately at 45-60 deg pitch, avoids 180 deg flip at beta = -20 deg, guards gimbal lock, and leaves iOS webkit untouched", () => {
+    // 1. Android upright 60 deg pitch, facing East (alpha = 270, gamma = 0) -> 90 deg
+    const east60 = computeAndroidTiltCompensatedHeading(270, 60, 0, 0);
+    assert.ok(east60 !== null && Math.abs(east60 - 90) < 0.5, `Expected ~90 deg, got ${east60}`);
+
+    // 2. Android upright 45 deg pitch, facing South (alpha = 180, gamma = 0) -> 180 deg
+    const south45 = computeAndroidTiltCompensatedHeading(180, 45, 0, 0);
+    assert.ok(south45 !== null && Math.abs(south45 - 180) < 0.5, `Expected ~180 deg, got ${south45}`);
+
+    // 3. Tilting top of phone slightly downward (beta = -20 deg, gamma = 0, facing East alpha = 270) -> MUST stay ~90 deg (NOT flip 180 deg to 270!)
+    const downNeg20 = computeAndroidTiltCompensatedHeading(270, -20, 0, 0);
+    assert.ok(
+      downNeg20 !== null && Math.abs(downNeg20 - 90) < 0.5,
+      `beta = -20 deg must NOT flip 180 deg; expected ~90 deg, got ${downNeg20}`
+    );
+
+    // 4. Gimbal lock guard: |beta| >= 85 deg -> returns null so caller holds last valid heading
+    assert.equal(computeAndroidTiltCompensatedHeading(270, 86, 5, 0), null);
+    assert.equal(computeAndroidTiltCompensatedHeading(270, -88, 0, 0), null);
+
+    // 5. iOS webkitCompassHeading is NOT altered by 3D matrix even when beta = 88 deg
+    const iosEv = {
+      webkitCompassHeading: 135,
+      webkitCompassAccuracy: 12,
+      alpha: 10,
+      beta: 88,
+      gamma: 40,
+      absolute: false,
+    } as unknown as DeviceOrientationEvent;
+    const iosExtracted = extractCompassHeadingFromOrientation(iosEv, false);
+    assert.ok(iosExtracted !== null && iosExtracted.source === "webkit" && iosExtracted.headingDeg === 135);
+  });
+
+  it("accumulates closely spaced sub-turns within 8m into a single turn maneuver", () => {
+    // 3 consecutive 20 deg right bends spaced 3m apart (total 60 deg right turn within 6m <= 8m)
+    const stepFrom = (origin: [number, number], bearingDeg: number, distM: number): [number, number] => {
+      const rad = (bearingDeg * Math.PI) / 180;
+      const dNorth = distM * Math.cos(rad);
+      const dEast = distM * Math.sin(rad);
+      const mPerDegLat = 111320;
+      const mPerDegLng = 111320 * Math.cos((origin[0] * Math.PI) / 180);
+      return [origin[0] + dNorth / mPerDegLat, origin[1] + dEast / mPerDegLng];
+    };
+
+    const p0 = ORIGIN;
+    const p1 = stepFrom(p0, 0, 20);  // 20m North (0 deg)
+    const p2 = stepFrom(p1, 20, 3);  // +20 deg (3m)
+    const p3 = stepFrom(p2, 40, 3);  // +20 deg (3m -> cumulative 40 deg >= 28 deg!)
+    const p4 = stepFrom(p3, 60, 20); // +20 deg (20m straight along 60 deg)
+
+    const steps = buildActiveNavigationSteps(buildMockRouteResponse([p0, p1, p2, p3, p4]), "th");
+    const rightTurns = steps.filter((s) => s.direction === "right");
+    assert.equal(
+      rightTurns.length,
+      1,
+      `Expected 3 consecutive 20 deg sub-turns within 8m to group into 1 right turn, got ${rightTurns.length}`
+    );
   });
 });

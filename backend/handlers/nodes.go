@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -216,10 +217,18 @@ func GetPublicNodeByID(c *gin.Context) {
 	}
 
 	var node models.MapNode
-	if err := config.DB.Preload("Departments", func(db *gorm.DB) *gorm.DB {
+	err = config.DB.Preload("Departments", func(db *gorm.DB) *gorm.DB {
 		return db.Order("floor ASC, name ASC, id ASC")
-	}).Where("id = ? AND version_id = ?", uint(id), versionID).First(&node).Error; err != nil {
-		if err == gorm.ErrRecordNotFound {
+	}).Where("id = ? AND version_id = ?", uint(id), versionID).First(&node).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		if resolvedID, ok := ResolveNodeAliasForLiveVersion(config.DB, uint(id), versionID); ok {
+			err = config.DB.Preload("Departments", func(db *gorm.DB) *gorm.DB {
+				return db.Order("floor ASC, name ASC, id ASC")
+			}).Where("id = ? AND version_id = ?", resolvedID, versionID).First(&node).Error
+		}
+	}
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบจุดพิกัดที่ระบุในระบบ"})
 			return
 		}
@@ -379,13 +388,21 @@ func CreateNode(c *gin.Context) {
 
 	// When a new building is created in the LIVE version (e.g. from /admin directory),
 	// immediately mirror it into existing DRAFT versions that don't yet have it.
+	mirroredToDrafts := false
 	if created.IsBuilding {
 		if isLive, liveErr := isMapVersionLive(versionID); liveErr == nil && isLive {
 			if mirrorErr := syncNewLiveBuildingToDrafts(config.DB, created); mirrorErr != nil {
 				// Non-fatal: admin can still trigger manual sync in /admin/map
 				fmt.Printf("[Nodes] Warning: failed to mirror new LIVE building #%d to drafts: %v\n", created.ID, mirrorErr)
+			} else {
+				mirroredToDrafts = true
 			}
 		}
+	}
+	if mirroredToDrafts {
+		InvalidateAllRouteGraphCache()
+	} else {
+		InvalidateRouteGraphCache(created.VersionID)
 	}
 
 	actionLabel := "อัปเดตแผนที่ 3D"
@@ -402,17 +419,19 @@ func CreateNode(c *gin.Context) {
 	if title == "" {
 		title = fmt.Sprintf("จุดพิกัด #%d", created.ID)
 	}
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "node_create",
-		ActionLabel: actionLabel,
-		EntityType:  "node",
-		EntityID:    created.ID,
-		BadgeText:   badge,
-		TargetTitle: title,
-		Summary:     fmt.Sprintf("เพิ่ม%s \"%s\" ลงในระบบ", map[bool]string{true: "อาคาร", false: "จุดเชื่อมต่อแผนที่"}[created.IsBuilding], title),
-		Before:      nil,
-		After:       created,
-	})
+	if shouldAuditVersion(created.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "node_create",
+			ActionLabel: actionLabel,
+			EntityType:  "node",
+			EntityID:    created.ID,
+			BadgeText:   badge,
+			TargetTitle: title,
+			Summary:     fmt.Sprintf("เพิ่ม%s \"%s\" ลงในระบบ", map[bool]string{true: "อาคาร", false: "จุดเชื่อมต่อแผนที่"}[created.IsBuilding], title),
+			Before:      nil,
+			After:       created,
+		})
+	}
 
 	c.JSON(http.StatusCreated, created)
 }
@@ -639,6 +658,8 @@ func UpdateNode(c *gin.Context) {
 		return
 	}
 
+	InvalidateRouteGraphCache(updated.VersionID)
+
 	// Clean up any replaced/removed building images no longer referenced anywhere in DB
 	var removedImageCandidates []string
 	nextImageSet := make(map[string]struct{}, len(nextImages)+1)
@@ -707,17 +728,19 @@ func UpdateNode(c *gin.Context) {
 		}
 	}
 
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  actionType,
-		ActionLabel: actionLabel,
-		EntityType:  "node",
-		EntityID:    updated.ID,
-		BadgeText:   badge,
-		TargetTitle: title,
-		Summary:     strings.Join(changes, " • "),
-		Before:      before,
-		After:       updated,
-	})
+	if shouldAuditVersion(updated.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  actionType,
+			ActionLabel: actionLabel,
+			EntityType:  "node",
+			EntityID:    updated.ID,
+			BadgeText:   badge,
+			TargetTitle: title,
+			Summary:     strings.Join(changes, " • "),
+			Before:      before,
+			After:       updated,
+		})
+	}
 
 	c.JSON(http.StatusOK, updated)
 }
@@ -792,6 +815,8 @@ func ToggleNodeActive(c *gin.Context) {
 		return
 	}
 
+	InvalidateRouteGraphCache(updated.VersionID)
+
 	nodeLabel := strings.TrimSpace(updated.Name)
 	if nodeLabel == "" {
 		nodeLabel = fmt.Sprintf("จุด #%d", updated.ID)
@@ -802,17 +827,19 @@ func ToggleNodeActive(c *gin.Context) {
 		actionLabel = "ปิดใช้งานอาคารชั่วคราว"
 		summary = fmt.Sprintf("ปิดใช้งานอาคาร \"%s\" ชั่วคราว", nodeLabel)
 	}
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "status_change",
-		ActionLabel: actionLabel,
-		EntityType:  "node",
-		EntityID:    updated.ID,
-		BadgeText:   updated.BadgeLabel,
-		TargetTitle: nodeLabel,
-		Summary:     summary,
-		Before:      before,
-		After:       updated,
-	})
+	if shouldAuditVersion(updated.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "status_change",
+			ActionLabel: actionLabel,
+			EntityType:  "node",
+			EntityID:    updated.ID,
+			BadgeText:   updated.BadgeLabel,
+			TargetTitle: nodeLabel,
+			Summary:     summary,
+			Before:      before,
+			After:       updated,
+		})
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"node":                 updated,
@@ -944,23 +971,26 @@ func DeleteNode(c *gin.Context) {
 		return
 	}
 
+	InvalidateRouteGraphCache(before.VersionID)
 	cleanupNodePostDelete(before)
 
 	title := before.Name
 	if title == "" {
 		title = fmt.Sprintf("จุดพิกัด #%d", before.ID)
 	}
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "node_delete",
-		ActionLabel: map[bool]string{true: "ลบข้อมูลตึก", false: "อัปเดตแผนที่ 3D"}[before.IsBuilding],
-		EntityType:  "node",
-		EntityID:    before.ID,
-		BadgeText:   before.BadgeLabel,
-		TargetTitle: title,
-		Summary:     fmt.Sprintf("ลบ \"%s\" ออกจากแผนที่", title),
-		Before:      before,
-		After:       nil,
-	})
+	if shouldAuditVersion(before.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "node_delete",
+			ActionLabel: map[bool]string{true: "ลบข้อมูลตึก", false: "อัปเดตแผนที่ 3D"}[before.IsBuilding],
+			EntityType:  "node",
+			EntityID:    before.ID,
+			BadgeText:   before.BadgeLabel,
+			TargetTitle: title,
+			Summary:     fmt.Sprintf("ลบ \"%s\" ออกจากแผนที่", title),
+			Before:      before,
+			After:       nil,
+		})
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "Node deleted successfully",

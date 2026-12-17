@@ -48,11 +48,15 @@ export default function ArrivalModal({
       role="dialog"
       aria-modal="true"
       aria-labelledby="arrival-modal-title"
+      onClick={onClose}
       className="fixed inset-0 z-[1200] bg-slate-900/55 backdrop-blur-xs flex items-end sm:items-center justify-center p-3 sm:p-4"
     >
-      <div className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full max-h-[90dvh] overflow-y-auto">
-        {/* Top Celebration Header (Clean Medical Emerald) */}
-        <div className="relative bg-gradient-to-br from-[#0F766E] to-[#047857] text-white px-5 pt-6 pb-5 rounded-t-3xl">
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="bg-white rounded-3xl border border-slate-200 shadow-2xl max-w-md w-full max-h-[85dvh] flex flex-col overflow-hidden"
+      >
+        {/* Sticky Celebration Header (Clean Medical Emerald) */}
+        <div className="shrink-0 relative bg-gradient-to-br from-[#0F766E] to-[#047857] text-white px-5 pt-5 pb-4 rounded-t-3xl">
           <button
             type="button"
             onClick={onClose}
@@ -63,8 +67,8 @@ export default function ArrivalModal({
           </button>
 
           <div className="flex items-center gap-3.5 pr-10">
-            <div className="w-13 h-13 rounded-2xl bg-white text-[#047857] flex items-center justify-center shrink-0 shadow-md">
-              <CheckCircle2 className="w-8 h-8" strokeWidth={2.4} />
+            <div className="w-12 h-12 rounded-2xl bg-white text-[#047857] flex items-center justify-center shrink-0 shadow-md">
+              <CheckCircle2 className="w-7 h-7" strokeWidth={2.4} />
             </div>
             <div className="min-w-0">
               <span className="inline-flex items-center gap-1 text-xs font-semibold text-teal-100">
@@ -83,7 +87,8 @@ export default function ArrivalModal({
           </div>
         </div>
 
-        <div className="p-5 space-y-4">
+        {/* Scrollable Middle Body (Building Photos & Indoor Wayfinding Guide) */}
+        <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-4">
           {/* Building Name & Type Badge */}
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
@@ -209,13 +214,15 @@ export default function ArrivalModal({
                   )}
             </p>
           </div>
+        </div>
 
-          {/* Touch-friendly Actions */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+        {/* Sticky Bottom Footer (Always Visible on Mobile Without Scrolling) */}
+        <div className="shrink-0 border-t border-slate-100 bg-white/98 px-5 py-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))]">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             <button
               type="button"
               onClick={onClose}
-              className="min-h-[48px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer"
+              className="min-h-[48px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] active:scale-[0.99] text-white text-sm font-bold flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer"
             >
               <CheckCircle2 className="w-4 h-4 shrink-0" />
               <span>{t("รับทราบ", "Got it")}</span>

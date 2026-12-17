@@ -332,8 +332,10 @@ export interface UploadResponse {
   filename: string;
 }
 
+export const API_BASE_URL = "";
+
 export const api = axios.create({
-  baseURL: "",
+  baseURL: API_BASE_URL,
   timeout: 15000,
   withCredentials: true,
   headers: {

@@ -1006,6 +1006,8 @@ func RestoreBackup(c *gin.Context) {
 		return
 	}
 
+	InvalidateAllRouteGraphCache()
+
 	// Restore 3D overrides files safely after DB transaction commits (map3d reads directly from disk under map3DMu)
 	if parsed.HasMap3DOverrides || parsed.HasMap3DVersions {
 		map3DMu.Lock()

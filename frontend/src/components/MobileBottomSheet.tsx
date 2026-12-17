@@ -272,6 +272,7 @@ export default function MobileBottomSheet({
 
   return (
     <div
+      data-mobile-bottom-sheet="true"
       style={{
         height: `${fullHeightPx}px`,
         maxHeight: `calc(100dvh - ${topClearancePx}px)`,

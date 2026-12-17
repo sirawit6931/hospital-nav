@@ -33,11 +33,13 @@ function isMap3DAction(item: AuditLog): boolean {
   return (
     t.startsWith("edge_") ||
     t.startsWith("map_") ||
+    t.startsWith("version_") ||
     t.includes("3d") ||
     t.includes("walkway") ||
     e === "edge" ||
     e === "map_edge" ||
-    e === "map_3d"
+    e === "map_3d" ||
+    e === "map_version"
   );
 }
 

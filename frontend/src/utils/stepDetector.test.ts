@@ -343,4 +343,95 @@ describe("Progressive-Enhancement Step-Detection PDR Engine", () => {
     assert.ok(stepResume.lockedProgressS > sAfterMis1);
     assert.equal(filter.getPdrDiagnostics().gatedByHeading, false);
   });
+
+  it("automatically falls back to accelerationIncludingGravity when ev.acceleration reports consecutive (0, 0, 0) vectors", () => {
+    const steps: number[] = [];
+    const engine = createStepDetectionEngine({
+      onStep: (ev) => steps.push(ev.timestampMs),
+    });
+
+    // Simulate a no-gyro Android phone reporting finite (0, 0, 0) in ev.acceleration
+    // while real footsteps appear in ev.accelerationIncludingGravity (gz = 9.81 + pulse)
+    const stepCenters = [600, 1150, 1700, 2250, 2800];
+    for (let t = 0; t <= 3200; t += 20) {
+      let dynZ = 0;
+      for (const c of stepCenters) {
+        dynZ += pulseAt(t, c, 3.0);
+      }
+      engine.processSample({
+        ax: 0,
+        ay: 0,
+        az: 0,
+        gx: 0.05,
+        gy: -0.1,
+        gz: 9.81 + dynZ,
+        timestampMs: t,
+      });
+    }
+
+    assert.equal(
+      steps.length,
+      4,
+      `Expected 4 steps after automatic fallback from all-zero linear acceleration, got ${steps.length}`
+    );
+    assert.equal(engine.getSnapshot().isWalking, true);
+  });
+
+  it("detects gentle chest-held vertical walking (~1.05 m/s^2 at 60 deg phone pitch) while rejecting strong lateral hand shake", () => {
+    const verticalSteps: number[] = [];
+    const engine = createStepDetectionEngine({
+      onStep: (ev) => verticalSteps.push(ev.timestampMs),
+    });
+
+    // Phone held tilted at 60 deg pitch in front of chest:
+    // Gravity unit vector in device frame: ĝ = (0, sin(60°)=0.866, cos(60°)=0.5), |g| = 9.81
+    const gHatY = Math.sin((60 * Math.PI) / 180);
+    const gHatZ = Math.cos((60 * Math.PI) / 180);
+    const gxBase = 0;
+    const gyBase = 9.81 * gHatY;
+    const gzBase = 9.81 * gHatZ;
+
+    // 1. First 2 seconds: strong 2.5 m/s^2 LATERAL hand-shake along device X axis (perpendicular to ĝ) -> MUST emit 0 steps!
+    for (let t = 0; t <= 2000; t += 20) {
+      const lateralShake = 2.5 * Math.sin((t / 1000) * 2 * Math.PI * 1.8);
+      engine.processSample({
+        ax: lateralShake,
+        ay: 0,
+        az: 0,
+        gx: gxBase,
+        gy: gyBase,
+        gz: gzBase,
+        timestampMs: t,
+      });
+    }
+    assert.equal(
+      verticalSteps.length,
+      0,
+      `Lateral shake perpendicular to gravity must emit 0 steps, got ${verticalSteps.length}`
+    );
+
+    // 2. Next 3.2 seconds: gentle chest-held walking along vertical ĝ (heel-strike peak ~1.05 m/s^2 filtered + flight trough -0.35 m/s^2)
+    const stepCenters = [2600, 3150, 3700, 4250, 4800];
+    for (let t = 2020; t <= 5200; t += 20) {
+      let vertAcc = 0;
+      for (const c of stepCenters) {
+        vertAcc += pulseAt(t, c, 1.45, 160) - pulseAt(t, c + 220, 0.4, 180);
+      }
+      engine.processSample({
+        ax: 0,
+        ay: vertAcc * gHatY,
+        az: vertAcc * gHatZ,
+        gx: gxBase,
+        gy: gyBase,
+        gz: gzBase,
+        timestampMs: t,
+      });
+    }
+
+    assert.ok(
+      verticalSteps.length >= 4,
+      `Expected >= 4 confirmed chest-held vertical steps, got ${verticalSteps.length}`
+    );
+    assert.equal(engine.getSnapshot().isWalking, true);
+  });
 });

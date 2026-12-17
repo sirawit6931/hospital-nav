@@ -113,6 +113,7 @@ type MapNode struct {
 	NodeType       string       `gorm:"column:node_type;type:varchar(40);not null;default:'junction'" json:"node_type"`
 	Floor          string       `gorm:"column:floor;type:varchar(40);not null;default:''" json:"floor"`
 	BuildingNodeID *uint        `gorm:"column:building_node_id;index" json:"building_node_id"`
+	SourceNodeID   *uint        `gorm:"column:source_node_id;index" json:"source_node_id,omitempty"`
 	BadgeLabel     string       `gorm:"column:badge_label;type:varchar(50);not null;default:''" json:"badge_label"`
 	FloorRange     string       `gorm:"column:floor_range;type:varchar(50);not null;default:''" json:"floor_range"`
 	ServiceStatus  string       `gorm:"column:service_status;type:varchar(120);not null;default:'open'" json:"service_status"`
@@ -131,6 +132,19 @@ type MapNode struct {
 
 func (MapNode) TableName() string {
 	return "map_nodes"
+}
+
+// NodeIDAlias maps historical/old map_nodes.id values to the current LIVE map_nodes.id
+// so printed QR codes (e.g. ?start_node_id=<old_id>) continue resolving after version publishes.
+// Intentionally has no FK ON DELETE CASCADE on old_node_id so aliases survive deleting old drafts.
+type NodeIDAlias struct {
+	OldNodeID     uint      `gorm:"primaryKey;column:old_node_id" json:"old_node_id"`
+	CurrentNodeID uint      `gorm:"column:current_node_id;not null;index" json:"current_node_id"`
+	UpdatedAt     time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+}
+
+func (NodeIDAlias) TableName() string {
+	return "node_id_aliases"
 }
 
 // MapEdge represents a path segment connecting two nodes in the `map_edges` table.
@@ -289,4 +303,23 @@ type MapLegendItem struct {
 
 func (MapLegendItem) TableName() string {
 	return "map_legend_items"
+}
+
+// AnalyticsEvent stores anonymous, PDPA-safe usage events in the `analytics_events` table.
+// Never stores IP addresses, personal identifiers, or user GPS coordinates.
+type AnalyticsEvent struct {
+	ID             uint      `gorm:"primaryKey;column:id" json:"id"`
+	EventType      string    `gorm:"column:event_type;type:varchar(32);not null;index;index:idx_analytics_events_created_type,priority:2" json:"event_type"`
+	SessionID      string    `gorm:"column:session_id;type:varchar(64);not null;default:'';index" json:"session_id"`
+	TargetNodeID   *uint     `gorm:"column:target_node_id" json:"target_node_id,omitempty"`
+	OriginNodeID   *uint     `gorm:"column:origin_node_id" json:"origin_node_id,omitempty"`
+	SearchQuery    string    `gorm:"column:search_query;type:varchar(120);not null;default:''" json:"search_query,omitempty"`
+	DeviceOS       string    `gorm:"column:device_os;type:varchar(24);not null;default:'other'" json:"device_os"`
+	BrowserContext string    `gorm:"column:browser_context;type:varchar(24);not null;default:'other'" json:"browser_context"`
+	MapViewMode    string    `gorm:"column:map_view_mode;type:varchar(24);not null;default:''" json:"map_view_mode,omitempty"`
+	CreatedAt      time.Time `gorm:"column:created_at;autoCreateTime;index;index:idx_analytics_events_created_type,priority:1" json:"created_at"`
+}
+
+func (AnalyticsEvent) TableName() string {
+	return "analytics_events"
 }

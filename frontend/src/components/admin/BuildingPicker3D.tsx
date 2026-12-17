@@ -3,6 +3,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
+  AlertTriangle,
   Box,
   Building2,
   Check,
@@ -13,6 +14,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Unlink,
   X,
 } from "lucide-react";
 import {
@@ -115,11 +117,26 @@ export default function BuildingPicker3D({
     });
   }, [buildings, search, placed3DNodeIds, categoryById]);
 
+  const duplicateNameBuilding = useMemo(() => {
+    const trimmed = newName.trim().toLowerCase();
+    if (!trimmed) return null;
+    return (
+      buildings.find((b) => b.name.trim().toLowerCase() === trimmed) ?? null
+    );
+  }, [buildings, newName]);
+
   const handleCreateQuickBuilding = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) {
       showToast("error", "กรุณากรอกชื่ออาคาร");
+      return;
+    }
+    if (duplicateNameBuilding) {
+      showToast(
+        "error",
+        `มีอาคารชื่อ "${duplicateNameBuilding.name}" (#${duplicateNameBuilding.id}) อยู่ในเวอร์ชันนี้แล้ว กรุณาผูกกับอาคารเดิมแทน`
+      );
       return;
     }
     setIsCreating(true);
@@ -177,7 +194,11 @@ export default function BuildingPicker3D({
       <div className="flex items-center justify-between gap-2">
         <label className="flex items-center gap-1 text-[11px] font-bold text-slate-700">
           <Link2 className="w-3.5 h-3.5 text-[#0F766E]" />
-          <span>เลือกตึกจากฐานข้อมูล (ข้อมูลตึก)</span>
+          <span>
+            {linkedNodeId
+              ? "เปลี่ยนไปผูกอาคารอื่น (จากฐานข้อมูล)"
+              : "เลือกตึกจากฐานข้อมูล (ข้อมูลตึก)"}
+          </span>
         </label>
         {unplacedCount > 0 && (
           <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-800 text-[10px] font-bold">
@@ -204,30 +225,53 @@ export default function BuildingPicker3D({
           <span className="text-xs font-semibold text-slate-800 truncate">
             {linkedBuilding
               ? linkedBuilding.name
-              : "ไม่มีข้อมูล (ไม่อิงจากตึก)"}
+              : linkedNodeId
+                ? `อาคาร #${linkedNodeId}`
+                : "ไม่มีข้อมูล (ไม่อิงจากตึก)"}
           </span>
         </div>
-        <ChevronDown
-          className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${open ? "rotate-180" : ""
-            }`}
-        />
+        <div className="flex items-center gap-1.5 shrink-0">
+          {linkedNodeId && (
+            <span className="text-[10px] font-bold text-sky-700 bg-sky-50 border border-sky-200 px-1.5 py-0.5 rounded-md">
+              เปลี่ยนอาคารที่ผูก
+            </span>
+          )}
+          <ChevronDown
+            className={`w-4 h-4 text-slate-400 shrink-0 transition-transform ${open ? "rotate-180" : ""
+              }`}
+          />
+        </div>
       </button>
 
       {/* Quick Actions Row under trigger */}
       <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
         <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => {
-              setNewCategoryId(categories[0]?.id ?? null);
-              setCreateOpen(true);
-              setOpen(false);
-            }}
-            className="text-[11px] font-bold text-[#0F766E] hover:underline inline-flex items-center gap-1 cursor-pointer"
-          >
-            <Plus className="w-3 h-3" />
-            <span>สร้างข้อมูลตึกใหม่</span>
-          </button>
+          {!linkedNodeId ? (
+            <button
+              type="button"
+              onClick={() => {
+                setNewCategoryId(categories[0]?.id ?? null);
+                setCreateOpen(true);
+                setOpen(false);
+              }}
+              className="text-[11px] font-bold text-[#0F766E] hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Plus className="w-3 h-3" />
+              <span>สร้างข้อมูลตึกใหม่</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onSelectBuilding(null);
+                setOpen(false);
+              }}
+              className="text-[11px] font-bold text-slate-600 hover:text-rose-700 hover:underline inline-flex items-center gap-1 cursor-pointer"
+            >
+              <Unlink className="w-3 h-3" />
+              <span>ยกเลิกการผูก</span>
+            </button>
+          )}
 
           {canSyncFromLive && onSyncFromLive && (
             <button
@@ -427,6 +471,38 @@ export default function BuildingPicker3D({
                   autoFocus
                   className="w-full h-10 px-3 rounded-xl border border-slate-300 text-sm focus:outline-none focus:border-[#0F766E]"
                 />
+                {duplicateNameBuilding && (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 space-y-2">
+                    <div className="flex items-start gap-2 text-xs text-amber-900">
+                      <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                      <span>
+                        พบอาคารชื่อ &ldquo;{duplicateNameBuilding.name}&rdquo; (#
+                        {duplicateNameBuilding.id}) อยู่ในเวอร์ชันนี้แล้ว
+                        เพื่อป้องกันข้อมูลซ้ำสามารถผูกกับอาคารเดิมได้ทันที
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const catColor = duplicateNameBuilding.category_id
+                          ? categoryById.get(duplicateNameBuilding.category_id)
+                              ?.color_hex
+                          : undefined;
+                        onSelectBuilding(duplicateNameBuilding, catColor);
+                        setCreateOpen(false);
+                        setOpen(false);
+                        setNewName("");
+                        setNewFloorRange("");
+                      }}
+                      className="w-full h-8 px-3 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>
+                        ผูกกับอาคารเดิม &ldquo;{duplicateNameBuilding.name}&rdquo; แทน
+                      </span>
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-2 gap-2.5">
@@ -477,8 +553,8 @@ export default function BuildingPicker3D({
                 </button>
                 <button
                   type="submit"
-                  disabled={isCreating}
-                  className="h-9 px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                  disabled={isCreating || Boolean(duplicateNameBuilding)}
+                  className="h-9 px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 disabled:cursor-not-allowed text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
                 >
                   {isCreating && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>สร้างและผูกกับบล็อก 3D</span>

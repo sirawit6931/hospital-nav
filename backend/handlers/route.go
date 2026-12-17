@@ -16,7 +16,56 @@ import (
 	"hospital-nav-backend/services"
 )
 
-const walkingSpeedMetersPerMin = 80.0
+const (
+	walkingSpeedMetersPerMin    = 65.0
+	wheelchairSpeedMetersPerMin = 55.0
+
+	snapTopKCandidates        = 8
+	snapIndoorPenaltyM        = 15.0
+	snapUpperFloorPenaltyM    = 25.0
+	snapFallbackTargetPenalty = 50.0
+)
+
+func parseBoolQuery(raw string) bool {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "true", "1", "yes":
+		return true
+	default:
+		return false
+	}
+}
+
+// isUpperFloor reports whether a node's floor label indicates an upper/non-ground level.
+// Ground-level values ("", "1", "0", "G", "GF", "FL1", "F1", "1F", "ชั้น 1", "ชั้น G", etc.)
+// return false so ground-level nodes carrying an explicit floor label are not penalized.
+func isUpperFloor(floor string) bool {
+	normalized := strings.ToLower(strings.Join(strings.Fields(strings.TrimSpace(floor)), " "))
+	switch normalized {
+	case "", "1", "0", "g", "gf", "fl1", "fl.1", "fl 1", "f1", "1f", "ground",
+		"ชั้น 1", "ชั้น1", "ชั้น g", "ชั้นg":
+		return false
+	default:
+		return true
+	}
+}
+
+func walkingSpeedForOptions(opts services.RoutingOptions) float64 {
+	if opts.WheelchairOnly {
+		return wheelchairSpeedMetersPerMin
+	}
+	return walkingSpeedMetersPerMin
+}
+
+func distanceMetersTangent(lat1, lng1, lat2, lng2 float64) float64 {
+	const metersPerDegLat = 111320.0
+	metersPerDegLng := metersPerDegLat * math.Cos(lat1*math.Pi/180.0)
+	if metersPerDegLng < 1.0 {
+		metersPerDegLng = 1.0
+	}
+	dx := (lng2 - lng1) * metersPerDegLng
+	dy := (lat2 - lat1) * metersPerDegLat
+	return math.Hypot(dx, dy)
+}
 
 type RouteEdgeSummary struct {
 	ID                   uint    `json:"id"`
@@ -200,22 +249,17 @@ func findShortestPathToCandidates(
 	startID uint,
 	targetCandidates []uint,
 ) ([]uint, float64, bool) {
-	var bestPath []uint
-	bestDist := math.Inf(1)
-	foundAny := false
+	path, dist, _, ok := findShortestPathToCandidatesWithOptions(activeEdges, startID, targetCandidates, services.RoutingOptions{})
+	return path, dist, ok
+}
 
-	for _, targetID := range targetCandidates {
-		path, dist, ok := services.FindShortestPath(activeEdges, startID, targetID)
-		if !ok || len(path) == 0 {
-			continue
-		}
-		if !foundAny || dist < bestDist {
-			bestPath = path
-			bestDist = dist
-			foundAny = true
-		}
-	}
-	return bestPath, bestDist, foundAny
+func findShortestPathToCandidatesWithOptions(
+	activeEdges []models.MapEdge,
+	startID uint,
+	targetCandidates []uint,
+	opts services.RoutingOptions,
+) ([]uint, float64, float64, bool) {
+	return services.FindShortestPathToAny(activeEdges, startID, targetCandidates, opts)
 }
 
 // findShortestPathWithArrivalFallback resolves routes preferring Orange arrival
@@ -227,6 +271,24 @@ func findShortestPathWithArrivalFallback(
 	targetNode models.MapNode,
 	entranceNodes []models.MapNode,
 	connectedNodeSet map[uint]bool,
+) ([]uint, float64, bool) {
+	return findShortestPathWithArrivalFallbackWithOptions(
+		activeEdges,
+		startNode,
+		targetNode,
+		entranceNodes,
+		connectedNodeSet,
+		services.RoutingOptions{},
+	)
+}
+
+func findShortestPathWithArrivalFallbackWithOptions(
+	activeEdges []models.MapEdge,
+	startNode models.MapNode,
+	targetNode models.MapNode,
+	entranceNodes []models.MapNode,
+	connectedNodeSet map[uint]bool,
+	opts services.RoutingOptions,
 ) ([]uint, float64, bool) {
 	startArrivals := resolveBuildingArrivalCandidates(startNode, entranceNodes, connectedNodeSet)
 	targetArrivals := resolveBuildingArrivalCandidates(targetNode, entranceNodes, connectedNodeSet)
@@ -242,13 +304,15 @@ func findShortestPathWithArrivalFallback(
 
 	var bestPath []uint
 	bestDist := math.Inf(1)
+	bestCost := math.Inf(1)
 	foundAny := false
 
 	for _, sID := range startPrimary {
-		path, dist, ok := findShortestPathToCandidates(activeEdges, sID, targetPrimary)
-		if ok && (!foundAny || dist < bestDist) {
+		path, dist, cost, ok := findShortestPathToCandidatesWithOptions(activeEdges, sID, targetPrimary, opts)
+		if ok && (!foundAny || cost < bestCost || (cost == bestCost && dist < bestDist)) {
 			bestPath = path
 			bestDist = dist
+			bestCost = cost
 			foundAny = true
 		}
 	}
@@ -259,13 +323,13 @@ func findShortestPathWithArrivalFallback(
 	// Backward-compatible fallback: if Orange arrival points existed on a disconnected
 	// sub-graph, try routing directly to/from the Green building center(s).
 	if len(startArrivals) > 0 || len(targetArrivals) > 0 {
-		return services.FindShortestPath(activeEdges, startNode.ID, targetNode.ID)
+		return services.FindShortestPathWithOptions(activeEdges, startNode.ID, targetNode.ID, opts)
 	}
 	return nil, 0, false
 }
 
 // findShortestPathFromGraphNodeToTarget routes from a concrete graph node (e.g. snapped
-// walkway endpoint or nearest PostGIS node) to targetNode, preferring targetNode's
+// walkway endpoint or nearest node) to targetNode, preferring targetNode's
 // connected Orange arrival points and falling back to targetNode.ID if needed.
 func findShortestPathFromGraphNodeToTarget(
 	activeEdges []models.MapEdge,
@@ -273,12 +337,228 @@ func findShortestPathFromGraphNodeToTarget(
 	targetNode models.MapNode,
 	targetArrivals []uint,
 ) ([]uint, float64, bool) {
+	path, dist, _, ok := findShortestPathFromGraphNodeToTargetWithOptions(
+		activeEdges,
+		startNodeID,
+		targetNode,
+		targetArrivals,
+		services.RoutingOptions{},
+	)
+	return path, dist, ok
+}
+
+func findShortestPathFromGraphNodeToTargetWithOptions(
+	activeEdges []models.MapEdge,
+	startNodeID uint,
+	targetNode models.MapNode,
+	targetArrivals []uint,
+	opts services.RoutingOptions,
+) ([]uint, float64, float64, bool) {
 	if len(targetArrivals) > 0 {
-		if path, dist, ok := findShortestPathToCandidates(activeEdges, startNodeID, targetArrivals); ok {
-			return path, dist, true
+		if path, dist, cost, ok := findShortestPathToCandidatesWithOptions(activeEdges, startNodeID, targetArrivals, opts); ok {
+			return path, dist, cost, true
 		}
 	}
-	return services.FindShortestPath(activeEdges, startNodeID, targetNode.ID)
+	return services.FindShortestPathToAny(activeEdges, startNodeID, []uint{targetNode.ID}, opts)
+}
+
+type snapEdgeCandidate struct {
+	Edge           models.MapEdge
+	SnapLat        float64
+	SnapLng        float64
+	DistFromUserM  float64
+	DistToAM       float64
+	DistToBM       float64
+	Score          float64
+	ReachesPrimary bool
+}
+
+type snapEdgeSelection struct {
+	StartNode        models.MapNode
+	Edge             models.MapEdge
+	SnapLat          float64
+	SnapLng          float64
+	DistFromUserM    float64
+	SnapDistToStartM float64
+	Path             []uint
+	TotalDistanceM   float64
+}
+
+// rankReachableSnapEdgeCandidates filters activeEdges to allowed edges that can actually
+// reach the destination and ranks them by point-to-segment distance plus preference penalties
+// that favor ground-level outdoor walkways over indoor passthrough or upper-floor segments.
+func rankReachableSnapEdgeCandidates(
+	lat, lng float64,
+	activeEdges []models.MapEdge,
+	nodeMap map[uint]models.MapNode,
+	reachablePrimary map[uint]bool,
+	reachableFallback map[uint]bool,
+	opts services.RoutingOptions,
+) []snapEdgeCandidate {
+	candidates := make([]snapEdgeCandidate, 0, len(activeEdges))
+	hasPrimaryReachable := len(reachablePrimary) > 0
+
+	for _, edge := range activeEdges {
+		if !services.IsEdgeAllowed(edge, opts) {
+			continue
+		}
+		a, okA := nodeMap[edge.FromNode]
+		b, okB := nodeMap[edge.ToNode]
+		if !okA || !okB {
+			continue
+		}
+
+		reachesPrimary := reachablePrimary[edge.FromNode] || reachablePrimary[edge.ToNode]
+		reachesFallback := reachableFallback[edge.FromNode] || reachableFallback[edge.ToNode]
+		if !reachesPrimary && !reachesFallback {
+			continue
+		}
+
+		sLat, sLng, dUser, dA, dB := projectPointToSegmentMeters(lat, lng, a.Lat, a.Lng, b.Lat, b.Lng)
+
+		penalty := 0.0
+		if isUpperFloor(a.Floor) || isUpperFloor(b.Floor) {
+			penalty += snapUpperFloorPenaltyM
+		} else if edge.IsIndoorPassthrough || a.NodeType == "indoor_walkway" || b.NodeType == "indoor_walkway" {
+			penalty += snapIndoorPenaltyM
+		}
+		if hasPrimaryReachable && !reachesPrimary {
+			penalty += snapFallbackTargetPenalty
+		}
+
+		candidates = append(candidates, snapEdgeCandidate{
+			Edge:           edge,
+			SnapLat:        sLat,
+			SnapLng:        sLng,
+			DistFromUserM:  dUser,
+			DistToAM:       dA,
+			DistToBM:       dB,
+			Score:          dUser + penalty,
+			ReachesPrimary: reachesPrimary,
+		})
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].Score != candidates[j].Score {
+			return candidates[i].Score < candidates[j].Score
+		}
+		if candidates[i].DistFromUserM != candidates[j].DistFromUserM {
+			return candidates[i].DistFromUserM < candidates[j].DistFromUserM
+		}
+		return candidates[i].Edge.ID < candidates[j].Edge.ID
+	})
+
+	return candidates
+}
+
+// selectReachableSnapEdge evaluates the Top-K ranked reachable candidate edges and returns
+// the best snapped start and verified path to targetNode.
+func selectReachableSnapEdge(
+	lat, lng float64,
+	activeEdges []models.MapEdge,
+	nodeMap map[uint]models.MapNode,
+	targetNode models.MapNode,
+	targetArrivals []uint,
+	reachablePrimary map[uint]bool,
+	reachableFallback map[uint]bool,
+	opts services.RoutingOptions,
+) (*snapEdgeSelection, bool) {
+	candidates := rankReachableSnapEdgeCandidates(
+		lat, lng, activeEdges, nodeMap, reachablePrimary, reachableFallback, opts,
+	)
+	limit := len(candidates)
+	if limit > snapTopKCandidates {
+		limit = snapTopKCandidates
+	}
+
+	for i := 0; i < limit; i++ {
+		cand := candidates[i]
+		pathA, distA, costA, okA := findShortestPathFromGraphNodeToTargetWithOptions(
+			activeEdges, cand.Edge.FromNode, targetNode, targetArrivals, opts,
+		)
+		pathB, distB, costB, okB := findShortestPathFromGraphNodeToTargetWithOptions(
+			activeEdges, cand.Edge.ToNode, targetNode, targetArrivals, opts,
+		)
+
+		edgeFactor := 1.0
+		if opts.PreferCovered && cand.Edge.IsCovered {
+			edgeFactor = services.CoveredWalkwayFactor
+		}
+		totalCostA := cand.DistToAM*edgeFactor + costA
+		totalCostB := cand.DistToBM*edgeFactor + costB
+
+		if okA && (!okB || totalCostA <= totalCostB) {
+			return &snapEdgeSelection{
+				StartNode:        nodeMap[cand.Edge.FromNode],
+				Edge:             cand.Edge,
+				SnapLat:          cand.SnapLat,
+				SnapLng:          cand.SnapLng,
+				DistFromUserM:    cand.DistFromUserM,
+				SnapDistToStartM: cand.DistToAM,
+				Path:             pathA,
+				TotalDistanceM:   distA,
+			}, true
+		}
+		if okB {
+			return &snapEdgeSelection{
+				StartNode:        nodeMap[cand.Edge.ToNode],
+				Edge:             cand.Edge,
+				SnapLat:          cand.SnapLat,
+				SnapLng:          cand.SnapLng,
+				DistFromUserM:    cand.DistFromUserM,
+				SnapDistToStartM: cand.DistToBM,
+				Path:             pathB,
+				TotalDistanceM:   distB,
+			}, true
+		}
+	}
+
+	return nil, false
+}
+
+// findNearestReachableNode finds the closest node to (lat, lng) that can actually reach
+// the destination, preferring ground-level outdoor nodes over indoor/upper-floor nodes so
+// a disconnected island node 2m closer never shadows a reachable walkway 5m away.
+func findNearestReachableNode(
+	lat, lng float64,
+	nodes []models.MapNode,
+	reachablePrimary map[uint]bool,
+	reachableFallback map[uint]bool,
+) (models.MapNode, bool) {
+	var bestNode models.MapNode
+	bestScore := math.Inf(1)
+	bestDist := math.Inf(1)
+	found := false
+	hasPrimaryReachable := len(reachablePrimary) > 0
+
+	for _, n := range nodes {
+		reachesPrimary := reachablePrimary[n.ID]
+		reachesFallback := reachableFallback[n.ID]
+		if !reachesPrimary && !reachesFallback {
+			continue
+		}
+
+		d := distanceMetersTangent(lat, lng, n.Lat, n.Lng)
+		penalty := 0.0
+		if isUpperFloor(n.Floor) {
+			penalty += snapUpperFloorPenaltyM
+		} else if n.NodeType == "indoor_walkway" {
+			penalty += snapIndoorPenaltyM
+		}
+		if hasPrimaryReachable && !reachesPrimary {
+			penalty += snapFallbackTargetPenalty
+		}
+
+		score := d + penalty
+		if !found || score < bestScore || (score == bestScore && d < bestDist) || (score == bestScore && d == bestDist && n.ID < bestNode.ID) {
+			bestNode = n
+			bestScore = score
+			bestDist = d
+			found = true
+		}
+	}
+
+	return bestNode, found
 }
 
 // GetRoute calculates the shortest walking route from the user's current GPS position
@@ -316,11 +596,20 @@ func GetRoute(c *gin.Context) {
 	}
 
 	// 1. Fetch the target building/node with its departments within the resolved version.
+	// When querying LIVE, fall back to node_id_aliases so historical/shared links stay valid across publishes.
 	var targetNode models.MapNode
-	if err := config.DB.Preload("Departments", func(db *gorm.DB) *gorm.DB {
+	targetErr := config.DB.Preload("Departments", func(db *gorm.DB) *gorm.DB {
 		return db.Order("floor ASC, name ASC")
-	}).Where("id = ? AND version_id = ?", targetNodeID, versionID).First(&targetNode).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
+	}).Where("id = ? AND version_id = ?", targetNodeID, versionID).First(&targetNode).Error
+	if errors.Is(targetErr, gorm.ErrRecordNotFound) {
+		if resolvedID, ok := ResolveNodeAliasForLiveVersion(config.DB, targetNodeID, versionID); ok {
+			targetErr = config.DB.Preload("Departments", func(db *gorm.DB) *gorm.DB {
+				return db.Order("floor ASC, name ASC")
+			}).Where("id = ? AND version_id = ?", resolvedID, versionID).First(&targetNode).Error
+		}
+	}
+	if targetErr != nil {
+		if errors.Is(targetErr, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusNotFound, gin.H{
 				"error": "ไม่พบอาคารหรือจุดปลายทางที่ระบุในระบบ",
 			})
@@ -340,53 +629,32 @@ func GetRoute(c *gin.Context) {
 		return
 	}
 
-	// 2. Load all edges and lightweight node active metadata of this version FIRST so GPS
-	// start-node resolution and Dijkstra automatically skip closed buildings & dead-end spurs
-	// while keeping mid-corridor blue pass-through walkways open.
-	var allEdges []models.MapEdge
-	if err := config.DB.Where("version_id = ?", versionID).Find(&allEdges).Error; err != nil {
+	// Optional routing preference flags (backward-compatible).
+	routeOpts := services.RoutingOptions{
+		WheelchairOnly: parseBoolQuery(c.Query("wheelchair")),
+		PreferCovered:  parseBoolQuery(c.Query("prefer_covered")),
+	}
+
+	// 2. Load the cached immutable routing graph snapshot for this version.
+	// This avoids repeated full-table map_edges/map_nodes queries on every /api/route call
+	// and automatically filters closed buildings & dead-end spurs while keeping corridors open.
+	snapshot, graphErr := getRouteGraphSnapshot(versionID)
+	if graphErr != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "Failed to load map edges",
+			"error": "Failed to load routing graph",
 		})
 		return
 	}
 
-	var versionNodes []models.MapNode
-	_ = config.DB.
-		Select("id, version_id, name, is_building, is_active, node_type, floor, building_node_id, lat, lng").
-		Where("version_id = ?", versionID).
-		Find(&versionNodes).Error
-
-	activeEdges, connectedNodeSet := filterEffectiveActiveEdges(allEdges, versionNodes)
-	closedNotices := make([]ClosedEdgeNotice, 0)
-	for _, edge := range allEdges {
-		if !edge.IsActive {
-			if reason := strings.TrimSpace(edge.ClosureReason); reason != "" {
-				closedNotices = append(closedNotices, ClosedEdgeNotice{
-					ID:            edge.ID,
-					FromNode:      edge.FromNode,
-					ToNode:        edge.ToNode,
-					ClosureReason: reason,
-				})
-			}
-		}
-	}
-	connectedNodeIDs := make([]uint, 0, len(connectedNodeSet))
-	for id := range connectedNodeSet {
-		connectedNodeIDs = append(connectedNodeIDs, id)
-	}
-
-	// Extract active Orange building arrival points (node_type = 'building_entrance') from versionNodes
-	// so routes to/from a Green building center stop cleanly at the building's doorway/entrance.
-	entranceNodes := make([]models.MapNode, 0)
-	for _, n := range versionNodes {
-		if !n.IsBuilding && n.IsActive && n.NodeType == "building_entrance" && n.BuildingNodeID != nil {
-			entranceNodes = append(entranceNodes, n)
-		}
-	}
+	routeOpts.NodeTypes = snapshot.NodeTypes
+	activeEdges := snapshot.ActiveEdges
+	connectedNodeSet := snapshot.ConnectedNodeSet
+	closedNotices := snapshot.ClosedNotices
+	entranceNodes := snapshot.EntranceNodes
+	nodeLookup := snapshot.NodeByID
 	targetArrivals := resolveBuildingArrivalCandidates(targetNode, entranceNodes, connectedNodeSet)
 
-	// 3. Resolve starting point: explicit start_node_id (QR code) OR Point-to-Segment Snap-to-Graph from (lat, lng).
+	// 3. Resolve starting point: explicit start_node_id (QR code) OR Reachable Top-K Snap-to-Graph from (lat, lng).
 	var startNode models.MapNode
 	var snappedStart *SnappedStartInfo
 	var connectorPath [][2]float64
@@ -405,30 +673,33 @@ func GetRoute(c *gin.Context) {
 			})
 			return
 		}
-		if err := config.DB.Where("id = ? AND version_id = ?", uint(startID64), versionID).First(&startNode).Error; err != nil {
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				c.JSON(http.StatusNotFound, gin.H{
-					"error": "ไม่พบจุดเริ่มต้นที่ระบุในระบบ",
-				})
-				return
+		startNodeID := uint(startID64)
+		cachedStart, exists := nodeLookup[startNodeID]
+		if !exists {
+			if resolvedID, ok := ResolveNodeAliasForLiveVersion(config.DB, startNodeID, versionID); ok {
+				cachedStart, exists = nodeLookup[resolvedID]
 			}
-			c.JSON(http.StatusInternalServerError, gin.H{
-				"error": "Failed to fetch starting node",
+		}
+		if !exists {
+			c.JSON(http.StatusNotFound, gin.H{
+				"error": "ไม่พบจุดเริ่มต้นที่ระบุในระบบ",
 			})
 			return
 		}
+		startNode = cachedStart
 		if !startNode.IsActive {
 			c.JSON(http.StatusBadRequest, gin.H{
 				"error": "อาคารต้นทางปิดใช้งานชั่วคราว ไม่สามารถนำทางได้",
 			})
 			return
 		}
-		nodeIDs, totalDistance, found = findShortestPathWithArrivalFallback(
+		nodeIDs, totalDistance, found = findShortestPathWithArrivalFallbackWithOptions(
 			activeEdges,
 			startNode,
 			targetNode,
 			entranceNodes,
 			connectedNodeSet,
+			routeOpts,
 		)
 	} else {
 		lat, err := strconv.ParseFloat(latStr, 64)
@@ -454,120 +725,72 @@ func GetRoute(c *gin.Context) {
 			return
 		}
 
-		// Point-to-Segment Snap-to-Graph: project user GPS orthogonally onto the closest active custom edge
-		// so off-path users connect smoothly to the nearest point on admin-drawn walkways without backtracking.
-		if len(activeEdges) > 0 && len(connectedNodeIDs) > 0 {
-			var connectedNodes []models.MapNode
-			if err := config.DB.Where("version_id = ? AND id IN ?", versionID, connectedNodeIDs).Find(&connectedNodes).Error; err == nil && len(connectedNodes) > 0 {
-				connNodeMap := make(map[uint]models.MapNode, len(connectedNodes))
-				for _, n := range connectedNodes {
-					connNodeMap[n.ID] = n
+		// Precompute reverse-BFS reachability from candidate target arrival points and targetNode
+		// over the filtered active graph so Snap-to-Graph and nearest-node fallback never get
+		// trapped on a disconnected island or inaccessible segment.
+		reachablePrimary := services.ComputeReachableNodes(activeEdges, targetArrivals, routeOpts)
+		reachableFallback := services.ComputeReachableNodes(activeEdges, []uint{targetNode.ID}, routeOpts)
+
+		// Reachable Top-K Point-to-Segment Snap-to-Graph: prefer ground-level outdoor walkways
+		// over upper-floor or indoor passthrough segments when starting from raw GPS coordinates.
+		if len(activeEdges) > 0 {
+			if sel, ok := selectReachableSnapEdge(
+				lat, lng,
+				activeEdges,
+				nodeLookup,
+				targetNode,
+				targetArrivals,
+				reachablePrimary,
+				reachableFallback,
+				routeOpts,
+			); ok {
+				startNode = sel.StartNode
+				nodeIDs = sel.Path
+				totalDistance = sel.TotalDistanceM
+				snapDistToStartM = sel.SnapDistToStartM
+				found = true
+
+				edgeCopy := sel.Edge
+				snappedEdge = &edgeCopy
+				roundedUserDist := math.Round(sel.DistFromUserM*10) / 10
+				snappedStart = &SnappedStartInfo{
+					Lat:               sel.SnapLat,
+					Lng:               sel.SnapLng,
+					UserLat:           lat,
+					UserLng:           lng,
+					DistanceFromUserM: roundedUserDist,
+					EdgeID:            sel.Edge.ID,
+					IsOffPath:         sel.DistFromUserM >= 8.0,
 				}
-
-				bestDistFromUser := math.Inf(1)
-				var bestEdge models.MapEdge
-				var bestSnapLat, bestSnapLng, bestDistToA, bestDistToB float64
-				hasBestEdge := false
-
-				for _, edge := range activeEdges {
-					a, okA := connNodeMap[edge.FromNode]
-					b, okB := connNodeMap[edge.ToNode]
-					if !okA || !okB {
-						continue
+				// Include segment distance from snap point to chosen endpoint (plus off-path walk if >= 5m)
+				totalDistance += snapDistToStartM
+				if sel.DistFromUserM >= 5.0 {
+					connectorPath = [][2]float64{
+						{lat, lng},
+						{sel.SnapLat, sel.SnapLng},
 					}
-					sLat, sLng, dUser, dA, dB := projectPointToSegmentMeters(lat, lng, a.Lat, a.Lng, b.Lat, b.Lng)
-					if dUser < bestDistFromUser {
-						bestDistFromUser = dUser
-						bestEdge = edge
-						bestSnapLat = sLat
-						bestSnapLng = sLng
-						bestDistToA = dA
-						bestDistToB = dB
-						hasBestEdge = true
-					}
-				}
-
-				if hasBestEdge {
-					pathA, distA, okA := findShortestPathFromGraphNodeToTarget(activeEdges, bestEdge.FromNode, targetNode, targetArrivals)
-					pathB, distB, okB := findShortestPathFromGraphNodeToTarget(activeEdges, bestEdge.ToNode, targetNode, targetArrivals)
-
-					totalA := bestDistToA + distA
-					totalB := bestDistToB + distB
-
-					if okA && (!okB || totalA <= totalB) {
-						startNode = connNodeMap[bestEdge.FromNode]
-						nodeIDs = pathA
-						totalDistance = distA
-						snapDistToStartM = bestDistToA
-						found = true
-					} else if okB {
-						startNode = connNodeMap[bestEdge.ToNode]
-						nodeIDs = pathB
-						totalDistance = distB
-						snapDistToStartM = bestDistToB
-						found = true
-					}
-
-					if found {
-						edgeCopy := bestEdge
-						snappedEdge = &edgeCopy
-						roundedUserDist := math.Round(bestDistFromUser*10) / 10
-						snappedStart = &SnappedStartInfo{
-							Lat:               bestSnapLat,
-							Lng:               bestSnapLng,
-							UserLat:           lat,
-							UserLng:           lng,
-							DistanceFromUserM: roundedUserDist,
-							EdgeID:            bestEdge.ID,
-							IsOffPath:         bestDistFromUser >= 8.0,
-						}
-						// Include segment distance from snap point to chosen endpoint (plus off-path walk if >= 5m)
-						totalDistance += snapDistToStartM
-						if bestDistFromUser >= 5.0 {
-							connectorPath = [][2]float64{
-								{lat, lng},
-								{bestSnapLat, bestSnapLng},
-							}
-							totalDistance += bestDistFromUser
-						}
-					}
+					totalDistance += sel.DistFromUserM
 				}
 			}
 		}
 
-		// Fallback to nearest connected node via PostGIS if no reachable segment was found
+		// Reachability-aware fallback to nearest node so a disconnected node 2m closer
+		// never shadows a reachable walkway 5m away.
 		if !found {
-			var nearestResult *gorm.DB
-			if len(connectedNodeIDs) > 0 {
-				nearestResult = config.DB.Raw(`
-					SELECT id, version_id, name, is_building, is_active, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
-					FROM map_nodes
-					WHERE version_id = ? AND id IN ?
-					ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
-					LIMIT 1
-				`, versionID, connectedNodeIDs, lng, lat).Scan(&startNode)
-			} else {
-				nearestResult = config.DB.Raw(`
-					SELECT id, version_id, name, is_building, is_active, node_type, floor, building_node_id, keywords, indoor_guide, image_url, lat, lng, created_at
-					FROM map_nodes
-					WHERE version_id = ?
-					ORDER BY geom <-> ST_SetSRID(ST_MakePoint(?, ?), 4326)
-					LIMIT 1
-				`, versionID, lng, lat).Scan(&startNode)
-			}
-			if nearestResult.Error != nil {
-				c.JSON(http.StatusInternalServerError, gin.H{
-					"error": "Failed to find nearest starting node",
-				})
-				return
-			}
-			if nearestResult.RowsAffected == 0 || startNode.ID == 0 {
+			if len(snapshot.AllNodes) == 0 {
 				c.JSON(http.StatusNotFound, gin.H{
 					"error": "ยังไม่มีข้อมูลจุดนำทางในแผนที่",
 				})
 				return
 			}
-			nodeIDs, totalDistance, found = findShortestPathFromGraphNodeToTarget(activeEdges, startNode.ID, targetNode, targetArrivals)
+			if nearestNode, ok := findNearestReachableNode(
+				lat, lng, snapshot.AllNodes, reachablePrimary, reachableFallback,
+			); ok {
+				startNode = nearestNode
+				nodeIDs, totalDistance, _, found = findShortestPathFromGraphNodeToTargetWithOptions(
+					activeEdges, startNode.ID, targetNode, targetArrivals, routeOpts,
+				)
+			}
 		}
 	}
 
@@ -595,8 +818,12 @@ func GetRoute(c *gin.Context) {
 	// 5. Collect traversed edge metadata (covered walkways, indoor passthrough, wheelchair accessibility).
 	edgeByPair := make(map[[2]uint]models.MapEdge, len(activeEdges))
 	for _, edge := range activeEdges {
+		if !services.IsEdgeAllowed(edge, routeOpts) {
+			continue
+		}
 		key := makeUndirectedEdgeKey(edge.FromNode, edge.ToNode)
-		if existing, exists := edgeByPair[key]; !exists || edge.DistanceM < existing.DistanceM {
+		if existing, exists := edgeByPair[key]; !exists ||
+			services.EffectiveEdgeWeight(edge, routeOpts) < services.EffectiveEdgeWeight(existing, routeOpts) {
 			edgeByPair[key] = edge
 		}
 	}
@@ -644,20 +871,7 @@ func GetRoute(c *gin.Context) {
 		}
 	}
 
-	// 6. Fetch node coordinates for all nodes in the path.
-	var pathNodes []models.MapNode
-	if err := config.DB.Where("version_id = ? AND id IN ?", versionID, nodeIDs).Find(&pathNodes).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "Failed to resolve route node coordinates",
-		})
-		return
-	}
-
-	nodeLookup := make(map[uint]models.MapNode, len(pathNodes))
-	for _, n := range pathNodes {
-		nodeLookup[n.ID] = n
-	}
-
+	// 6. Resolve node coordinates for all nodes in the path from the cached snapshot.
 	pathCoords := make([][2]float64, 0, len(nodeIDs)+1)
 	if snappedStart != nil && snapDistToStartM > 1.5 {
 		pathCoords = append(pathCoords, [2]float64{snappedStart.Lat, snappedStart.Lng})
@@ -682,7 +896,8 @@ func GetRoute(c *gin.Context) {
 	}
 
 	roundedDistance := math.Round(totalDistance*100) / 100
-	estimatedWalkMin := math.Round((totalDistance/walkingSpeedMetersPerMin)*100) / 100
+	walkSpeed := walkingSpeedForOptions(routeOpts)
+	estimatedWalkMin := math.Round((totalDistance/walkSpeed)*100) / 100
 
 	// Determine the concrete arrival point (Orange arrival dot if routed via entrance, else targetNode).
 	arrivalNode := targetNode

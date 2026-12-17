@@ -393,17 +393,6 @@ export default function SurveyLive3DMap({
             },
           },
           {
-            id: "walkways-3d",
-            type: "fill-extrusion",
-            source: "walkways",
-            paint: {
-              "fill-extrusion-color": "#FDBA74",
-              "fill-extrusion-height": ["coalesce", ["get", "height"], 4],
-              "fill-extrusion-base": 2.6,
-              "fill-extrusion-opacity": 0.48,
-            },
-          },
-          {
             id: "buildings-3d",
             type: "fill-extrusion",
             source: "buildings",
@@ -414,6 +403,17 @@ export default function SurveyLive3DMap({
               "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
               "fill-extrusion-opacity": 0.92,
               "fill-extrusion-vertical-gradient": true,
+            },
+          },
+          {
+            id: "walkways-3d",
+            type: "fill-extrusion",
+            source: "walkways",
+            paint: {
+              "fill-extrusion-color": ["coalesce", ["get", "color"], "#FDBA74"],
+              "fill-extrusion-height": ["coalesce", ["get", "height"], 4],
+              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 2.6],
+              "fill-extrusion-opacity": 0.48,
             },
           },
           {

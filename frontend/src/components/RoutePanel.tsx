@@ -20,6 +20,7 @@ import {
   RefreshCw,
   ShieldAlert,
   Umbrella,
+  Undo2,
   X,
 } from "lucide-react";
 import type { Category, MapNode, RouteResponse } from "@/lib/api";
@@ -28,6 +29,7 @@ import {
   calculateDistanceMeters,
   classifyBuilding,
 } from "@/lib/hospital";
+import { classifyTurnAngle } from "@/lib/navigation";
 import {
   findNearbyLandmark,
   formatLandmarkWithColor,
@@ -47,7 +49,7 @@ import {
   type TranslationLang,
 } from "@/lib/hospitalTranslations";
 
-type TimelineStepKind = "start" | "left" | "right" | "straight" | "arrive";
+type TimelineStepKind = "start" | "left" | "right" | "uturn" | "straight" | "arrive";
 
 interface RouteTimelineStep {
   stepNumber: number;
@@ -56,16 +58,6 @@ interface RouteTimelineStep {
   subtitle?: string;
   distanceM?: number;
   isDestination?: boolean;
-}
-
-function classifyTurn(
-  prevBearing: number,
-  nextBearing: number
-): "right" | "left" | "straight" {
-  const diff = ((nextBearing - prevBearing + 540) % 360) - 180;
-  if (diff > 30 && diff < 150) return "right";
-  if (diff < -30 && diff > -150) return "left";
-  return "straight";
 }
 
 function buildLocalizedTurnByTurnSteps(
@@ -125,7 +117,7 @@ function buildLocalizedTurnByTurnSteps(
       pts[i + 1][0],
       pts[i + 1][1]
     );
-    const turn = classifyTurn(prevBearing, nextBearing);
+    const turn = classifyTurnAngle(prevBearing, nextBearing);
     if (turn !== "straight") {
       firstTurnIdx = i;
       break;
@@ -162,7 +154,7 @@ function buildLocalizedTurnByTurnSteps(
         pts[idx + 1][0],
         pts[idx + 1][1]
       );
-      const turn = classifyTurn(curBearing, nextBearing);
+      const turn = classifyTurnAngle(curBearing, nextBearing);
 
       // Accumulate distance until the next turn or destination
       let legDist = calculateDistanceMeters(
@@ -180,7 +172,7 @@ function buildLocalizedTurnByTurnSteps(
           pts[nextIdx + 1][0],
           pts[nextIdx + 1][1]
         );
-        if (classifyTurn(scanBearing, b) !== "straight") {
+        if (classifyTurnAngle(scanBearing, b) !== "straight") {
           break;
         }
         legDist += calculateDistanceMeters(
@@ -203,9 +195,13 @@ function buildLocalizedTurnByTurnSteps(
         }
 
         const baseTitle = isEn
-          ? turn === "right"
+          ? turn === "uturn"
+            ? "Make a U-turn"
+            : turn === "right"
             ? "Turn right"
             : "Turn left"
+          : turn === "uturn"
+          ? "กลับหลังหัน"
           : turn === "right"
           ? "เลี้ยวขวา"
           : "เลี้ยวซ้าย";
@@ -734,6 +730,8 @@ export default function RoutePanel({
                         <CornerUpLeft className="w-4 h-4" />
                       ) : step.kind === "right" ? (
                         <CornerUpRight className="w-4 h-4" />
+                      ) : step.kind === "uturn" ? (
+                        <Undo2 className="w-4 h-4" />
                       ) : step.kind === "arrive" ? (
                         <MapPin className="w-4 h-4" />
                       ) : (

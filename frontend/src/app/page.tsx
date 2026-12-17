@@ -5,8 +5,11 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Building2,
+  Check,
   CheckCircle2,
   ChevronLeft,
+  Copy,
+  ExternalLink,
   Headphones,
   Loader2,
   LocateFixed,
@@ -44,12 +47,22 @@ import {
 } from "@/lib/hospital";
 import type { MapViewMode } from "@/lib/hospital3d";
 import {
+  getOrCreateAnalyticsSessionId,
+  normalizeSearchQuery,
+  shouldRecordPageView,
+  shouldRecordQrScan,
+  shouldTrackAnalyticsContext,
+  trackAnalyticsEvent,
+} from "@/lib/analytics";
+import {
   buildActiveNavigationSteps,
   computeRouteProgress,
+  extractRouteEdgeIntervals,
   samplePointAtDistance,
   speakNavigation,
   stopThaiNavigationSpeech,
   unlockSpeechSynthesis,
+  type RouteEdgeInterval,
 } from "@/lib/navigation";
 import { rankBuildingsByQuery } from "@/lib/search";
 import {
@@ -82,8 +95,10 @@ import MobileBottomSheet, {
 } from "@/components/MobileBottomSheet";
 import type { Public3DMapLiveController } from "@/components/maps/Public3DMap";
 import {
+  ARRIVAL_DISTANCE_M,
   COLD_START_MAX_ACCURACY_M,
   GOOD_ACCURACY_M,
+  MAX_GPS_READING_AGE_MS,
   QR_ANCHOR_RELEASE_MOVE_M,
   REROUTE_COOLDOWN_MS,
   REROUTE_DISTANCE_M,
@@ -102,6 +117,18 @@ import {
   type MotionPermissionResult,
   type StepDetectorStatus,
 } from "@/utils/stepDetector";
+import {
+  clearActiveNavSession,
+  loadActiveNavSession,
+  saveActiveNavSession,
+} from "@/utils/navSessionStorage";
+import {
+  IN_APP_BROWSER_DISMISSED_KEY,
+  copyUrlToClipboard,
+  detectInAppBrowser,
+  getInAppBrowserLabel,
+  type InAppBrowserKind,
+} from "@/utils/browserCompat";
 
 function MapLoadingFallback() {
   const { t } = useLanguage();
@@ -131,7 +158,7 @@ type PanelView = "none" | "buildings" | "detail" | "route" | "services";
 const SNAP_THRESHOLD_METERS = 10;
 const REROUTE_OFF_PATH_METERS = REROUTE_DISTANCE_M;
 const REROUTE_MIN_MOVE_METERS = 8;
-const ARRIVAL_THRESHOLD_METERS = 15;
+const ARRIVAL_THRESHOLD_METERS = ARRIVAL_DISTANCE_M;
 
 export default function HomePage() {
   return (
@@ -177,6 +204,8 @@ function HomePageContent() {
   const [qrOriginNode, setQrOriginNode] = useState<MapNode | null>(null);
   const [closedQrOriginNotice, setClosedQrOriginNotice] = useState<MapNode | null>(null);
   const [qrBannerDismissed, setQrBannerDismissed] = useState(false);
+  const [qrFocusTrigger, setQrFocusTrigger] = useState(0);
+  const [isAnnouncementBannerVisible, setIsAnnouncementBannerVisible] = useState(false);
   const [previewVersionId, setPreviewVersionId] = useState<number | null>(null);
   const hasQrStartNodeRef = useRef<boolean>(false);
   const previewVersionIdRef = useRef<number | null>(null);
@@ -232,6 +261,10 @@ function HomePageContent() {
   const routeLockStateRef = useRef<RouteLockState>("OFF_PATH");
   const [liveLockedDisplayS, setLiveLockedDisplayS] = useState<number | null>(null);
   const [liveOffPathDistanceM, setLiveOffPathDistanceM] = useState<number>(0);
+  const liveOffPathDistanceMRef = useRef<number>(0);
+  const lastValidGpsTimestampRef = useRef<number>(0);
+  const rerouteFailStreakRef = useRef<number>(0);
+  const rerouteBlockedUntilRef = useRef<number>(0);
   const [userGpsCoords, setUserGpsCoords] =
     useState<[number, number]>(HOSPITAL_CENTER);
   const [gpsAccuracyMeters, setGpsAccuracyMeters] = useState<number | null>(null);
@@ -278,7 +311,9 @@ function HomePageContent() {
   const hasAbsoluteCompassRef = useRef<boolean>(false);
   const receivedAbsoluteCompassRef = useRef<boolean>(false);
   const lastCompassAtRef = useRef<number>(0);
+  const lastCompassEventPerfRef = useRef<number>(0);
   const lastCompassDebugCommitAtRef = useRef<number>(0);
+  const outdoorCourseSinceRef = useRef<number | null>(null);
   const hasInitialGpsFixRef = useRef<boolean>(false);
   const gpsFilterRef = useRef<HospitalGpsFilter | null>(null);
   if (!gpsFilterRef.current) {
@@ -289,6 +324,31 @@ function HomePageContent() {
   const weakSignalSinceRef = useRef<number | null>(null);
   const lastWatchPositionAtRef = useRef<number>(0);
   const navStartedAtRef = useRef<number>(0);
+  const navResumedAtRef = useRef<number>(0);
+  const lastWatchRestartAtRef = useRef<number>(0);
+  const [gpsWatchRestartSeq, setGpsWatchRestartSeq] = useState<number>(0);
+  const wakeLockSentinelRef = useRef<WakeLockSentinel | null>(null);
+  const wakeLockRequestingRef = useRef<boolean>(false);
+
+  // Phase 3: Offline state, In-App Browser hint (SSR-safe defaults), and GPS-denied Manual Step Mode
+  const [isOffline, setIsOffline] = useState<boolean>(false);
+  const isOfflineRef = useRef<boolean>(false);
+  const pendingOfflineRerouteRef = useRef<{
+    targetId: number;
+    queuedAtMs: number;
+  } | null>(null);
+  const onlineRetryTimerRef = useRef<number | null>(null);
+  const [inAppBrowser, setInAppBrowser] = useState<InAppBrowserKind | null>(null);
+  const [inAppBannerDismissed, setInAppBannerDismissed] = useState<boolean>(false);
+  const [inAppLinkCopied, setInAppLinkCopied] = useState<boolean>(false);
+  const inAppCopyTimerRef = useRef<number | null>(null);
+  const [gpsUnavailableReason, setGpsUnavailableReason] = useState<
+    "permission_denied" | "unavailable" | null
+  >(null);
+  const [isManualStepMode, setIsManualStepMode] = useState<boolean>(false);
+  const isManualStepModeRef = useRef<boolean>(false);
+  const [manualStepIndex, setManualStepIndex] = useState<number>(0);
+
   const qrAnchorCoordsRef = useRef<[number, number] | null>(null);
   const qrAnchorMediumConfirmCountRef = useRef<number>(0);
   const skipNextOriginRouteFetchRef = useRef<boolean>(false);
@@ -319,6 +379,10 @@ function HomePageContent() {
   const [isPreviewingRoute, setIsPreviewingRoute] = useState(false);
   const [landmarks, setLandmarks] = useState<NavigationLandmark[]>([]);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const voiceEnabledRef = useRef<boolean>(true);
+  useEffect(() => {
+    voiceEnabledRef.current = voiceEnabled;
+  }, [voiceEnabled]);
   const [isSimulatingWalk, setIsSimulatingWalk] = useState(false);
   const [recenterTrigger, setRecenterTrigger] = useState(0);
   const simDistanceRef = useRef<number>(0);
@@ -359,10 +423,22 @@ function HomePageContent() {
   const lastNavGpsCommitAtRef = useRef<number>(0);
   const lastCompassStateAtRef = useRef<number>(0);
   const activeRoutePathRef = useRef<[number, number][] | null>(null);
+  const routeEdgeIntervalsRef = useRef<RouteEdgeInterval[]>([]);
+  const nearbyWalkwaySegments = useMemo<[number, number][][]>(
+    () => walkwayEdges.map((edge) => [edge.from, edge.to]),
+    [walkwayEdges]
+  );
+  const nearbyWalkwaySegmentsRef = useRef<[number, number][][]>(nearbyWalkwaySegments);
+  useEffect(() => {
+    nearbyWalkwaySegmentsRef.current = nearbyWalkwaySegments;
+  }, [nearbyWalkwaySegments]);
   const targetBuildingRef = useRef<MapNode | null>(null);
   const originModeRef = useRef<"gps" | "building">("gps");
   const mockGpsEnabledRef = useRef<boolean>(false);
   const isMockWalkingRef = useRef<boolean>(false);
+  const mapViewModeRef = useRef<MapViewMode>("3d");
+  const qrScanTrackedRef = useRef<boolean>(false);
+  const trackedZeroSearchesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     isNavigatingRef.current = isNavigating;
@@ -389,11 +465,24 @@ function HomePageContent() {
   }, [mockGpsEnabled]);
 
   useEffect(() => {
+    mapViewModeRef.current = mapViewMode;
+  }, [mapViewMode]);
+
+  useEffect(() => {
     isMockWalkingRef.current = isMockWalking;
   }, [isMockWalking]);
 
   useEffect(() => {
+    isManualStepModeRef.current = isManualStepMode;
+  }, [isManualStepMode]);
+
+  useEffect(() => {
+    isOfflineRef.current = isOffline;
+  }, [isOffline]);
+
+  useEffect(() => {
     activeRoutePathRef.current = routeData?.path ?? null;
+    routeEdgeIntervalsRef.current = extractRouteEdgeIntervals(routeData);
     gpsFilterRef.current?.notifyRouteChanged();
     mapControllerRef.current?.resetLiveGlide();
 
@@ -415,7 +504,12 @@ function HomePageContent() {
       routeLockStateRef.current = seeded.routeLockState;
       setRouteLockState(seeded.routeLockState);
       setLiveLockedDisplayS(seeded.lockedProgressS);
-      setLiveOffPathDistanceM(seeded.distanceFromRouteMeters);
+      const seededOffPath =
+        seeded.routeLockState === "OFF_PATH"
+          ? Math.max(0, Math.round(seeded.distanceFromRouteMeters))
+          : 0;
+      liveOffPathDistanceMRef.current = seededOffPath;
+      setLiveOffPathDistanceM(seededOffPath);
       if (
         seeded.routeLockState === "ON_PATH_LOCKED" &&
         seeded.lockedProgressS !== null
@@ -442,6 +536,7 @@ function HomePageContent() {
     routeLockStateRef.current = "OFF_PATH";
     setRouteLockState("OFF_PATH");
     setLiveLockedDisplayS(null);
+    liveOffPathDistanceMRef.current = 0;
     setLiveOffPathDistanceM(0);
   }, [routeData]);
 
@@ -449,10 +544,40 @@ function HomePageContent() {
     setLiveLockedDisplayS(displayS);
   }, []);
 
-  // Arrival Detection Modal state
+  // Arrival Detection Modal state (latched per navigation session so GPS drift never reverts UI)
   const [showArrivalModal, setShowArrivalModal] = useState(false);
   const [hasArrivedCurrentTarget, setHasArrivedCurrentTarget] = useState(false);
+  const [arrivedDistanceMeters, setArrivedDistanceMeters] = useState<number | null>(null);
+  const hasArrivedRef = useRef<boolean>(false);
   const dismissedArrivalKeyRef = useRef<string | null>(null);
+
+  const latchArrival = useCallback((exactDistM: number | null) => {
+    const cappedDist =
+      typeof exactDistM === "number" && Number.isFinite(exactDistM)
+        ? Math.min(ARRIVAL_THRESHOLD_METERS, Math.max(0, exactDistM))
+        : 0;
+    if (!hasArrivedRef.current) {
+      hasArrivedRef.current = true;
+      setHasArrivedCurrentTarget(true);
+      setArrivedDistanceMeters(cappedDist);
+    }
+    pendingOfflineRerouteRef.current = null;
+    if (onlineRetryTimerRef.current !== null) {
+      window.clearTimeout(onlineRetryTimerRef.current);
+      onlineRetryTimerRef.current = null;
+    }
+    clearActiveNavSession();
+    setIsMockWalking(false);
+    setIsSimulatingWalk(false);
+    const targetId = targetBuildingRef.current?.id;
+    if (
+      !isGuidedTourModeRef.current &&
+      targetId !== undefined &&
+      dismissedArrivalKeyRef.current !== `${targetId}`
+    ) {
+      setShowArrivalModal(true);
+    }
+  }, []);
 
   // Auto-reroute cooldown & AbortController to cancel stale /api/route requests on rapid building switches
   const lastRerouteAtRef = useRef<number>(0);
@@ -601,6 +726,30 @@ function HomePageContent() {
     if (!routeData?.path || routeData.path.length === 0 || navSteps.length === 0) {
       return null;
     }
+    if (isManualStepMode) {
+      const safeIdx = Math.max(0, Math.min(navSteps.length - 1, manualStepIndex));
+      const selectedStep = navSteps[safeIdx];
+      const baseProg = computeRouteProgress(
+        selectedStep.point,
+        routeData.path,
+        navSteps,
+        ARRIVAL_THRESHOLD_METERS,
+        {
+          lockedProgressS: selectedStep.startDistanceM,
+          rawDistanceFromPathM: 0,
+          forceArrived: false,
+        }
+      );
+      if (!baseProg) return null;
+      return {
+        ...baseProg,
+        activeStepIndex: safeIdx,
+        activeStep: selectedStep,
+        nextStep: safeIdx < navSteps.length - 1 ? navSteps[safeIdx + 1] : null,
+        distanceToNextTurnM: Math.max(0, Math.round(selectedStep.segmentLengthM)),
+        hasArrived: false,
+      };
+    }
     if (isLiveLockedNav && liveLockedDisplayS !== null) {
       return computeRouteProgress(
         displayOriginCoords,
@@ -610,6 +759,7 @@ function HomePageContent() {
         {
           lockedProgressS: liveLockedDisplayS,
           rawDistanceFromPathM: liveOffPathDistanceM,
+          forceArrived: hasArrivedCurrentTarget,
         }
       );
     }
@@ -617,16 +767,22 @@ function HomePageContent() {
       rawOriginCoords,
       routeData.path,
       navSteps,
-      ARRIVAL_THRESHOLD_METERS
+      ARRIVAL_THRESHOLD_METERS,
+      {
+        forceArrived: hasArrivedCurrentTarget,
+      }
     );
   }, [
     rawOriginCoords,
     displayOriginCoords,
     routeData,
     navSteps,
+    isManualStepMode,
+    manualStepIndex,
     isLiveLockedNav,
     liveLockedDisplayS,
     liveOffPathDistanceM,
+    hasArrivedCurrentTarget,
   ]);
 
   const effectiveNearbyHeading =
@@ -649,15 +805,15 @@ function HomePageContent() {
     lang,
   ]);
 
-  // 2. Real-time distance to destination arrival point (Orange arrival doorway if present, fallback to Green building center)
-  const distanceToTargetMeters = useMemo(() => {
+  // 2. Exact red destination pin coordinates (identical to Public3DMap target pin marker)
+  const destinationPinCoords: [number, number] | null = useMemo(() => {
     if (!targetBuilding) return null;
     let destLat = targetBuilding.lat;
     let destLng = targetBuilding.lng;
     const isRouteForTarget =
       routeData &&
       (routeData.target_building_id ?? routeData.target_building?.id) ===
-      targetBuilding.id;
+        targetBuilding.id;
     if (isRouteForTarget) {
       if (
         typeof routeData.arrival_lat === "number" &&
@@ -673,13 +829,24 @@ function HomePageContent() {
         destLng = lastPt[1];
       }
     }
+    return [destLat, destLng];
+  }, [targetBuilding, routeData]);
+
+  const destinationPinCoordsRef = useRef<[number, number] | null>(destinationPinCoords);
+  useEffect(() => {
+    destinationPinCoordsRef.current = destinationPinCoords;
+  }, [destinationPinCoords]);
+
+  // Real-time distance to the red destination pin
+  const distanceToTargetMeters = useMemo(() => {
+    if (!destinationPinCoords) return null;
     return calculateDistanceMeters(
       displayOriginCoords[0],
       displayOriginCoords[1],
-      destLat,
-      destLng
+      destinationPinCoords[0],
+      destinationPinCoords[1]
     );
-  }, [displayOriginCoords, targetBuilding, routeData]);
+  }, [displayOriginCoords, destinationPinCoords]);
 
   const effectiveOriginLabel = useMemo(() => {
     if (mockGpsEnabled) {
@@ -821,8 +988,6 @@ function HomePageContent() {
       }
 
       const nowWallMs = Date.now();
-      lastWatchPositionAtRef.current = nowWallMs;
-
       const rawLat = pos.coords.latitude;
       const rawLng = pos.coords.longitude;
       const accuracy =
@@ -834,6 +999,32 @@ function HomePageContent() {
         typeof pos.timestamp === "number" && pos.timestamp > 0
           ? pos.timestamp
           : nowWallMs;
+
+      // Reject stale (> 8s during active navigation or while QR anchor is active) or out-of-order
+      // OS-cached GPS fixes so they never corrupt dtSec or prematurely release a scanned QR anchor.
+      // Never blocks Mock GPS or Walk Simulation.
+      if (!mockGpsEnabledRef.current) {
+        const isOutOfOrder =
+          lastValidGpsTimestampRef.current > 0 &&
+          readingTimestamp <= lastValidGpsTimestampRef.current;
+        const isStaleCached =
+          (isNavigatingRef.current || Boolean(qrAnchorCoordsRef.current)) &&
+          nowWallMs - readingTimestamp > MAX_GPS_READING_AGE_MS;
+        if (isOutOfOrder || isStaleCached) {
+          if (debugGpsEnabledRef.current) {
+            setGpsDebugInfo((prev) => ({
+              ...prev,
+              rawCoords: [rawLat, rawLng],
+              rawAccuracy: roundedAccuracy,
+              rawTimestamp: readingTimestamp,
+              reason: "stale_timestamp",
+            }));
+          }
+          return false;
+        }
+      }
+
+      lastWatchPositionAtRef.current = nowWallMs;
 
       if (lastGpsAccuracyRef.current !== roundedAccuracy) {
         lastGpsAccuracyRef.current = roundedAccuracy;
@@ -873,11 +1064,38 @@ function HomePageContent() {
 
       setIsOutsideHospital(false);
 
-      // QR-code fixed starting point protection:
-      // - Outside navigation: hold until good outdoor GPS (<= 15m) confirms walking >= 12m away.
+      const filter = gpsFilterRef.current;
+      if (!filter) return false;
+
+      const hasFreshCompassForFilter =
+        hasAbsoluteCompassRef.current &&
+        nowWallMs - lastCompassAtRef.current < 4000;
+      const filterProcessOptions = {
+        activeRoutePath: activeRoutePathRef.current,
+        isNavigating: isNavigatingRef.current,
+        isMockGps: mockGpsEnabledRef.current,
+        nowMs: nowWallMs,
+        compassHeadingDeg: hasFreshCompassForFilter
+          ? liveHeadingRef.current
+          : null,
+        destinationCoords: destinationPinCoordsRef.current,
+        routeIntervals: routeEdgeIntervalsRef.current,
+        nearbyWalkwaySegments: nearbyWalkwaySegmentsRef.current,
+      };
+      const readingInput = {
+        lat: rawLat,
+        lng: rawLng,
+        accuracy,
+        timestamp: readingTimestamp,
+      };
+
+      // QR-code fixed starting point protection with Soft-Handoff:
+      // - Outside navigation: hold until trustworthy outdoor GPS (<= 18m) confirms walking >= 12m away.
       // - During active navigation under covered walkways: also allow release on 2 consecutive
-      //   medium-tier fixes (<= 35m) clearly past max(12m, accuracy * 0.85) so the arrow never
-      //   stays permanently frozen at the QR stand under roofed corridors.
+      //   medium-tier fixes (<= 35m) clearly past max(12m, accuracy * 0.85).
+      // - On release: call releaseQrAnchorWithBlend() ONCE (preserving ON_PATH_LOCKED, currentS & PDR)
+      //   instead of destructive reset(null) or double-calling filter.process().
+      let result: ReturnType<HospitalGpsFilter["process"]>;
       const activeQrAnchor = qrAnchorCoordsRef.current;
       if (activeQrAnchor && !fromLocateTap) {
         const distFromQr = calculateDistanceMeters(
@@ -887,7 +1105,7 @@ function HomePageContent() {
           rawLng
         );
         const goodRelease =
-          accuracy <= GOOD_ACCURACY_M && distFromQr >= QR_ANCHOR_RELEASE_MOVE_M;
+          accuracy <= 18 && distFromQr >= QR_ANCHOR_RELEASE_MOVE_M;
         const coveredWalkwayCandidate =
           isNavigatingRef.current &&
           accuracy <= 35 &&
@@ -906,6 +1124,7 @@ function HomePageContent() {
         }
 
         if (!shouldReleaseQrAnchor) {
+          lastValidGpsTimestampRef.current = readingTimestamp;
           const anchorTier: GpsSignalTier =
             accuracy <= GOOD_ACCURACY_M
               ? "good"
@@ -943,34 +1162,13 @@ function HomePageContent() {
           return true;
         }
 
-        // Confirmed walking away from QR anchor -> release anchor cleanly
+        // Confirmed walking away from QR anchor -> smooth soft-handoff (single evaluation for this fix)
         qrAnchorMediumConfirmCountRef.current = 0;
         qrAnchorCoordsRef.current = null;
-        gpsFilterRef.current?.reset(null);
+        result = filter.releaseQrAnchorWithBlend(readingInput, filterProcessOptions);
+      } else {
+        result = filter.process(readingInput, filterProcessOptions);
       }
-
-      const filter = gpsFilterRef.current;
-      if (!filter) return false;
-
-      const hasFreshCompassForFilter =
-        hasAbsoluteCompassRef.current &&
-        nowWallMs - lastCompassAtRef.current < 4000;
-      const result = filter.process(
-        {
-          lat: rawLat,
-          lng: rawLng,
-          accuracy,
-          timestamp: readingTimestamp,
-        },
-        {
-          activeRoutePath: activeRoutePathRef.current,
-          isNavigating: isNavigatingRef.current,
-          isMockGps: mockGpsEnabledRef.current,
-          compassHeadingDeg: hasFreshCompassForFilter
-            ? liveHeadingRef.current
-            : null,
-        }
-      );
 
       if (gpsSignalTierRef.current !== result.tier) {
         gpsSignalTierRef.current = result.tier;
@@ -1011,7 +1209,7 @@ function HomePageContent() {
       }
 
       if (!result.accepted) {
-        if (!hasInitialGpsFixRef.current) {
+        if (!hasInitialGpsFixRef.current && result.reason !== "stale_timestamp") {
           setGpsStatus("fallback");
           setHasRealGpsFix(false);
           if (fromLocateTap || accuracy > COLD_START_MAX_ACCURACY_M) {
@@ -1027,6 +1225,8 @@ function HomePageContent() {
         return false;
       }
 
+      lastValidGpsTimestampRef.current = readingTimestamp;
+
       if (!hasInitialGpsFixRef.current) {
         hasInitialGpsFixRef.current = true;
         prevMovementCoordsRef.current = result.rawCoords;
@@ -1034,36 +1234,75 @@ function HomePageContent() {
       setHasRealGpsFix(true);
       setGpsStatus("ready");
       setGpsStatusNotice(null);
+      setGpsUnavailableReason(null);
 
       const nextRawCoords = result.rawCoords;
       const nextDisplayCoords = result.displayCoords;
       liveCoordsRef.current = nextRawCoords;
 
-      // Use GPS course heading as fallback when walking (>= 0.5 m/s) and no live compass signal
+      // Outdoor GPS Course-Over-Ground Complementary Fusion & Fallback:
+      // - When walking steadily outdoors (accuracy <= 15m, speed >= 0.8 m/s sustained >= 2s),
+      //   blend GPS course with compass heading to counter magnetic interference near steel/elevators.
+      // - When no live absolute compass exists, use GPS course directly at speed >= 0.5 m/s.
       const hasFreshCompass =
         hasAbsoluteCompassRef.current &&
         nowWallMs - lastCompassAtRef.current < 4000;
       const speed = typeof pos.coords.speed === "number" ? pos.coords.speed : 0;
-      let nextHeading = liveHeadingRef.current;
-      let headingChanged = false;
-      if (
-        !result.isHeld &&
-        !hasFreshCompass &&
+      const hasValidGpsCourse =
         typeof pos.coords.heading === "number" &&
         !Number.isNaN(pos.coords.heading) &&
-        pos.coords.heading >= 0 &&
+        pos.coords.heading >= 0;
+
+      let nextHeading = liveHeadingRef.current;
+      let headingChanged = false;
+
+      const isSteadyOutdoorCourse =
+        !result.isHeld &&
+        hasValidGpsCourse &&
+        accuracy <= GOOD_ACCURACY_M &&
+        speed >= 0.8;
+
+      if (isSteadyOutdoorCourse) {
+        if (outdoorCourseSinceRef.current === null) {
+          outdoorCourseSinceRef.current = nowWallMs;
+        }
+      } else {
+        outdoorCourseSinceRef.current = null;
+      }
+
+      if (
+        isSteadyOutdoorCourse &&
+        outdoorCourseSinceRef.current !== null &&
+        nowWallMs - outdoorCourseSinceRef.current >= 2000
+      ) {
+        const gpsHeading = ((pos.coords.heading as number) % 360 + 360) % 360;
+        const diff = ((gpsHeading - nextHeading + 540) % 360) - 180;
+        const blendWeight = hasFreshCompass ? 0.35 : 0.55;
+        nextHeading = ((nextHeading + diff * blendWeight) % 360 + 360) % 360;
+        liveHeadingRef.current = nextHeading;
+        headingChanged = true;
+        if (isNavigatingRef.current) {
+          mapControllerRef.current?.updateCompassHeading(nextHeading);
+        }
+      } else if (
+        !result.isHeld &&
+        !hasFreshCompass &&
+        hasValidGpsCourse &&
         (speed >= 0.5 || pos.coords.speed === null)
       ) {
-        const gpsHeading = ((pos.coords.heading % 360) + 360) % 360;
+        const gpsHeading = ((pos.coords.heading as number) % 360 + 360) % 360;
         const diff = ((gpsHeading - nextHeading + 540) % 360) - 180;
         nextHeading = ((nextHeading + diff * 0.45) % 360 + 360) % 360;
         liveHeadingRef.current = nextHeading;
         headingChanged = true;
       }
 
-      // Hysteresis Auto-Reroute Guard (strictly requires accuracy <= 20m & sustained off-route)
+      // Hysteresis Auto-Reroute Guard (strictly requires accuracy <= 25m, sustained off-route, backoff elapsed, and not yet arrived)
       if (
         result.shouldReroute &&
+        nowWallMs >= rerouteBlockedUntilRef.current &&
+        !result.hasArrived &&
+        !hasArrivedRef.current &&
         !isAutoReroutingRef.current &&
         isNavigatingRef.current &&
         originModeRef.current === "gps" &&
@@ -1073,20 +1312,52 @@ function HomePageContent() {
         targetBuildingRef.current
       ) {
         const target = targetBuildingRef.current;
-        const distToTarget = calculateDistanceMeters(
-          nextDisplayCoords[0],
-          nextDisplayCoords[1],
-          target.lat,
-          target.lng
-        );
-        if (distToTarget >= ARRIVAL_THRESHOLD_METERS) {
-          lastRerouteAtRef.current = nowWallMs;
-          lastRerouteOriginRef.current = nextRawCoords;
-          fetchRouteRef.current?.(nextRawCoords, target, { isAutoReroute: true });
+        const destPin = destinationPinCoordsRef.current;
+        const distToTarget = destPin
+          ? calculateDistanceMeters(
+              nextDisplayCoords[0],
+              nextDisplayCoords[1],
+              destPin[0],
+              destPin[1]
+            )
+          : calculateDistanceMeters(
+              nextDisplayCoords[0],
+              nextDisplayCoords[1],
+              target.lat,
+              target.lng
+            );
+        if (distToTarget > ARRIVAL_THRESHOLD_METERS) {
+          if (isOfflineRef.current || (typeof navigator !== "undefined" && navigator.onLine === false)) {
+            pendingOfflineRerouteRef.current = {
+              targetId: target.id,
+              queuedAtMs: nowWallMs,
+            };
+            rerouteBlockedUntilRef.current = nowWallMs + REROUTE_COOLDOWN_MS;
+            gpsFilterRef.current?.markRerouteTriggered(nowWallMs);
+            setAutoRerouteError(
+              langRef.current === "en"
+                ? "Offline — keeping current route, will recalculate when back online"
+                : "ไม่มีสัญญาณอินเทอร์เน็ต · ใช้เส้นทางเดิมต่อและจะปรับเส้นทางเมื่อกลับมาออนไลน์"
+            );
+            if (autoRerouteErrorTimerRef.current !== null) {
+              window.clearTimeout(autoRerouteErrorTimerRef.current);
+            }
+            autoRerouteErrorTimerRef.current = window.setTimeout(() => {
+              setAutoRerouteError(null);
+              autoRerouteErrorTimerRef.current = null;
+            }, 4500);
+          } else {
+            lastRerouteAtRef.current = nowWallMs;
+            lastRerouteOriginRef.current = nextRawCoords;
+            fetchRouteRef.current?.(nextRawCoords, target, { isAutoReroute: true });
+          }
         }
       }
 
       if (isNavigatingRef.current) {
+        if (result.hasArrived) {
+          latchArrival(result.distanceToDestinationMeters);
+        }
         if (routeLockStateRef.current !== result.routeLockState) {
           routeLockStateRef.current = result.routeLockState;
           setRouteLockState(result.routeLockState);
@@ -1094,12 +1365,29 @@ function HomePageContent() {
         if (result.routeLockState === "ON_PATH_LOCKED") {
           setRouteError(null);
           setAutoRerouteError(null);
+          pendingOfflineRerouteRef.current = null;
+          if (onlineRetryTimerRef.current !== null) {
+            window.clearTimeout(onlineRetryTimerRef.current);
+            onlineRetryTimerRef.current = null;
+          }
           if (autoRerouteErrorTimerRef.current !== null) {
             window.clearTimeout(autoRerouteErrorTimerRef.current);
             autoRerouteErrorTimerRef.current = null;
           }
+          if (liveOffPathDistanceMRef.current !== 0) {
+            liveOffPathDistanceMRef.current = 0;
+            setLiveOffPathDistanceM(0);
+          }
+        } else {
+          const roundedOffPathM = Math.max(
+            0,
+            Math.round(result.distanceFromRouteMeters)
+          );
+          if (Math.abs(roundedOffPathM - liveOffPathDistanceMRef.current) >= 1) {
+            liveOffPathDistanceMRef.current = roundedOffPathM;
+            setLiveOffPathDistanceM(roundedOffPathM);
+          }
         }
-        setLiveOffPathDistanceM(result.distanceFromRouteMeters);
 
         // Drive 60 FPS locked route glide (or OFF_PATH fallback) imperatively with zero per-frame React overhead
         mapControllerRef.current?.updateLockedRouteTarget({
@@ -1148,7 +1436,7 @@ function HomePageContent() {
       }
       return true;
     },
-    []
+    [latchArrival]
   );
 
   /**
@@ -1229,6 +1517,7 @@ function HomePageContent() {
         // Force a fresh live fix when user explicitly taps "ตำแหน่งฉัน"
         qrAnchorCoordsRef.current = null;
         hasInitialGpsFixRef.current = false;
+        lastValidGpsTimestampRef.current = 0;
         gpsFilterRef.current?.reset(null);
         setGpsStatusNotice(null);
       }
@@ -1236,6 +1525,7 @@ function HomePageContent() {
       if (!navigator.geolocation) {
         setGpsStatus("fallback");
         setHasRealGpsFix(false);
+        setGpsUnavailableReason("unavailable");
         if (fromUserGesture) {
           setGpsStatusNotice({
             kind: "unavailable",
@@ -1274,6 +1564,7 @@ function HomePageContent() {
             setHasRealGpsFix(false);
           }
           const isDenied = err?.code === 1;
+          setGpsUnavailableReason(isDenied ? "permission_denied" : "unavailable");
           if (fromUserGesture) {
             setGpsStatusNotice({
               kind: isDenied ? "permission_denied" : "unavailable",
@@ -1363,6 +1654,71 @@ function HomePageContent() {
     });
     acquireGpsLocation(false);
 
+    if (
+      typeof window !== "undefined" &&
+      shouldTrackAnalyticsContext({
+        pathname: window.location.pathname,
+        search: window.location.search,
+        isOffline: typeof navigator !== "undefined" && navigator.onLine === false,
+        isMockGps: mockGpsEnabledRef.current,
+      }) &&
+      shouldRecordPageView(Date.now())
+    ) {
+      trackAnalyticsEvent({
+        event_type: "page_view",
+        map_view_mode: mapViewModeRef.current,
+      });
+    }
+
+    // Phase 3: Restore active navigation session snapshot on accidental tab reload (TTL 45 min)
+    // Allows restore when no conflicting deep-link exists, or when ?start_node= matches the saved QR origin.
+    const restoredSession = loadActiveNavSession();
+    const canRestoreSession =
+      Boolean(restoredSession) &&
+      !previewVersionIdRef.current &&
+      sharedTargetId === null &&
+      (qrNodeId === null || restoredSession?.qrOriginNode?.id === qrNodeId);
+
+    if (canRestoreSession && restoredSession) {
+      skipNextOriginRouteFetchRef.current = true;
+      setTargetBuilding(restoredSession.targetBuilding);
+      setRouteData(restoredSession.routeData);
+      setOriginMode(restoredSession.originMode);
+      setOriginBuildingId(restoredSession.originBuildingId);
+      setVoiceEnabled(restoredSession.preferences.voiceEnabled);
+      setHeadingUpMode(restoredSession.preferences.headingUpMode);
+      setMapViewMode(restoredSession.preferences.mapViewMode);
+      if (restoredSession.qrOriginNode) {
+        setQrOriginNode(restoredSession.qrOriginNode);
+        setQrBannerDismissed(true);
+      }
+      qrAnchorMediumConfirmCountRef.current = 0;
+      qrAnchorCoordsRef.current = restoredSession.qrAnchorCoords;
+      const seedCoord =
+        restoredSession.qrAnchorCoords ?? restoredSession.routeData.path[0];
+      if (seedCoord) {
+        liveCoordsRef.current = seedCoord;
+        setUserGpsCoords(seedCoord);
+        gpsFilterRef.current?.reset(seedCoord);
+        const seeded = gpsFilterRef.current?.seedNavigationStart(
+          seedCoord,
+          12,
+          restoredSession.routeData.path
+        );
+        routeLockStateRef.current = seeded?.routeLockState ?? "OFF_PATH";
+        setRouteLockState(routeLockStateRef.current);
+        setLiveLockedDisplayS(seeded?.lockedProgressS ?? null);
+        setLiveOffPathDistanceM(seeded?.distanceFromRouteMeters ?? 0);
+      }
+      navStartedAtRef.current = Date.now();
+      navResumedAtRef.current = Date.now();
+      setPanelView("route");
+      setSheetDetent("peek");
+      setFollowUser(true);
+      setIsNavigating(true);
+      return;
+    }
+
     if (qrNodeId !== null) {
       api
         .get<MapNode>(`/api/nodes/${qrNodeId}`)
@@ -1383,9 +1739,35 @@ function HomePageContent() {
             }
             setClosedQrOriginNotice(null);
             setQrOriginNode(node);
+            if (!qrScanTrackedRef.current) {
+              qrScanTrackedRef.current = true;
+              const canTrackQr =
+                typeof window !== "undefined" &&
+                shouldTrackAnalyticsContext({
+                  pathname: window.location.pathname,
+                  search: window.location.search,
+                  isOffline:
+                    typeof navigator !== "undefined" && navigator.onLine === false,
+                  isMockGps: mockGpsEnabledRef.current,
+                });
+              if (
+                canTrackQr &&
+                shouldRecordQrScan(getOrCreateAnalyticsSessionId(), node.id)
+              ) {
+                trackAnalyticsEvent(
+                  {
+                    event_type: "qr_scan",
+                    origin_node_id: node.id,
+                    map_view_mode: mapViewModeRef.current,
+                  },
+                  { isMockGps: mockGpsEnabledRef.current }
+                );
+              }
+            }
             setQrBannerDismissed(false);
             setOriginMode("building");
             setOriginBuildingId(node.id);
+            setFollowUser(false);
             setFocusedNode(node);
             qrAnchorMediumConfirmCountRef.current = 0;
             qrAnchorCoordsRef.current = [node.lat, node.lng];
@@ -1478,24 +1860,30 @@ function HomePageContent() {
     requestTranslations,
   ]);
 
-  // Continuous Real-Time GPS Watch whenever in live GPS mode (paused during Mock GPS or Simulate Walk)
+  // Continuous Real-Time GPS Watch whenever in live GPS mode (paused during Mock GPS, Simulate Walk, or Manual Step Mode)
   useEffect(() => {
     if (
       typeof window === "undefined" ||
       !navigator.geolocation ||
       originMode !== "gps" ||
       mockGpsEnabled ||
-      isSimulatingWalk
+      isSimulatingWalk ||
+      isManualStepMode
     ) {
       return;
     }
 
+    lastValidGpsTimestampRef.current = 0;
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
         applyLiveGpsPosition(pos);
       },
-      () => {
-        // Keep last known position gracefully on temporary GPS hiccup
+      (err) => {
+        if (err?.code === 1) {
+          setGpsUnavailableReason("permission_denied");
+        } else if (err?.code === 2 && !hasInitialGpsFixRef.current) {
+          setGpsUnavailableReason("unavailable");
+        }
       },
       {
         enableHighAccuracy: true,
@@ -1506,8 +1894,16 @@ function HomePageContent() {
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
+      lastValidGpsTimestampRef.current = 0;
     };
-  }, [originMode, mockGpsEnabled, isSimulatingWalk, applyLiveGpsPosition]);
+  }, [
+    originMode,
+    mockGpsEnabled,
+    isSimulatingWalk,
+    isManualStepMode,
+    gpsWatchRestartSeq,
+    applyLiveGpsPosition,
+  ]);
 
   // Stale GPS Timeout (11s silence under roofs) & Weak Signal Persistence (5s) Guard during Real Navigation
   useEffect(() => {
@@ -1516,6 +1912,7 @@ function HomePageContent() {
       isGuidedTourMode ||
       isSimulatingWalk ||
       mockGpsEnabled ||
+      isManualStepMode ||
       originMode !== "gps"
     ) {
       weakSignalSinceRef.current = null;
@@ -1527,7 +1924,8 @@ function HomePageContent() {
       const now = Date.now();
       const lastRefMs = Math.max(
         lastWatchPositionAtRef.current,
-        navStartedAtRef.current
+        navStartedAtRef.current,
+        navResumedAtRef.current
       );
 
       // Edge Case 2: If no watchPosition callback arrives for > 11s under a covered roof,
@@ -1559,7 +1957,274 @@ function HomePageContent() {
     isGuidedTourMode,
     isSimulatingWalk,
     mockGpsEnabled,
+    isManualStepMode,
     originMode,
+  ]);
+
+  // Phase 3.1: Screen Wake Lock API (auto-acquire during active navigation, release on arrival/end/unmount, re-acquire on visibilitychange)
+  const releaseWakeLock = useCallback(() => {
+    const sentinel = wakeLockSentinelRef.current;
+    wakeLockSentinelRef.current = null;
+    if (!sentinel) return;
+    try {
+      if (!sentinel.released) {
+        void sentinel.release().catch(() => {
+          // Ignore release errors on browser tab teardown
+        });
+      }
+    } catch {
+      // Ignore unsupported sentinel state
+    }
+  }, []);
+
+  const acquireWakeLock = useCallback(async () => {
+    if (
+      typeof window === "undefined" ||
+      typeof document === "undefined" ||
+      typeof navigator === "undefined" ||
+      !("wakeLock" in navigator) ||
+      typeof navigator.wakeLock?.request !== "function"
+    ) {
+      return;
+    }
+    if (
+      document.visibilityState !== "visible" ||
+      !isNavigatingRef.current ||
+      hasArrivedRef.current ||
+      wakeLockRequestingRef.current
+    ) {
+      return;
+    }
+    if (wakeLockSentinelRef.current && !wakeLockSentinelRef.current.released) {
+      return;
+    }
+    wakeLockRequestingRef.current = true;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      if (
+        !isNavigatingRef.current ||
+        hasArrivedRef.current ||
+        document.visibilityState !== "visible"
+      ) {
+        void sentinel.release().catch(() => {});
+        return;
+      }
+      const handleSentinelRelease = () => {
+        if (wakeLockSentinelRef.current === sentinel) {
+          wakeLockSentinelRef.current = null;
+        }
+      };
+      sentinel.addEventListener("release", handleSentinelRelease, { once: true });
+      wakeLockSentinelRef.current = sentinel;
+    } catch {
+      // Silently ignore unsupported browsers, background tabs, or low-battery OS rejections
+    } finally {
+      wakeLockRequestingRef.current = false;
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isNavigating && !hasArrivedCurrentTarget) {
+      void acquireWakeLock();
+      return () => {
+        releaseWakeLock();
+      };
+    }
+    releaseWakeLock();
+  }, [isNavigating, hasArrivedCurrentTarget, acquireWakeLock, releaseWakeLock]);
+
+  // Phase 3.2: Mobile Lifecycle Recovery (visibilitychange & pageshow during active navigation)
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof document === "undefined" || !isNavigating) {
+      return;
+    }
+
+    const handleForegroundResume = (isPersistedPageshow = false) => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      // Reset weak-signal timers so returning from a locked screen never flashes a false Weak Signal alert
+      weakSignalSinceRef.current = null;
+      navResumedAtRef.current = now;
+      setShowWeakSignalPill(false);
+
+      if (isNavigatingRef.current && !hasArrivedRef.current) {
+        void acquireWakeLock();
+      }
+
+      // Cleanly restart watchPosition if live GPS went silent while backgrounded (never in Mock/Tour/Manual Step mode)
+      const isLiveGpsEligible =
+        originModeRef.current === "gps" &&
+        !mockGpsEnabledRef.current &&
+        !isGuidedTourModeRef.current &&
+        !isSimulatingWalkRef.current &&
+        !isManualStepModeRef.current;
+
+      if (
+        isLiveGpsEligible &&
+        (isPersistedPageshow ||
+          lastWatchPositionAtRef.current === 0 ||
+          now - lastWatchPositionAtRef.current >= 5000) &&
+        now - lastWatchRestartAtRef.current >= 2000
+      ) {
+        lastWatchRestartAtRef.current = now;
+        setGpsWatchRestartSeq((n) => n + 1);
+      }
+    };
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        handleForegroundResume(false);
+      }
+    };
+    const onPageShow = (ev: PageTransitionEvent) => {
+      handleForegroundResume(Boolean(ev.persisted));
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("pageshow", onPageShow);
+
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      window.removeEventListener("pageshow", onPageShow);
+    };
+  }, [isNavigating, acquireWakeLock]);
+
+  // Phase 3.3 & 3.4: SSR-safe hydration for online/offline listeners, guarded single online retry & In-App Browser detection
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof navigator === "undefined") return;
+
+    const initialOffline = navigator.onLine === false;
+    isOfflineRef.current = initialOffline;
+    setIsOffline(initialOffline);
+
+    const detectedInApp = detectInAppBrowser(navigator.userAgent);
+    if (detectedInApp) {
+      let dismissed = false;
+      try {
+        dismissed =
+          window.sessionStorage.getItem(IN_APP_BROWSER_DISMISSED_KEY) === "1";
+      } catch {
+        dismissed = false;
+      }
+      setInAppBrowser(detectedInApp);
+      setInAppBannerDismissed(dismissed);
+    }
+
+    const executeQueuedOnlineReroute = (expectedTargetId: number) => {
+      if (
+        isOfflineRef.current ||
+        !isNavigatingRef.current ||
+        hasArrivedRef.current ||
+        isAutoReroutingRef.current ||
+        originModeRef.current !== "gps" ||
+        mockGpsEnabledRef.current ||
+        isGuidedTourModeRef.current ||
+        isSimulatingWalkRef.current ||
+        isManualStepModeRef.current ||
+        routeLockStateRef.current !== "OFF_PATH"
+      ) {
+        return;
+      }
+      const target = targetBuildingRef.current;
+      if (!target || target.id !== expectedTargetId) return;
+      const now = Date.now();
+      lastRerouteAtRef.current = now;
+      lastRerouteOriginRef.current = liveCoordsRef.current;
+      fetchRouteRef.current?.(liveCoordsRef.current, target, {
+        isAutoReroute: true,
+      });
+    };
+
+    const handleOffline = () => {
+      isOfflineRef.current = true;
+      setIsOffline(true);
+      if (onlineRetryTimerRef.current !== null) {
+        window.clearTimeout(onlineRetryTimerRef.current);
+        onlineRetryTimerRef.current = null;
+      }
+    };
+
+    const handleOnline = () => {
+      isOfflineRef.current = false;
+      setIsOffline(false);
+
+      const queued = pendingOfflineRerouteRef.current;
+      if (!queued) return;
+      // Consume queued marker immediately so at most ONE guarded retry fires on reconnect
+      pendingOfflineRerouteRef.current = null;
+
+      if (onlineRetryTimerRef.current !== null) {
+        window.clearTimeout(onlineRetryTimerRef.current);
+        onlineRetryTimerRef.current = null;
+      }
+
+      const now = Date.now();
+      const remainingBackoffMs = Math.max(0, rerouteBlockedUntilRef.current - now);
+      if (remainingBackoffMs > 0) {
+        onlineRetryTimerRef.current = window.setTimeout(() => {
+          onlineRetryTimerRef.current = null;
+          executeQueuedOnlineReroute(queued.targetId);
+        }, remainingBackoffMs);
+      } else {
+        executeQueuedOnlineReroute(queued.targetId);
+      }
+    };
+
+    window.addEventListener("offline", handleOffline);
+    window.addEventListener("online", handleOnline);
+
+    return () => {
+      window.removeEventListener("offline", handleOffline);
+      window.removeEventListener("online", handleOnline);
+      if (onlineRetryTimerRef.current !== null) {
+        window.clearTimeout(onlineRetryTimerRef.current);
+        onlineRetryTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Phase 3.3: Persist active navigation session snapshot ONLY on route/target/nav/preference changes (never per GPS tick)
+  useEffect(() => {
+    if (
+      !isNavigating ||
+      isGuidedTourMode ||
+      mockGpsEnabled ||
+      hasArrivedCurrentTarget ||
+      !targetBuilding ||
+      !routeData ||
+      !routeData.path ||
+      routeData.path.length < 2
+    ) {
+      return;
+    }
+
+    saveActiveNavSession({
+      isNavigating: true,
+      targetBuilding,
+      routeData,
+      originMode,
+      originBuildingId,
+      qrOriginNode,
+      qrAnchorCoords: qrAnchorCoordsRef.current,
+      preferences: {
+        voiceEnabled,
+        headingUpMode,
+        mapViewMode,
+      },
+    });
+  }, [
+    isNavigating,
+    isGuidedTourMode,
+    mockGpsEnabled,
+    hasArrivedCurrentTarget,
+    targetBuilding,
+    routeData,
+    originMode,
+    originBuildingId,
+    qrOriginNode,
+    voiceEnabled,
+    headingUpMode,
+    mapViewMode,
   ]);
 
   // Real-time True-North Compass (iOS webkitCompassHeading + Android deviceorientationabsolute w/ graceful fallback)
@@ -1586,16 +2251,49 @@ function HomePageContent() {
       source: CompassHeadingSource
     ) => {
       if (isSimulatingWalkRef.current) return;
-      hasAbsoluteCompassRef.current = true;
-      lastCompassAtRef.current = Date.now();
+      const isAbsoluteTrueNorth = source !== "fallback";
+      if (isAbsoluteTrueNorth) {
+        hasAbsoluteCompassRef.current = true;
+        lastCompassAtRef.current = Date.now();
+      }
       const normalized = ((heading % 360) + 360) % 360;
+
+      if (!isAbsoluteTrueNorth && isNavigatingRef.current) {
+        if (debugGpsEnabledRef.current) {
+          const nowPerf = performance.now();
+          if (nowPerf - lastCompassDebugCommitAtRef.current >= 220) {
+            lastCompassDebugCommitAtRef.current = nowPerf;
+            setCompassDebugInfo({
+              source,
+              rawDeg: normalized,
+              smoothDeg: null,
+            });
+          }
+        }
+        return;
+      }
 
       const prev = liveHeadingRef.current;
       const diff = ((normalized - prev + 540) % 360) - 180;
+      const nowEventPerf = performance.now();
+      const dtSec =
+        lastCompassEventPerfRef.current > 0
+          ? Math.max(
+              0.008,
+              Math.min(0.25, (nowEventPerf - lastCompassEventPerfRef.current) / 1000)
+            )
+          : 1 / 60;
+      lastCompassEventPerfRef.current = nowEventPerf;
+      const alpha = 1 - Math.exp(-dtSec / 0.18);
+      const maxSlewStep = 180 * dtSec; // Clamp sudden magnetic spikes to max 180 deg/s
+      const clampedStep = Math.max(
+        -maxSlewStep,
+        Math.min(maxSlewStep, diff * alpha)
+      );
       const smoothed =
         Math.abs(diff) < 1.0
           ? prev
-          : ((prev + diff * 0.35) % 360 + 360) % 360;
+          : ((prev + clampedStep) % 360 + 360) % 360;
       liveHeadingRef.current = smoothed;
 
       if (debugGpsEnabledRef.current) {
@@ -1611,21 +2309,14 @@ function HomePageContent() {
       }
 
       if (isNavigatingRef.current) {
-        if (routeLockStateRef.current === "ON_PATH_LOCKED") {
-          // Always drive chevron & heading cone from live compass; 3rd-Person camera stays path-aligned
-          mapControllerRef.current?.updateCompassHeading(smoothed);
-          return;
-        }
-        // OFF_PATH navigation: imperatively rotate marker & camera without triggering React re-render storm
-        mapControllerRef.current?.updateLivePose(
-          liveCoordsRef.current,
-          smoothed,
-          { followCamera: followUserRef.current, useJumpTo: false }
-        );
-        const now = performance.now();
-        if (now - lastCompassStateAtRef.current >= 300) {
-          lastCompassStateAtRef.current = now;
-          setUserHeadingDeg(smoothed);
+        // Unified imperative compass update drives both WebGL chevron/cone and smooth Heading-Up map rotation
+        mapControllerRef.current?.updateCompassHeading(smoothed);
+        if (routeLockStateRef.current !== "ON_PATH_LOCKED") {
+          const now = performance.now();
+          if (now - lastCompassStateAtRef.current >= 300) {
+            lastCompassStateAtRef.current = now;
+            setUserHeadingDeg(smoothed);
+          }
         }
         return;
       }
@@ -1747,6 +2438,9 @@ function HomePageContent() {
           ev.timestampMs,
           liveCompass
         );
+        if (pdrRes && pdrRes.hasArrived) {
+          latchArrival(pdrRes.distanceToDestinationMeters);
+        }
         if (
           pdrRes &&
           pdrRes.accepted &&
@@ -1803,6 +2497,7 @@ function HomePageContent() {
     mockGpsEnabled,
     originMode,
     pdrPermissionState,
+    latchArrival,
   ]);
 
   // Update heading automatically from walking movement vector (used in Mock GPS or devices without magnetometer)
@@ -1869,6 +2564,10 @@ function HomePageContent() {
       // Cancel any in-flight /api/route request immediately so rapid building clicks never race
       if (routeAbortControllerRef.current) {
         routeAbortControllerRef.current.abort();
+        if (!options?.isAutoReroute && isAutoReroutingRef.current) {
+          isAutoReroutingRef.current = false;
+          setIsAutoRerouting(false);
+        }
       }
       const controller = new AbortController();
       routeAbortControllerRef.current = controller;
@@ -1904,9 +2603,45 @@ function HomePageContent() {
           ...(options?.isAutoReroute ? { timeout: 7500 } : {}),
         });
         if (controller.signal.aborted) return;
+        rerouteFailStreakRef.current = 0;
+        rerouteBlockedUntilRef.current = 0;
+        pendingOfflineRerouteRef.current = null;
+        if (onlineRetryTimerRef.current !== null) {
+          window.clearTimeout(onlineRetryTimerRef.current);
+          onlineRetryTimerRef.current = null;
+        }
         setRouteData(res.data);
         setRouteError(null);
         setAutoRerouteError(null);
+        if (!options?.isAutoReroute && !isNavigatingRef.current) {
+          trackAnalyticsEvent(
+            {
+              event_type: "route_preview",
+              target_node_id: target.id,
+              origin_node_id:
+                options?.startNodeId && options.startNodeId > 0
+                  ? options.startNodeId
+                  : undefined,
+              map_view_mode: mapViewModeRef.current,
+            },
+            { isMockGps: mockGpsEnabledRef.current }
+          );
+        }
+        if (options?.isAutoReroute) {
+          spokenKeysRef.current.clear();
+          if (
+            voiceEnabledRef.current &&
+            !(isGuidedTourModeRef.current && tourSpeedRef.current === 3)
+          ) {
+            speakNavigation(
+              langRef.current === "en"
+                ? "Route recalculated"
+                : "ปรับเส้นทางใหม่แล้ว",
+              true,
+              langRef.current
+            );
+          }
+        }
       } catch (err: unknown) {
         const maybeErr = err as { code?: string; name?: string };
         if (
@@ -1918,8 +2653,28 @@ function HomePageContent() {
           return;
         }
         if (options?.isAutoReroute) {
-          const msg =
-            langRef.current === "en"
+          rerouteFailStreakRef.current += 1;
+          const backoffMs = Math.min(
+            30000,
+            REROUTE_COOLDOWN_MS * Math.pow(2, rerouteFailStreakRef.current - 1)
+          );
+          const nowFailMs = Date.now();
+          rerouteBlockedUntilRef.current = nowFailMs + backoffMs;
+          gpsFilterRef.current?.markRerouteTriggered(nowFailMs);
+          const failedWhileOffline =
+            isOfflineRef.current ||
+            (typeof navigator !== "undefined" && navigator.onLine === false);
+          if (failedWhileOffline) {
+            pendingOfflineRerouteRef.current = {
+              targetId: target.id,
+              queuedAtMs: nowFailMs,
+            };
+          }
+          const msg = failedWhileOffline
+            ? langRef.current === "en"
+              ? "Offline — keeping current route, will recalculate when back online"
+              : "ไม่มีสัญญาณอินเทอร์เน็ต · ใช้เส้นทางเดิมต่อและจะปรับเส้นทางเมื่อกลับมาออนไลน์"
+            : langRef.current === "en"
               ? "Unable to recalculate route — keeping current path"
               : "คำนวณเส้นทางใหม่ไม่สำเร็จ กำลังใช้เส้นทางเดิมต่อ";
           setAutoRerouteError(msg);
@@ -2032,30 +2787,54 @@ function HomePageContent() {
     fetchRoute,
   ]);
 
-  // Real-time Arrival Detection (< 15 meters from destination building)
+  // Real-time Arrival Detection (strictly <= 5m to red destination pin + latched state; no early triggers or step reversion)
   useEffect(() => {
     if (!targetBuilding || distanceToTargetMeters === null) {
-      setHasArrivedCurrentTarget(false);
+      if (!targetBuilding) {
+        hasArrivedRef.current = false;
+        setHasArrivedCurrentTarget(false);
+        setArrivedDistanceMeters(null);
+      }
       return;
     }
 
-    const arrivalKey = `${targetBuilding.id}`;
-    if (distanceToTargetMeters < ARRIVAL_THRESHOLD_METERS) {
-      setHasArrivedCurrentTarget(true);
-      setIsMockWalking(false);
-      setIsSimulatingWalk(false);
-      // In Guided 3D Tour mode, show the Replay / Start Real Navigation bar instead of the real ArrivalModal
-      if (!isGuidedTourMode && dismissedArrivalKeyRef.current !== arrivalKey) {
-        setShowArrivalModal(true);
-      }
-    } else {
-      setHasArrivedCurrentTarget(false);
-      // Allow modal to show again if user walks away (> 25m) and returns
-      if (distanceToTargetMeters > 25 && dismissedArrivalKeyRef.current === arrivalKey) {
-        dismissedArrivalKeyRef.current = null;
-      }
+    // Once latched for this navigation session, never revert back to false on GPS drift
+    if (hasArrivedRef.current) {
+      return;
     }
-  }, [distanceToTargetMeters, targetBuilding, isGuidedTourMode]);
+
+    // Only trigger arrival during active navigation or Mock GPS testing
+    if (!isNavigating && !mockGpsEnabled) {
+      return;
+    }
+
+    const isLiveGpsNav =
+      isNavigating &&
+      !mockGpsEnabled &&
+      !isGuidedTourMode &&
+      !isSimulatingWalk &&
+      originMode === "gps";
+
+    if (isLiveGpsNav) {
+      // Live GPS navigation relies solely on gpsFilter's 2-sample confirmed & back-wall-guarded
+      // arrival latch inside applyLiveGpsPosition (never triggered by visual coasting or PDR drift).
+      return;
+    }
+
+    // Mock GPS / Walk Simulation / Guided 3D Tour
+    if (distanceToTargetMeters <= ARRIVAL_THRESHOLD_METERS) {
+      latchArrival(distanceToTargetMeters);
+    }
+  }, [
+    distanceToTargetMeters,
+    targetBuilding,
+    isNavigating,
+    mockGpsEnabled,
+    isGuidedTourMode,
+    isSimulatingWalk,
+    originMode,
+    latchArrival,
+  ]);
 
   // Mock GPS Auto-Walk Playback along active Polyline
   useEffect(() => {
@@ -2160,7 +2939,11 @@ function HomePageContent() {
       const steps = navStepsRef.current;
       for (let s = 1; s < steps.length; s++) {
         const st = steps[s];
-        if (st.direction === "left" || st.direction === "right") {
+        if (
+          st.direction === "left" ||
+          st.direction === "right" ||
+          st.direction === "uturn"
+        ) {
           const distToTurn = st.startDistanceM - prevDist;
           if (distToTurn > 0 && distToTurn <= 8) {
             turnSlowdown = 0.45;
@@ -2261,11 +3044,12 @@ function HomePageContent() {
     };
   }, [isNavigating, isSimulatingWalk, routeData]);
 
-  // Active Navigation / Guided Tour Voice Guidance (auto-suppressed at 3x tour speed; cancels prior speech before speaking)
+  // Active Navigation / Guided Tour Voice Guidance (auto-suppressed at 3x tour speed & manual step mode; cancels prior speech before speaking)
   useEffect(() => {
     if (
       !isNavigating ||
       !voiceEnabled ||
+      isManualStepMode ||
       (isGuidedTourMode && tourSpeed === 3) ||
       !navProgress ||
       !routeData
@@ -2295,34 +3079,66 @@ function HomePageContent() {
 
     if (
       navProgress.nextStep &&
-      navProgress.nextStep.direction !== "arrive" &&
-      navProgress.distanceToNextTurnM <= 15
+      navProgress.nextStep.direction !== "arrive"
     ) {
-      const turnKey = `${routeKey}-turn-${navProgress.nextStep.index}`;
-      if (!spokenKeysRef.current.has(turnKey)) {
-        spokenKeysRef.current.add(turnKey);
-        const distSpeech =
-          navProgress.distanceToNextTurnM <= 3
-            ? ""
-            : lang === "en"
-              ? `In ${navProgress.distanceToNextTurnM} meters, `
-              : `อีก ${navProgress.distanceToNextTurnM} เมตร `;
-        speakNavigation(
-          `${distSpeech}${navProgress.nextStep.instruction}`,
-          voiceEnabled,
-          lang
-        );
+      const distM = navProgress.distanceToNextTurnM;
+      const nextDir = navProgress.nextStep.direction;
+
+      // Stage 2 (<= 5m): Concise immediate turn cue without repeating the full landmark sentence
+      if (distM <= 5) {
+        const nowKey = `${routeKey}-turn-now-${navProgress.nextStep.index}`;
+        if (!spokenKeysRef.current.has(nowKey)) {
+          spokenKeysRef.current.add(nowKey);
+          const conciseCue =
+            lang === "en"
+              ? nextDir === "left"
+                ? "Turn left now"
+                : nextDir === "right"
+                  ? "Turn right now"
+                  : nextDir === "uturn"
+                    ? "Make a U-turn now"
+                    : "Continue straight"
+              : nextDir === "left"
+                ? "เลี้ยวซ้ายตอนนี้"
+                : nextDir === "right"
+                  ? "เลี้ยวขวาตอนนี้"
+                  : nextDir === "uturn"
+                    ? "กลับหลังหันตอนนี้"
+                    : "เดินตรงต่อไป";
+          speakNavigation(conciseCue, voiceEnabled, lang);
+        }
+      } else if (distM <= 18) {
+        // Stage 1 (6m..18m): Pre-alert with distance and landmark context
+        const preKey = `${routeKey}-turn-pre-${navProgress.nextStep.index}`;
+        if (!spokenKeysRef.current.has(preKey)) {
+          spokenKeysRef.current.add(preKey);
+          const distSpeech =
+            lang === "en" ? `In ${distM} meters, ` : `อีก ${distM} เมตร `;
+          speakNavigation(
+            `${distSpeech}${navProgress.nextStep.instruction}`,
+            voiceEnabled,
+            lang
+          );
+        }
       }
     }
-  }, [isNavigating, isGuidedTourMode, tourSpeed, voiceEnabled, navProgress, routeData, lang]);
+  }, [isNavigating, isManualStepMode, isGuidedTourMode, tourSpeed, voiceEnabled, navProgress, routeData, lang]);
 
-  // Cleanup voice synthesis and auto-reroute error timer on unmount
+  // Cleanup voice synthesis, timers, and Wake Lock on unmount
   useEffect(() => {
     return () => {
       stopThaiNavigationSpeech();
       if (autoRerouteErrorTimerRef.current !== null) {
         window.clearTimeout(autoRerouteErrorTimerRef.current);
         autoRerouteErrorTimerRef.current = null;
+      }
+      if (onlineRetryTimerRef.current !== null) {
+        window.clearTimeout(onlineRetryTimerRef.current);
+        onlineRetryTimerRef.current = null;
+      }
+      if (inAppCopyTimerRef.current !== null) {
+        window.clearTimeout(inAppCopyTimerRef.current);
+        inAppCopyTimerRef.current = null;
       }
     };
   }, []);
@@ -2355,13 +3171,23 @@ function HomePageContent() {
   // Primary "Start Navigation" — enters Real GPS Navigation immediately (directional arrow, clean HUD)
   const handleStartNavigation = useCallback(() => {
     if (!routeData || !targetBuilding || targetBuilding.is_active === false) return;
+    const wasMockGps = mockGpsEnabledRef.current;
+    const isStartingFromQrForAnalytics = Boolean(
+      originMode === "building" &&
+        qrOriginNode &&
+        originBuildingId === qrOriginNode.id
+    );
     requestSensorPermissions();
     if (voiceEnabled) unlockSpeechSynthesis();
     dismissedArrivalKeyRef.current = null;
+    hasArrivedRef.current = false;
     setShowArrivalModal(false);
     setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
     setIsPreviewingRoute(false);
     setIsGuidedTourMode(false);
+    setIsManualStepMode(false);
+    setManualStepIndex(0);
     setIsMockWalking(false);
     setIsSimulatingWalk(false);
     setMockGpsEnabled(false);
@@ -2369,6 +3195,14 @@ function HomePageContent() {
 
     // If starting from a chosen building / QR origin, place starting point cleanly at route start
     navStartedAtRef.current = Date.now();
+    navResumedAtRef.current = Date.now();
+    rerouteFailStreakRef.current = 0;
+    rerouteBlockedUntilRef.current = 0;
+    pendingOfflineRerouteRef.current = null;
+    if (onlineRetryTimerRef.current !== null) {
+      window.clearTimeout(onlineRetryTimerRef.current);
+      onlineRetryTimerRef.current = null;
+    }
     weakSignalSinceRef.current = null;
     setShowWeakSignalPill(false);
 
@@ -2436,6 +3270,19 @@ function HomePageContent() {
     setHeadingUpMode(true);
     setIsNavigating(true);
 
+    trackAnalyticsEvent(
+      {
+        event_type: "nav_start",
+        target_node_id: targetBuilding.id,
+        origin_node_id:
+          isStartingFromQrForAnalytics && qrOriginNode
+            ? qrOriginNode.id
+            : undefined,
+        map_view_mode: mapViewModeRef.current,
+      },
+      { isMockGps: wasMockGps }
+    );
+
     const firstInstruction =
       navSteps[0]?.instruction ||
       t("เดินตรงไปตามเส้นทาง", "Continue straight along the route");
@@ -2465,12 +3312,17 @@ function HomePageContent() {
   // Secondary "3D Guided Tour" — separate walkthrough mode with 3D standing avatar, speed control, and step skipping
   const handleStartGuidedTour = useCallback(() => {
     if (!routeData || !targetBuilding || routeData.path.length < 2) return;
+    const wasMockGps = mockGpsEnabledRef.current;
     if (voiceEnabled) unlockSpeechSynthesis();
     preTourCoordsRef.current = liveCoordsRef.current;
     dismissedArrivalKeyRef.current = null;
+    hasArrivedRef.current = false;
     setShowArrivalModal(false);
     setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
     setIsPreviewingRoute(false);
+    setIsManualStepMode(false);
+    setManualStepIndex(0);
     setIsMockWalking(false);
     setMockGpsEnabled(false);
     spokenKeysRef.current.clear();
@@ -2501,6 +3353,15 @@ function HomePageContent() {
     setHeadingUpMode(true);
     setIsNavigating(true);
 
+    trackAnalyticsEvent(
+      {
+        event_type: "nav_sim_start",
+        target_node_id: targetBuilding.id,
+        map_view_mode: mapViewModeRef.current,
+      },
+      { isMockGps: wasMockGps }
+    );
+
     const firstInstruction =
       navSteps[0]?.instruction ||
       t("เดินตรงไปตามเส้นทาง", "Continue straight along the route");
@@ -2523,6 +3384,11 @@ function HomePageContent() {
 
     const restored = preTourCoordsRef.current;
     preTourCoordsRef.current = null;
+    dismissedArrivalKeyRef.current = null;
+    hasArrivedRef.current = false;
+    setShowArrivalModal(false);
+    setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
     navStartedAtRef.current = Date.now();
     weakSignalSinceRef.current = null;
     setShowWeakSignalPill(false);
@@ -2563,6 +3429,15 @@ function HomePageContent() {
     setFollowUser(true);
     setHeadingUpMode(true);
     setIsNavigating(true);
+
+    trackAnalyticsEvent(
+      {
+        event_type: "nav_start",
+        target_node_id: targetBuilding.id,
+        map_view_mode: mapViewModeRef.current,
+      },
+      { isMockGps: mockGpsEnabledRef.current }
+    );
 
     const firstInstruction =
       navSteps[0]?.instruction ||
@@ -2633,6 +3508,9 @@ function HomePageContent() {
   }, [jumpTourToStep]);
 
   const handleTourReplay = useCallback(() => {
+    hasArrivedRef.current = false;
+    setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
     spokenKeysRef.current.clear();
     jumpTourToStep(0);
     setIsSimulatingWalk(true);
@@ -2647,8 +3525,16 @@ function HomePageContent() {
     }
     qrAnchorMediumConfirmCountRef.current = 0;
     qrAnchorCoordsRef.current = null;
+    rerouteFailStreakRef.current = 0;
+    rerouteBlockedUntilRef.current = 0;
+    pendingOfflineRerouteRef.current = null;
+    if (onlineRetryTimerRef.current !== null) {
+      window.clearTimeout(onlineRetryTimerRef.current);
+      onlineRetryTimerRef.current = null;
+    }
     weakSignalSinceRef.current = null;
     setAutoRerouteError(null);
+    clearActiveNavSession();
     if (autoRerouteErrorTimerRef.current !== null) {
       window.clearTimeout(autoRerouteErrorTimerRef.current);
       autoRerouteErrorTimerRef.current = null;
@@ -2660,17 +3546,46 @@ function HomePageContent() {
     routeLockStateRef.current = "OFF_PATH";
     setRouteLockState("OFF_PATH");
     setLiveLockedDisplayS(null);
+    liveOffPathDistanceMRef.current = 0;
     setLiveOffPathDistanceM(0);
+    hasArrivedRef.current = false;
+    setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
+    setShowArrivalModal(false);
     setShowWeakSignalPill(false);
     setShowLowAccuracyStartGuard(false);
     setIsPreviewingRoute(false);
     setIsGuidedTourMode(false);
+    setIsManualStepMode(false);
+    setManualStepIndex(0);
     setIsNavigating(false);
     setIsSimulatingWalk(false);
+    setIsMockWalking(false);
     setFollowUser(false);
     setHeadingUpMode(false);
     stopThaiNavigationSpeech();
   }, []);
+
+  // Complete Arrival Acknowledgement: dismisses modal, ends navigation/simulation cleanly,
+  // clears route line & banners, and centers the map on the destination building in normal browsing mode.
+  const handleAcknowledgeArrival = useCallback(() => {
+    const arrivedBuilding = routeData?.target_building ?? targetBuilding;
+    if (arrivedBuilding) {
+      mapControllerRef.current?.setNextExitCenter([
+        arrivedBuilding.lat,
+        arrivedBuilding.lng,
+      ]);
+    }
+    dismissedArrivalKeyRef.current = null;
+    handleEndNavigation();
+    setRouteData(null);
+    setTargetBuilding(null);
+    setRouteError(null);
+    setFocusedNode(null);
+    setMockWalkProgress(0);
+    setPanelView("none");
+    setSheetDetent("peek");
+  }, [routeData, targetBuilding, handleEndNavigation]);
 
   const handleChooseManualOriginFromNav = useCallback(() => {
     handleEndNavigation();
@@ -2680,6 +3595,95 @@ function HomePageContent() {
 
   const handleDismissLowAccuracyStartGuard = useCallback(() => {
     setShowLowAccuracyStartGuard(false);
+  }, []);
+
+  // Phase 3.4: GPS-Denied / Unavailable Manual Step-by-Step Mode handlers
+  const focusManualStep = useCallback(
+    (targetIdx: number) => {
+      const steps = navStepsRef.current;
+      if (steps.length === 0) return;
+      const clampedIdx = Math.max(0, Math.min(steps.length - 1, targetIdx));
+      const step = steps[clampedIdx];
+      setManualStepIndex(clampedIdx);
+      setFollowUser(false);
+      mapControllerRef.current?.focusOnStepPoint(step.point, step.bearingDeg);
+      if (voiceEnabledRef.current) {
+        speakNavigation(step.instruction, true, langRef.current);
+      }
+    },
+    []
+  );
+
+  const handleEnableManualStepMode = useCallback(() => {
+    if (navStepsRef.current.length === 0) return;
+    const startIdx = Math.max(
+      0,
+      Math.min(
+        navStepsRef.current.length - 1,
+        navProgressRef.current?.activeStepIndex ?? 0
+      )
+    );
+    setIsManualStepMode(true);
+    setShowWeakSignalPill(false);
+    setShowLowAccuracyStartGuard(false);
+    trackAnalyticsEvent(
+      {
+        event_type: "manual_step_mode",
+        target_node_id: targetBuildingRef.current?.id,
+        map_view_mode: mapViewModeRef.current,
+      },
+      { isMockGps: mockGpsEnabledRef.current }
+    );
+    focusManualStep(startIdx);
+  }, [focusManualStep]);
+
+  const handleExitManualStepMode = useCallback(() => {
+    setIsManualStepMode(false);
+    setGpsUnavailableReason(null);
+    navResumedAtRef.current = Date.now();
+    lastWatchRestartAtRef.current = Date.now();
+    setGpsWatchRestartSeq((n) => n + 1);
+    setFollowUser(true);
+    acquireGpsLocation(true);
+  }, [acquireGpsLocation]);
+
+  const handleManualPrevStep = useCallback(() => {
+    const cur = navStepsRef.current.length > 0
+      ? Math.max(0, Math.min(navStepsRef.current.length - 1, manualStepIndex))
+      : 0;
+    focusManualStep(cur - 1);
+  }, [manualStepIndex, focusManualStep]);
+
+  const handleManualNextStep = useCallback(() => {
+    const cur = navStepsRef.current.length > 0
+      ? Math.max(0, Math.min(navStepsRef.current.length - 1, manualStepIndex))
+      : 0;
+    focusManualStep(cur + 1);
+  }, [manualStepIndex, focusManualStep]);
+
+  // Phase 3.4: In-App Browser hint banner actions
+  const handleDismissInAppBanner = useCallback(() => {
+    setInAppBannerDismissed(true);
+    try {
+      window.sessionStorage.setItem(IN_APP_BROWSER_DISMISSED_KEY, "1");
+    } catch {
+      // Ignore storage restrictions in WebView
+    }
+  }, []);
+
+  const handleCopyCurrentLink = useCallback(async () => {
+    if (typeof window === "undefined") return;
+    const ok = await copyUrlToClipboard(window.location.href);
+    if (ok) {
+      setInAppLinkCopied(true);
+      if (inAppCopyTimerRef.current !== null) {
+        window.clearTimeout(inAppCopyTimerRef.current);
+      }
+      inAppCopyTimerRef.current = window.setTimeout(() => {
+        setInAppLinkCopied(false);
+        inAppCopyTimerRef.current = null;
+      }, 2500);
+    }
   }, []);
 
   const handleRecenterNavigation = useCallback(() => {
@@ -2724,6 +3728,9 @@ function HomePageContent() {
           // Restart simulation cleanly from the beginning of the route
           simDistanceRef.current = 0;
           dismissedArrivalKeyRef.current = null;
+          hasArrivedRef.current = false;
+          setHasArrivedCurrentTarget(false);
+          setArrivedDistanceMeters(null);
           setShowArrivalModal(false);
           spokenKeysRef.current.clear();
           liveCoordsRef.current = routeData.path[0];
@@ -2747,11 +3754,16 @@ function HomePageContent() {
       return;
     }
     dismissedArrivalKeyRef.current = null;
+    hasArrivedRef.current = false;
     setShowArrivalModal(false);
     setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
     setIsMockWalking(false);
     setIsSimulatingWalk(false);
+    setIsManualStepMode(false);
+    setManualStepIndex(0);
     setIsNavigating(false);
+    clearActiveNavSession();
     setShowWeakSignalPill(false);
     setShowLowAccuracyStartGuard(false);
     weakSignalSinceRef.current = null;
@@ -2877,6 +3889,7 @@ function HomePageContent() {
 
   const handleClosePanel = () => {
     if (panelView === "route") {
+      clearActiveNavSession();
       setTargetBuilding(null);
       setRouteData(null);
       setRouteError(null);
@@ -2921,6 +3934,9 @@ function HomePageContent() {
   const handleSwapOriginAndTarget = () => {
     if (!targetBuilding) return;
     dismissedArrivalKeyRef.current = null;
+    hasArrivedRef.current = false;
+    setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
     setShowArrivalModal(false);
     setIsMockWalking(false);
     setMockWalkProgress(0);
@@ -2942,6 +3958,7 @@ function HomePageContent() {
 
   // Mock GPS Handlers (memoized with useCallback so React.memo(Public3DMap) avoids unnecessary re-renders)
   const handleToggleMockGps = useCallback(() => {
+    lastValidGpsTimestampRef.current = 0;
     setMockGpsEnabled((prev) => {
       const next = !prev;
       if (next) {
@@ -2972,6 +3989,9 @@ function HomePageContent() {
     setOriginBuildingId(null);
     if (mockWalkProgress >= 100) {
       dismissedArrivalKeyRef.current = null;
+      hasArrivedRef.current = false;
+      setHasArrivedCurrentTarget(false);
+      setArrivedDistanceMeters(null);
       setShowArrivalModal(false);
       setMockWalkProgress(0);
       liveCoordsRef.current = routeData.path[0];
@@ -3005,6 +4025,9 @@ function HomePageContent() {
     if (!routeData?.path || routeData.path.length === 0) return;
     setIsMockWalking(false);
     dismissedArrivalKeyRef.current = null;
+    hasArrivedRef.current = false;
+    setHasArrivedCurrentTarget(false);
+    setArrivedDistanceMeters(null);
     setShowArrivalModal(false);
     setMockWalkProgress(0);
     liveCoordsRef.current = routeData.path[0];
@@ -3072,18 +4095,69 @@ function HomePageContent() {
     activeQuickMenu,
   ]);
 
+  const activeQrStartNode = useMemo(
+    () =>
+      qrOriginNode &&
+      originMode === "building" &&
+      originBuildingId === qrOriginNode.id
+        ? qrOriginNode
+        : null,
+    [qrOriginNode, originMode, originBuildingId]
+  );
+
+  // Debounced zero-result search tracking (800ms, deduplicated per normalized query per session)
+  useEffect(() => {
+    if (isLoadingBuildings) return;
+    if (allBuildings.length === 0 && buildings.length === 0) return;
+    const normalized = normalizeSearchQuery(searchInput);
+    if (normalized.length < 2 || filteredBuildings.length > 0) return;
+    if (trackedZeroSearchesRef.current.has(normalized)) return;
+
+    const timer = window.setTimeout(() => {
+      if (trackedZeroSearchesRef.current.has(normalized)) return;
+      trackedZeroSearchesRef.current.add(normalized);
+      trackAnalyticsEvent(
+        {
+          event_type: "search_no_result",
+          search_query: normalized,
+        },
+        { isMockGps: mockGpsEnabledRef.current }
+      );
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [
+    isLoadingBuildings,
+    allBuildings.length,
+    buildings.length,
+    searchInput,
+    filteredBuildings.length,
+    mockGpsEnabled,
+  ]);
+
+  const handleFocusQrStartNode = useCallback(() => {
+    if (!activeQrStartNode) return;
+    setFollowUser(false);
+    setFocusedNode(activeQrStartNode);
+    setQrFocusTrigger((n) => n + 1);
+  }, [activeQrStartNode]);
+
   const qrOriginNotice =
     qrOriginNode &&
       originMode === "building" &&
       originBuildingId === qrOriginNode.id &&
       !qrBannerDismissed ? (
       <div className="mb-3 rounded-2xl bg-teal-50 border border-teal-200 px-3.5 py-2.5 flex items-center justify-between gap-2.5">
-        <div className="flex items-start gap-2.5 min-w-0">
-          <div className="w-8 h-8 rounded-lg bg-[#0F766E] text-white flex items-center justify-center shrink-0">
+        <button
+          type="button"
+          onClick={handleFocusQrStartNode}
+          title={t("โฟกัสจุดเริ่มต้นบนแผนที่", "Center starting point on map")}
+          className="flex items-start gap-2.5 min-w-0 flex-1 text-left cursor-pointer group"
+        >
+          <div className="w-8 h-8 rounded-lg bg-[#0F766E] group-hover:bg-teal-800 text-white flex items-center justify-center shrink-0 transition-colors">
             <QrCode className="w-4 h-4" />
           </div>
           <div className="min-w-0">
-            <p className="text-xs font-bold text-[#0F766E]">
+            <p className="text-xs font-bold text-[#0F766E] group-hover:underline">
               {t("ตั้งจุดเริ่มต้นจาก QR Code แล้ว", "Starting point set from QR Code")}
             </p>
             <p className="text-xs text-slate-700 truncate">
@@ -3091,8 +4165,17 @@ function HomePageContent() {
               {t("เลือกอาคารปลายทางได้เลย", "Choose a destination building")}
             </p>
           </div>
-        </div>
+        </button>
         <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={handleFocusQrStartNode}
+            aria-label={t("โฟกัสจุดเริ่มต้นบนแผนที่", "Center starting point on map")}
+            title={t("โฟกัสจุดเริ่มต้นบนแผนที่", "Center starting point on map")}
+            className="w-8 h-8 rounded-lg bg-white border border-teal-200 text-[#0F766E] hover:bg-teal-100/60 flex items-center justify-center cursor-pointer"
+          >
+            <LocateFixed className="w-3.5 h-3.5" />
+          </button>
           <button
             type="button"
             onClick={() => handleChangeOriginMode("gps")}
@@ -3332,6 +4415,12 @@ function HomePageContent() {
     isGuidedTourMode ||
     originMode === "building";
 
+  const mobileBottomSheetPeekPx =
+    (panelView === "route" && targetBuilding) ||
+    (panelView === "detail" && detailBuilding)
+      ? 92
+      : 88;
+
   const sharedMapProps = {
     mapViewMode,
     onChangeMapViewMode: setMapViewMode,
@@ -3365,8 +4454,21 @@ function HomePageContent() {
     onLiveDisplaySChange: handleLiveDisplaySChange,
     isAutoRerouting,
     autoRerouteError,
+    isOffline,
+    gpsUnavailableReason: !hasRealGpsFix ? gpsUnavailableReason : null,
+    isManualStepMode,
+    onEnableManualStepMode: handleEnableManualStepMode,
+    onExitManualStepMode: handleExitManualStepMode,
+    onManualPrevStep: handleManualPrevStep,
+    onManualNextStep: handleManualNextStep,
     distanceToTargetMeters,
     focusedNode,
+    qrStartNode: activeQrStartNode,
+    qrFocusTrigger,
+    isAnnouncementBannerVisible:
+      panelView === "none" && announcements.length > 0 && isAnnouncementBannerVisible,
+    mobileBottomSheetPeekPx,
+    mobileSheetDetent: sheetDetent,
     highlightedBuildingIds:
       panelView === "buildings" && activeQuickMenu
         ? activeQuickMenu.building_ids.filter((id) => {
@@ -3628,7 +4730,10 @@ function HomePageContent() {
 
       {/* ================= LAYER 1: FLOATING SEARCH BAR + QUICK POI CHIPS ================= */}
       {!isNavigating && !effectiveIsPreviewingRoute && (
-        <div className="fixed top-3 left-3 right-3 md:top-3.5 md:left-4 md:right-[124px] z-[510] pointer-events-none space-y-2">
+        <div
+          data-top-overlay-stack="true"
+          className="fixed top-3 left-3 right-3 md:top-3.5 md:left-4 md:right-[124px] z-[510] pointer-events-none space-y-2"
+        >
           {previewVersionId && (
             <div className="pointer-events-auto max-w-[380px] rounded-xl bg-amber-500 text-white px-3.5 py-2 flex items-center justify-between gap-2 text-xs font-bold shadow-md">
               <span className="truncate">
@@ -3674,6 +4779,52 @@ function HomePageContent() {
             onOpenMenu={() => setMenuDrawerOpen(true)}
           />
 
+          {/* Phase 3.4: Dismissible In-App Browser Hint Banner (only outside active navigation so it never overlaps Turn Banner) */}
+          {inAppBrowser && !inAppBannerDismissed && (
+            <div
+              role="region"
+              aria-label={t("คำแนะนำการใช้งานเบราว์เซอร์", "Browser recommendation")}
+              className="pointer-events-auto max-w-[380px] rounded-xl bg-teal-950/95 md:backdrop-blur-md border border-teal-500/30 text-teal-50 shadow-md px-3 py-2 text-xs flex items-start gap-2.5"
+            >
+              <ExternalLink className="w-4 h-4 text-teal-300 shrink-0 mt-0.5" />
+              <div className="min-w-0 flex-1 space-y-1.5">
+                <p className="leading-snug text-teal-50/95">
+                  {t(
+                    `กำลังเปิดผ่านแอป ${getInAppBrowserLabel(inAppBrowser)} · แนะนำให้เปิดใน Safari หรือ Chrome เพื่อใช้งาน GPS เข็มทิศ และเสียงนำทางได้แม่นยำขึ้น`,
+                    `Opened in ${getInAppBrowserLabel(inAppBrowser)} · Open in Safari or Chrome for reliable GPS, compass, and voice guidance`
+                  )}
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyCurrentLink()}
+                    className="min-h-[30px] px-2.5 rounded-lg bg-teal-600 hover:bg-teal-500 text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors whitespace-nowrap"
+                  >
+                    {inAppLinkCopied ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t("คัดลอกลิงก์แล้ว", "Link copied")}</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5 shrink-0" />
+                        <span>{t("คัดลอกลิงก์", "Copy link")}</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleDismissInAppBanner}
+                aria-label={t("ปิดคำแนะนำเบราว์เซอร์", "Dismiss browser hint")}
+                className="w-6 h-6 rounded-md hover:bg-white/10 text-teal-200/80 hover:text-white flex items-center justify-center shrink-0 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* Honest GPS Status Chip (shown when outside hospital, coarse desktop IP, or permission blocked) */}
           {gpsStatusNotice && (
             <div className="pointer-events-auto inline-flex items-center gap-2 max-w-[360px] rounded-xl bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-slate-200/90 shadow-md px-3 py-2 text-xs text-slate-700">
@@ -3692,13 +4843,14 @@ function HomePageContent() {
 
           {/* Compact Floating Hospital Announcement / Reopen Pill (pointer-events-none wrapper so map beside pill stays draggable) */}
           {panelView === "none" && announcements.length > 0 && (
-            <div className="pointer-events-none w-fit max-w-full">
+            <div className="pointer-events-none w-full pr-[52px] sm:w-fit sm:pr-0 max-w-full">
               <AnnouncementBanner
                 announcements={announcements}
                 buildings={mapBuildings}
                 reopenSignal={announcementsReopenSignal}
                 onOpenDetail={(ann) => setActiveAnnouncementModalId(ann.id)}
                 onNavigateToBuilding={handleOpenBuildingDetail}
+                onBannerExpandedChange={setIsAnnouncementBannerVisible}
                 floating
                 compact
               />
@@ -3770,12 +4922,7 @@ function HomePageContent() {
               setPanelView("buildings");
             }
           }}
-          peekHeightPx={
-            (panelView === "route" && targetBuilding) ||
-              (panelView === "detail" && detailBuilding)
-              ? 92
-              : 88
-          }
+          peekHeightPx={mobileBottomSheetPeekPx}
           topClearancePx={122}
           noBodyPadding={panelView === "detail"}
           headerContent={mobileSheetHeader}
@@ -4037,20 +5184,18 @@ function HomePageContent() {
         </div>
       )}
 
-      {/* Real-time Arrival Detection Modal (< 15m from destination) */}
+      {/* Real-time Arrival Detection Modal (<= 5m to red destination pin; sticky footer auto-ends navigation) */}
       {showArrivalModal && targetBuilding && (
         <ArrivalModal
           building={routeData?.target_building ?? targetBuilding}
           categories={categories}
-          distanceMeters={distanceToTargetMeters ?? 0}
-          onClose={() => {
-            dismissedArrivalKeyRef.current = `${targetBuilding.id}`;
-            setShowArrivalModal(false);
-          }}
+          distanceMeters={
+            arrivedDistanceMeters ??
+            Math.min(ARRIVAL_THRESHOLD_METERS, Math.max(0, distanceToTargetMeters ?? 0))
+          }
+          onClose={handleAcknowledgeArrival}
           onSearchAnother={() => {
-            dismissedArrivalKeyRef.current = `${targetBuilding.id}`;
-            setShowArrivalModal(false);
-            handleEndNavigation();
+            handleAcknowledgeArrival();
             setPanelView("buildings");
             setSheetDetent("half");
           }}

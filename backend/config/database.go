@@ -547,6 +547,7 @@ func MigrateAndSeedAdminTables() error {
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS node_type VARCHAR(40) NOT NULL DEFAULT 'junction'`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor VARCHAR(40) NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS building_node_id INTEGER REFERENCES map_nodes(id) ON DELETE SET NULL`,
+		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS source_node_id INTEGER NULL`,
 		`ALTER TABLE map_nodes DROP COLUMN IF EXISTS building_code`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS badge_label VARCHAR(50) NOT NULL DEFAULT ''`,
 		`ALTER TABLE map_nodes ADD COLUMN IF NOT EXISTS floor_range VARCHAR(50) NOT NULL DEFAULT ''`,
@@ -568,6 +569,7 @@ func MigrateAndSeedAdminTables() error {
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_version_building ON map_nodes (version_id, is_building)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_category_id ON map_nodes (category_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_nodes_building_node_id ON map_nodes (building_node_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_map_nodes_source_node_id ON map_nodes (source_node_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_edges_version_id ON map_edges (version_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_edges_from_node ON map_edges (from_node)`,
 		`CREATE INDEX IF NOT EXISTS idx_map_edges_to_node ON map_edges (to_node)`,
@@ -588,8 +590,13 @@ func MigrateAndSeedAdminTables() error {
 		&models.ServicePoint{},
 		&models.Announcement{},
 		&models.AuditLog{},
+		&models.AnalyticsEvent{},
 	); err != nil {
 		return fmt.Errorf("failed to auto-migrate admin tables: %w", err)
+	}
+
+	if err := DB.Exec(`CREATE INDEX IF NOT EXISTS idx_analytics_events_created_type ON analytics_events (created_at, event_type)`).Error; err != nil {
+		return fmt.Errorf("failed to create analytics composite index: %w", err)
 	}
 
 	// Ensure optional announcement attachment & scheduling columns exist safely on existing databases
@@ -840,6 +847,33 @@ func MigrateAndSeedAdminTables() error {
 	// 10. Create map_legend_items table (non-destructive) and seed default building color legend items when empty
 	if err := migrateAndSeedMapLegendItems(); err != nil {
 		log.Printf("Warning: failed to migrate/seed map legend items: %v", err)
+	}
+
+	// 11. Create node_id_aliases table for stable printed QR resolution across map version publishes
+	aliasMigrations := []string{
+		`CREATE TABLE IF NOT EXISTS node_id_aliases (
+			old_node_id INTEGER PRIMARY KEY,
+			current_node_id INTEGER NOT NULL,
+			updated_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_node_id_aliases_current_node_id ON node_id_aliases (current_node_id)`,
+	}
+	for _, stmt := range aliasMigrations {
+		if err := DB.Exec(stmt).Error; err != nil {
+			log.Printf("Warning: failed to migrate node_id_aliases: %v", err)
+		}
+	}
+
+	// 12. Enforce single LIVE map version at DB level safely without mutating existing rows or crashing startup
+	var liveVersionCount int64
+	if err := DB.Model(&models.MapVersion{}).Where("is_live = ?", true).Count(&liveVersionCount).Error; err != nil {
+		log.Printf("Warning: failed to count live map_versions before creating unique index: %v", err)
+	} else if liveVersionCount <= 1 {
+		if idxErr := DB.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_map_versions_single_live ON map_versions (is_live) WHERE is_live = true`).Error; idxErr != nil {
+			log.Printf("Warning: failed to create idx_map_versions_single_live: %v", idxErr)
+		}
+	} else {
+		log.Printf("Warning: found %d map_versions with is_live = true; skipping idx_map_versions_single_live creation until resolved", liveVersionCount)
 	}
 
 	return nil
@@ -1419,6 +1453,71 @@ func PruneStaleAdminSessions() (int64, error) {
 		log.Printf("[Retention] Cleaned up %d stale admin session(s)", result.RowsAffected)
 	}
 	return result.RowsAffected, nil
+}
+
+// AnalyticsRetentionDays defines how many days raw anonymous analytics events are retained.
+const AnalyticsRetentionDays = 180
+
+// AnalyticsRetentionCutoff returns the timestamp before which analytics_events rows are eligible for pruning.
+func AnalyticsRetentionCutoff(now time.Time) time.Time {
+	return now.UTC().AddDate(0, 0, -AnalyticsRetentionDays)
+}
+
+// PruneOldAnalyticsEvents deletes raw analytics_events rows older than 180 days.
+func PruneOldAnalyticsEvents(nowOverride ...time.Time) (int64, error) {
+	if DB == nil {
+		return 0, errors.New("database connection is not initialized")
+	}
+	now := time.Now().UTC()
+	if len(nowOverride) > 0 && !nowOverride[0].IsZero() {
+		now = nowOverride[0].UTC()
+	}
+	cutoff := AnalyticsRetentionCutoff(now)
+
+	result := DB.Exec(`DELETE FROM analytics_events WHERE created_at < ?`, cutoff)
+	if result.Error != nil {
+		return 0, fmt.Errorf("failed to prune analytics_events older than %d days: %w", AnalyticsRetentionDays, result.Error)
+	}
+	if result.RowsAffected > 0 {
+		log.Printf("[Retention] Cleaned up %d analytics event(s) older than %d days", result.RowsAffected, AnalyticsRetentionDays)
+	}
+	return result.RowsAffected, nil
+}
+
+// StartAnalyticsRetentionWorker runs an initial 180-day analytics pruning pass on startup
+// and repeats on the given interval (default 24h) in a non-blocking background goroutine.
+func StartAnalyticsRetentionWorker(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = 24 * time.Hour
+	}
+
+	runOnce := func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[Retention] Recovered from panic during analytics cleanup: %v", r)
+			}
+		}()
+		if _, err := PruneOldAnalyticsEvents(); err != nil {
+			log.Printf("[Retention] Warning: analytics cleanup failed: %v", err)
+		}
+	}
+
+	go func() {
+		log.Printf("[Retention] Analytics retention worker started (cutoff: %d days, interval: %s)", AnalyticsRetentionDays, interval)
+		runOnce()
+
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				log.Println("[Retention] Analytics retention worker stopped cleanly")
+				return
+			case <-ticker.C:
+				runOnce()
+			}
+		}
+	}()
 }
 
 // StartAuditRetentionWorker runs an initial 7-day history & stale-session cleanup on startup and schedules

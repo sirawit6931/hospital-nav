@@ -5,11 +5,15 @@ import {
   ArrowUp,
   CheckCircle2,
   ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
+  CloudOff,
   CornerUpLeft,
   CornerUpRight,
   Flag,
   Footprints,
+  ListOrdered,
   Loader2,
   LocateFixed,
   MapPin,
@@ -19,6 +23,7 @@ import {
   RotateCcw,
   SkipBack,
   SkipForward,
+  Undo2,
   Volume2,
   VolumeX,
   WifiOff,
@@ -49,6 +54,13 @@ interface ActiveNavigationOverlayProps {
   isRouteLocked?: boolean;
   isAutoRerouting: boolean;
   autoRerouteError?: string | null;
+  isOffline?: boolean;
+  gpsUnavailableReason?: "permission_denied" | "unavailable" | null;
+  isManualStepMode?: boolean;
+  onEnableManualStepMode?: () => void;
+  onExitManualStepMode?: () => void;
+  onManualPrevStep?: () => void;
+  onManualNextStep?: () => void;
   showWeakSignalPill?: boolean;
   showLowAccuracyStartGuard?: boolean;
   gpsAccuracyMeters?: number | null;
@@ -80,6 +92,8 @@ function DirectionIcon({
       return <CornerUpLeft className={className} strokeWidth={2.4} />;
     case "right":
       return <CornerUpRight className={className} strokeWidth={2.4} />;
+    case "uturn":
+      return <Undo2 className={className} strokeWidth={2.4} />;
     case "arrive":
       return <Flag className={className} strokeWidth={2.3} />;
     default:
@@ -100,6 +114,8 @@ function getConciseTurnAction(
       return lang === "en" ? "Turn left" : "เลี้ยวซ้าย";
     case "right":
       return lang === "en" ? "Turn right" : "เลี้ยวขวา";
+    case "uturn":
+      return lang === "en" ? "U-turn" : "กลับหลังหัน";
     default:
       return lang === "en" ? "Go straight" : "ตรงไป";
   }
@@ -174,6 +190,13 @@ function ActiveNavigationOverlay({
   isRouteLocked = false,
   isAutoRerouting,
   autoRerouteError = null,
+  isOffline = false,
+  gpsUnavailableReason = null,
+  isManualStepMode = false,
+  onEnableManualStepMode,
+  onExitManualStepMode,
+  onManualPrevStep,
+  onManualNextStep,
   showWeakSignalPill = false,
   showLowAccuracyStartGuard = false,
   gpsAccuracyMeters = null,
@@ -219,26 +242,45 @@ function ActiveNavigationOverlay({
       : t("อาคารปลายทาง", "Destination");
 
   const showUpcomingTurn =
+    !isManualStepMode &&
     !hasArrived &&
     nextStep &&
     nextStep.direction !== "arrive" &&
     distanceToNextTurnM <= 20;
 
-  const bannerDirection: NavDirectionKind = hasArrived
+  const isManualArrivalStep =
+    isManualStepMode && activeStep.direction === "arrive";
+
+  const bannerDirection: NavDirectionKind = isManualStepMode
+    ? activeStep.direction
+    : hasArrived
     ? "arrive"
     : showUpcomingTurn && nextStep
     ? nextStep.direction
     : activeStep.direction;
 
   const nextTurnDist = Math.max(1, distanceToNextTurnM);
-  const bannerHeadline = hasArrived
+  const bannerHeadline = isManualStepMode
+    ? isManualArrivalStep
+      ? t("ถึงจุดหมายปลายทาง", "Destination")
+      : activeStep.segmentLengthM > 0
+      ? t(
+          `ระยะ ${formatDistance(Math.round(activeStep.segmentLengthM), "th")}`,
+          `${formatDistance(Math.round(activeStep.segmentLengthM), "en")}`
+        )
+      : t(`ขั้นที่ ${activeStepIndex + 1}`, `Step ${activeStepIndex + 1}`)
+    : hasArrived
     ? t("ถึงจุดหมายแล้ว", "You have arrived")
     : t(
         `อีก ${formatDistance(nextTurnDist, "th")}`,
         `In ${formatDistance(nextTurnDist, "en")}`
       );
 
-  const rawInstruction = hasArrived
+  const rawInstruction = isManualStepMode
+    ? isManualArrivalStep
+      ? displayTargetName
+      : activeStep.instruction
+    : hasArrived
     ? displayTargetName
     : showUpcomingTurn && nextStep
     ? nextStep.instruction
@@ -247,7 +289,7 @@ function ActiveNavigationOverlay({
   const conciseTurnAction = getConciseTurnAction(
     bannerDirection,
     lang,
-    hasArrived
+    hasArrived || isManualArrivalStep
   );
 
   const arrivalTimeText = formatArrivalClock(remainingMinutes);
@@ -486,7 +528,12 @@ function ActiveNavigationOverlay({
                       <div className="flex items-center gap-1.5 shrink-0">
                         {totalStepsCount > 0 && (
                           <span className="shrink-0 text-[11px] font-medium text-teal-100 bg-white/12 px-2 py-0.5 rounded-full tabular-nums">
-                            {stepDisplayCurrent}/{stepDisplayTotal}
+                            {isManualStepMode
+                              ? t(
+                                  `ทีละขั้นตอน · ${stepDisplayCurrent}/${stepDisplayTotal}`,
+                                  `Step · ${stepDisplayCurrent}/${stepDisplayTotal}`
+                                )
+                              : `${stepDisplayCurrent}/${stepDisplayTotal}`}
                           </span>
                         )}
                         <span className="w-7 h-7 rounded-lg hover:bg-white/10 text-teal-100 flex items-center justify-center shrink-0 transition-colors">
@@ -567,14 +614,60 @@ function ActiveNavigationOverlay({
           </div>
         )}
 
-        {/* Calm, Non-Alarming Indoor Signal Pill & Start-Point Guard Stack (Real Navigation Only) */}
+        {/* Calm, Non-Alarming Offline Badge, Indoor Signal Pill, GPS-Denied Manual Step Offer & Start-Point Guard Stack (Real Navigation Only) */}
         {!isGuidedTourMode &&
           !isSimulatingWalk &&
           !hasArrived &&
-          (showWeakSignalPill ||
-            (showLowAccuracyStartGuard && Boolean(onChooseManualOrigin))) && (
+          (isOffline ||
+            (!isManualStepMode && showWeakSignalPill) ||
+            (!isManualStepMode &&
+              Boolean(gpsUnavailableReason) &&
+              Boolean(onEnableManualStepMode)) ||
+            (!isManualStepMode &&
+              showLowAccuracyStartGuard &&
+              Boolean(onChooseManualOrigin))) && (
             <div className="mt-2 flex flex-col items-center gap-1.5">
-              {showWeakSignalPill && (
+              {isOffline && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full bg-slate-900/94 md:bg-slate-900/88 md:backdrop-blur-md text-amber-100 border border-amber-400/25 text-xs px-3 py-1.5 shadow-md max-w-full"
+                >
+                  <CloudOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                  <span className="truncate">
+                    {t(
+                      "ออฟไลน์ · นำทางต่อด้วยเส้นทางที่โหลดไว้",
+                      "Offline · Continuing with loaded route"
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {!isManualStepMode &&
+                gpsUnavailableReason &&
+                onEnableManualStepMode && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-teal-200 text-slate-700 text-xs pl-3 pr-1.5 py-1 shadow-md max-w-full"
+                  >
+                    <ListOrdered className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                    <span className="truncate">
+                      {gpsUnavailableReason === "permission_denied"
+                        ? t("ไม่ได้เปิดสิทธิ์ GPS", "GPS permission denied")
+                        : t("ไม่พบสัญญาณ GPS", "GPS unavailable")}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={onEnableManualStepMode}
+                      className="shrink-0 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white px-2.5 py-1 text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                    >
+                      {t("โหมดดูเส้นทางทีละขั้นตอน", "Step-by-step mode")}
+                    </button>
+                  </div>
+                )}
+
+              {!isManualStepMode && showWeakSignalPill && (
                 <div
                   role="status"
                   aria-live="polite"
@@ -590,7 +683,7 @@ function ActiveNavigationOverlay({
                 </div>
               )}
 
-              {showLowAccuracyStartGuard && onChooseManualOrigin && (
+              {!isManualStepMode && showLowAccuracyStartGuard && onChooseManualOrigin && (
                 <div className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-slate-200/90 text-slate-700 text-xs pl-3 pr-1.5 py-1 shadow-md max-w-full">
                   <MapPin className="w-3.5 h-3.5 text-teal-700 shrink-0" />
                   <span className="truncate">
@@ -627,7 +720,7 @@ function ActiveNavigationOverlay({
       {/* 2. Bottom Stack — Centered horizontally on Desktop (w-[360px]); Mobile: Compact Inset (inset-x-3 bottom-3) */}
       <div className="fixed bottom-[calc(0.75rem+env(safe-area-inset-bottom))] inset-x-3 md:bottom-4 md:left-1/2 md:right-auto md:-translate-x-1/2 md:w-[360px] z-[540] flex flex-col items-end md:items-center pointer-events-none">
         {/* Recenter / Follow Avatar Pill: Right-aligned on Mobile (thumb-friendly), Left-aligned above dock on Desktop */}
-        {!followUser && (
+        {!followUser && !isManualStepMode && (
           <div className="mb-2 pointer-events-auto">
             <button
               type="button"
@@ -831,6 +924,98 @@ function ActiveNavigationOverlay({
                   )}
                 </button>
               </div>
+            </div>
+          </div>
+        ) : isManualStepMode ? (
+          /* GPS-Denied / Unavailable Manual Step-by-Step Control Dock */
+          <div className="pointer-events-auto w-full rounded-2xl bg-white/96 border border-slate-200/80 shadow-[0_8px_30px_rgba(15,23,42,0.12)] overflow-hidden">
+            <div className="px-3.5 py-2.5 md:px-4 md:py-3 flex items-center justify-between gap-2.5">
+              <div className="min-w-0">
+                <p className="text-sm font-semibold text-slate-900 truncate">
+                  {displayTargetName}
+                </p>
+                <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
+                  {t(
+                    `โหมดดูเส้นทางทีละขั้นตอน · ขั้นที่ ${stepDisplayCurrent}/${stepDisplayTotal}`,
+                    `Step-by-step mode · Step ${stepDisplayCurrent}/${stepDisplayTotal}`
+                  )}
+                </p>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onExitManualStepMode && (
+                  <button
+                    type="button"
+                    onClick={onExitManualStepMode}
+                    title={t("ลองกลับไปใช้ GPS", "Retry live GPS")}
+                    aria-label={t("ลองกลับไปใช้ GPS", "Retry live GPS")}
+                    className="min-h-[36px] px-2.5 rounded-xl bg-teal-50 hover:bg-teal-100 text-teal-800 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <LocateFixed className="w-3.5 h-3.5 shrink-0" />
+                    <span>{t("ลองใช้ GPS", "Use GPS")}</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={onEndNavigation}
+                  title={t("สิ้นสุดการนำทาง", "End navigation")}
+                  aria-label={t("สิ้นสุดการนำทาง", "End navigation")}
+                  className="min-h-[36px] px-3 rounded-xl bg-red-600 hover:bg-red-700 text-white text-xs font-semibold inline-flex items-center gap-1 shadow-xs transition-colors cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t("สิ้นสุด", "End")}</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="px-3.5 py-2 md:px-4 bg-slate-50/85 border-t border-slate-100 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 flex-1">
+                <button
+                  type="button"
+                  onClick={onManualPrevStep}
+                  disabled={isAtFirstStep}
+                  aria-label={t("ขั้นตอนก่อนหน้า", "Previous step")}
+                  className="flex-1 min-h-[40px] px-3 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 disabled:opacity-40 disabled:cursor-not-allowed text-slate-800 text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                >
+                  <ChevronLeft className="w-4 h-4 shrink-0" />
+                  <span>{t("ก่อนหน้า", "Previous")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onManualNextStep}
+                  disabled={isAtLastStep}
+                  aria-label={t("ขั้นตอนถัดไป", "Next step")}
+                  className="flex-1 min-h-[40px] px-3 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-40 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center justify-center gap-1 transition-colors cursor-pointer"
+                >
+                  <span>{t("ถัดไป", "Next")}</span>
+                  <ChevronRight className="w-4 h-4 shrink-0" />
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={onToggleVoice}
+                title={
+                  voiceEnabled
+                    ? t("ปิดเสียงนำทาง", "Mute voice guidance")
+                    : t("เปิดเสียงนำทาง", "Enable voice guidance")
+                }
+                aria-label={
+                  voiceEnabled
+                    ? t("ปิดเสียงนำทาง", "Mute voice guidance")
+                    : t("เปิดเสียงนำทาง", "Enable voice guidance")
+                }
+                className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                  voiceEnabled
+                    ? "bg-teal-50 text-teal-700 hover:bg-teal-100"
+                    : "bg-slate-100 text-slate-400 hover:bg-slate-200"
+                }`}
+              >
+                {voiceEnabled ? (
+                  <Volume2 className="w-4 h-4" />
+                ) : (
+                  <VolumeX className="w-4 h-4" />
+                )}
+              </button>
             </div>
           </div>
         ) : (

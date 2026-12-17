@@ -265,17 +265,21 @@ func CreateEdge(c *gin.Context) {
 		return
 	}
 
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "edge_create",
-		ActionLabel: "อัปเดตแผนที่ 3D",
-		EntityType:  "edge",
-		EntityID:    created.ID,
-		BadgeText:   "MAP 3D",
-		TargetTitle: fmt.Sprintf("เส้นทางเชื่อมจุด #%d → #%d", created.FromNode, created.ToNode),
-		Summary:     fmt.Sprintf("เพิ่มเส้นทางเดินใหม่ระยะ %.0f ม.", created.DistanceM),
-		Before:      nil,
-		After:       created,
-	})
+	InvalidateRouteGraphCache(created.VersionID)
+
+	if shouldAuditVersion(created.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "edge_create",
+			ActionLabel: "อัปเดตแผนที่ 3D",
+			EntityType:  "edge",
+			EntityID:    created.ID,
+			BadgeText:   "MAP 3D",
+			TargetTitle: fmt.Sprintf("เส้นทางเชื่อมจุด #%d → #%d", created.FromNode, created.ToNode),
+			Summary:     fmt.Sprintf("เพิ่มเส้นทางเดินใหม่ระยะ %.0f ม.", created.DistanceM),
+			Before:      nil,
+			After:       created,
+		})
+	}
 
 	c.JSON(http.StatusCreated, created)
 }
@@ -337,7 +341,7 @@ func UpdateEdge(c *gin.Context) {
 		    is_indoor_passthrough = ?,
 		    closure_reason = ?
 		WHERE id = ?
-		RETURNING id, from_node, to_node, distance_m, instruction,
+		RETURNING id, version_id, from_node, to_node, distance_m, instruction,
 		          is_wheelchair_friendly, is_active, is_covered, is_indoor_passthrough, closure_reason
 	`,
 		existing.Instruction,
@@ -352,18 +356,26 @@ func UpdateEdge(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update map edge"})
 		return
 	}
+	if res.RowsAffected == 0 {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Edge not found"})
+		return
+	}
 
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "edge_update",
-		ActionLabel: "อัปเดตแผนที่ 3D",
-		EntityType:  "edge",
-		EntityID:    updated.ID,
-		BadgeText:   "MAP 3D",
-		TargetTitle: fmt.Sprintf("เส้นทาง #%d (จุด #%d → #%d)", updated.ID, updated.FromNode, updated.ToNode),
-		Summary:     fmt.Sprintf("อัปเดตคุณสมบัติเส้นทาง (สถานะ: %s)", map[bool]string{true: "เปิดใช้งาน", false: "ปิดชั่วคราว"}[updated.IsActive]),
-		Before:      beforeSnap,
-		After:       updated,
-	})
+	InvalidateRouteGraphCache(existing.VersionID)
+
+	if shouldAuditVersion(updated.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "edge_update",
+			ActionLabel: "อัปเดตแผนที่ 3D",
+			EntityType:  "edge",
+			EntityID:    updated.ID,
+			BadgeText:   "MAP 3D",
+			TargetTitle: fmt.Sprintf("เส้นทาง #%d (จุด #%d → #%d)", updated.ID, updated.FromNode, updated.ToNode),
+			Summary:     fmt.Sprintf("อัปเดตคุณสมบัติเส้นทาง (สถานะ: %s)", map[bool]string{true: "เปิดใช้งาน", false: "ปิดชั่วคราว"}[updated.IsActive]),
+			Before:      beforeSnap,
+			After:       updated,
+		})
+	}
 
 	c.JSON(http.StatusOK, updated)
 }
@@ -423,7 +435,7 @@ func ToggleEdgeActive(c *gin.Context) {
 		    is_indoor_passthrough = ?,
 		    closure_reason = ?
 		WHERE id = ?
-		RETURNING id, from_node, to_node, distance_m, instruction,
+		RETURNING id, version_id, from_node, to_node, distance_m, instruction,
 		          is_wheelchair_friendly, is_active, is_covered, is_indoor_passthrough, closure_reason
 	`, nextActive, nextCovered, nextIndoor, nextReason, id).Scan(&updated)
 
@@ -440,17 +452,21 @@ func ToggleEdgeActive(c *gin.Context) {
 		return
 	}
 
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "edge_update",
-		ActionLabel: "อัปเดตแผนที่ 3D",
-		EntityType:  "edge",
-		EntityID:    updated.ID,
-		BadgeText:   "MAP 3D",
-		TargetTitle: fmt.Sprintf("เส้นทาง #%d (จุด #%d → #%d)", updated.ID, updated.FromNode, updated.ToNode),
-		Summary:     map[bool]string{true: "เปิดใช้งานเส้นทางเดิน", false: "ปิดเส้นทางชั่วคราว"}[updated.IsActive],
-		Before:      beforeSnap,
-		After:       updated,
-	})
+	InvalidateRouteGraphCache(existing.VersionID)
+
+	if shouldAuditVersion(updated.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "edge_update",
+			ActionLabel: "อัปเดตแผนที่ 3D",
+			EntityType:  "edge",
+			EntityID:    updated.ID,
+			BadgeText:   "MAP 3D",
+			TargetTitle: fmt.Sprintf("เส้นทาง #%d (จุด #%d → #%d)", updated.ID, updated.FromNode, updated.ToNode),
+			Summary:     map[bool]string{true: "เปิดใช้งานเส้นทางเดิน", false: "ปิดเส้นทางชั่วคราว"}[updated.IsActive],
+			Before:      beforeSnap,
+			After:       updated,
+		})
+	}
 
 	c.JSON(http.StatusOK, updated)
 }
@@ -490,17 +506,21 @@ func DeleteEdge(c *gin.Context) {
 		return
 	}
 
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "edge_delete",
-		ActionLabel: "อัปเดตแผนที่ 3D",
-		EntityType:  "edge",
-		EntityID:    before.ID,
-		BadgeText:   "MAP 3D",
-		TargetTitle: fmt.Sprintf("เส้นทาง #%d (จุด #%d → #%d)", before.ID, before.FromNode, before.ToNode),
-		Summary:     "ลบเส้นทางเชื่อมต่อออกจากแผนที่ 3D",
-		Before:      before,
-		After:       nil,
-	})
+	InvalidateRouteGraphCache(before.VersionID)
+
+	if shouldAuditVersion(before.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "edge_delete",
+			ActionLabel: "อัปเดตแผนที่ 3D",
+			EntityType:  "edge",
+			EntityID:    before.ID,
+			BadgeText:   "MAP 3D",
+			TargetTitle: fmt.Sprintf("เส้นทาง #%d (จุด #%d → #%d)", before.ID, before.FromNode, before.ToNode),
+			Summary:     "ลบเส้นทางเชื่อมต่อออกจากแผนที่ 3D",
+			Before:      before,
+			After:       nil,
+		})
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "Edge deleted successfully",
@@ -720,23 +740,27 @@ func SplitEdge(c *gin.Context) {
 		return
 	}
 
+	InvalidateRouteGraphCache(existing.VersionID)
+
 	resp := splitEdgeResponse{
 		DeletedEdgeID: existing.ID,
 		Node:          createdNode,
 		Edges:         []models.MapEdge{edge1, edge2},
 	}
 
-	RecordAuditLog(c, AuditEntry{
-		ActionType:  "edge_split",
-		ActionLabel: "อัปเดตแผนที่ 3D",
-		EntityType:  "edge",
-		EntityID:    existing.ID,
-		BadgeText:   "MAP 3D",
-		TargetTitle: fmt.Sprintf("แบ่งเส้นทาง #%d (จุด #%d → #%d)", existing.ID, existing.FromNode, existing.ToNode),
-		Summary:     fmt.Sprintf("แทรกจุดทางเดิน #%d และแบ่งเป็น 2 เส้นทาง (%.0f ม. + %.0f ม.)", createdNode.ID, edge1.DistanceM, edge2.DistanceM),
-		Before:      existing,
-		After:       resp,
-	})
+	if shouldAuditVersion(existing.VersionID) {
+		RecordAuditLog(c, AuditEntry{
+			ActionType:  "edge_split",
+			ActionLabel: "อัปเดตแผนที่ 3D",
+			EntityType:  "edge",
+			EntityID:    existing.ID,
+			BadgeText:   "MAP 3D",
+			TargetTitle: fmt.Sprintf("แบ่งเส้นทาง #%d (จุด #%d → #%d)", existing.ID, existing.FromNode, existing.ToNode),
+			Summary:     fmt.Sprintf("แทรกจุดทางเดิน #%d และแบ่งเป็น 2 เส้นทาง (%.0f ม. + %.0f ม.)", createdNode.ID, edge1.DistanceM, edge2.DistanceM),
+			Before:      existing,
+			After:       resp,
+		})
+	}
 
 	c.JSON(http.StatusCreated, resp)
 }

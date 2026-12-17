@@ -11,6 +11,8 @@ import {
   Building2,
   Camera,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Eye,
   FolderCog,
   Headphones,
@@ -545,6 +547,18 @@ export default function AdminBuildingsWorkspacePage() {
   const [isDraggingPhotos, setIsDraggingPhotos] = useState(false);
   const photoDragCounterRef = useRef(0);
   const multiPhotoInputRef = useRef<HTMLInputElement | null>(null);
+  const thumbnailStripRef = useRef<HTMLDivElement | null>(null);
+  const thumbDragRef = useRef({
+    isDown: false,
+    startX: 0,
+    scrollLeft: 0,
+    moved: false,
+  });
+  const photoSwipeStartXRef = useRef<number | null>(null);
+  const [thumbScrollState, setThumbScrollState] = useState({
+    canLeft: false,
+    canRight: false,
+  });
 
   // Modals
   const [buildingModal, setBuildingModal] = useState<BuildingForm | null>(null);
@@ -946,6 +960,93 @@ export default function AdminBuildingsWorkspacePage() {
   useEffect(() => {
     if (activePhotoIndex >= selectedImages.length && selectedImages.length > 0) {
       setActivePhotoIndex(0);
+    }
+  }, [activePhotoIndex, selectedImages.length]);
+
+  const updateThumbScrollState = useCallback(() => {
+    const el = thumbnailStripRef.current;
+    if (!el) {
+      setThumbScrollState((prev) =>
+        prev.canLeft || prev.canRight ? { canLeft: false, canRight: false } : prev
+      );
+      return;
+    }
+    const canLeft = el.scrollLeft > 2;
+    const canRight = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
+    setThumbScrollState((prev) =>
+      prev.canLeft === canLeft && prev.canRight === canRight
+        ? prev
+        : { canLeft, canRight }
+    );
+  }, []);
+
+  const handlePrevPhoto = useCallback(() => {
+    if (selectedImages.length <= 1) return;
+    setActivePhotoIndex((prev) =>
+      prev <= 0 ? selectedImages.length - 1 : prev - 1
+    );
+  }, [selectedImages.length]);
+
+  const handleNextPhoto = useCallback(() => {
+    if (selectedImages.length <= 1) return;
+    setActivePhotoIndex((prev) =>
+      prev >= selectedImages.length - 1 ? 0 : prev + 1
+    );
+  }, [selectedImages.length]);
+
+  const scrollThumbnailsBy = useCallback((delta: number) => {
+    const el = thumbnailStripRef.current;
+    if (!el) return;
+    el.scrollBy({ left: delta, behavior: "smooth" });
+  }, []);
+
+  useEffect(() => {
+    const el = thumbnailStripRef.current;
+    if (!el || selectedImages.length <= 1) {
+      updateThumbScrollState();
+      return;
+    }
+
+    const handleWheel = (e: WheelEvent) => {
+      if (el.scrollWidth <= el.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        el.scrollLeft += e.deltaY;
+      }
+    };
+
+    el.addEventListener("wheel", handleWheel, { passive: false });
+    window.addEventListener("resize", updateThumbScrollState);
+    const rafId = window.requestAnimationFrame(updateThumbScrollState);
+
+    return () => {
+      el.removeEventListener("wheel", handleWheel);
+      window.removeEventListener("resize", updateThumbScrollState);
+      window.cancelAnimationFrame(rafId);
+    };
+  }, [selectedBuildingId, selectedImages.length, updateThumbScrollState]);
+
+  useEffect(() => {
+    const container = thumbnailStripRef.current;
+    if (!container) return;
+    const activeEl = container.children[activePhotoIndex] as
+      | HTMLElement
+      | undefined;
+    if (!activeEl) return;
+    const itemLeft = activeEl.offsetLeft;
+    const itemRight = itemLeft + activeEl.offsetWidth;
+    const viewLeft = container.scrollLeft;
+    const viewRight = viewLeft + container.clientWidth;
+    if (itemLeft < viewLeft) {
+      container.scrollTo({
+        left: Math.max(0, itemLeft - 8),
+        behavior: "smooth",
+      });
+    } else if (itemRight > viewRight) {
+      container.scrollTo({
+        left: itemRight - container.clientWidth + 8,
+        behavior: "smooth",
+      });
     }
   }, [activePhotoIndex, selectedImages.length]);
 
@@ -1653,7 +1754,7 @@ export default function AdminBuildingsWorkspacePage() {
     : 0;
 
   return (
-    <div className="flex-1 min-h-0 overflow-y-auto bg-slate-50/70 pb-20 md:pb-12">
+    <div className="flex-1 min-h-0 overflow-y-auto bg-slate-50/70 pb-24 md:pb-12">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 py-5 sm:py-6 space-y-5">
         {/* Clean Enterprise Page Header & Underline Tabs (hidden while inside Full-Page Building Editor) */}
         {!(mode === "buildings" && editorOpen) && (
@@ -1693,90 +1794,92 @@ export default function AdminBuildingsWorkspacePage() {
             </div>
 
             {/* Crisp Underline Tabs */}
-            <div
-              role="tablist"
-              aria-label="หมวดหมู่การจัดการข้อมูล"
-              className="border-b border-slate-200 flex items-center gap-6 overflow-x-auto no-scrollbar"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "buildings"}
-                onClick={() => {
-                  setMode("buildings");
-                  setEditorOpen(false);
-                }}
-                className={`pb-2.5 text-sm inline-flex items-center gap-2 border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer ${mode === "buildings"
-                  ? "border-teal-700 text-slate-900 font-semibold"
-                  : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
-                  }`}
+            <div className="border-b border-slate-200">
+              <div
+                role="tablist"
+                aria-label="หมวดหมู่การจัดการข้อมูล"
+                className="flex flex-nowrap items-center gap-4 sm:gap-6 overflow-x-auto overflow-y-hidden touch-pan-x overscroll-x-contain overscroll-y-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
               >
-                <Building2 className="w-4 h-4 shrink-0" />
-                <span>รายชื่อตึก</span>
-                <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
-                  {buildings.length}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "buildings"}
+                  onClick={() => {
+                    setMode("buildings");
+                    setEditorOpen(false);
+                  }}
+                  className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "buildings"
+                    ? "border-teal-700 text-slate-900 font-semibold"
+                    : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
+                    }`}
+                >
+                  <Building2 className="w-4 h-4 shrink-0" />
+                  <span>รายชื่อตึก</span>
+                  <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
+                    {buildings.length}
+                  </span>
+                </button>
 
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "service_points"}
-                onClick={() => {
-                  setMode("service_points");
-                  setEditorOpen(false);
-                }}
-                className={`pb-2.5 text-sm inline-flex items-center gap-2 border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer ${mode === "service_points"
-                  ? "border-teal-700 text-slate-900 font-semibold"
-                  : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
-                  }`}
-              >
-                <Headphones className="w-4 h-4 shrink-0" />
-                <span>จุดบริการ</span>
-                <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
-                  {servicePoints.length}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "service_points"}
+                  onClick={() => {
+                    setMode("service_points");
+                    setEditorOpen(false);
+                  }}
+                  className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "service_points"
+                    ? "border-teal-700 text-slate-900 font-semibold"
+                    : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
+                    }`}
+                >
+                  <Headphones className="w-4 h-4 shrink-0" />
+                  <span>จุดบริการ</span>
+                  <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
+                    {servicePoints.length}
+                  </span>
+                </button>
 
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "quick_menus"}
-                onClick={() => {
-                  setMode("quick_menus");
-                  setEditorOpen(false);
-                }}
-                className={`pb-2.5 text-sm inline-flex items-center gap-2 border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer ${mode === "quick_menus"
-                  ? "border-teal-700 text-slate-900 font-semibold"
-                  : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
-                  }`}
-              >
-                <LayoutGrid className="w-4 h-4 shrink-0" />
-                <span>หมวดหมู่</span>
-                <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
-                  {quickMenus.length}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "quick_menus"}
+                  onClick={() => {
+                    setMode("quick_menus");
+                    setEditorOpen(false);
+                  }}
+                  className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "quick_menus"
+                    ? "border-teal-700 text-slate-900 font-semibold"
+                    : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
+                    }`}
+                >
+                  <LayoutGrid className="w-4 h-4 shrink-0" />
+                  <span>ปุ่มเมนูลัด</span>
+                  <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
+                    {quickMenus.length}
+                  </span>
+                </button>
 
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mode === "map_legend"}
-                onClick={() => {
-                  setMode("map_legend");
-                  setEditorOpen(false);
-                }}
-                className={`pb-2.5 text-sm inline-flex items-center gap-2 border-b-2 -mb-px whitespace-nowrap transition-colors cursor-pointer ${mode === "map_legend"
-                  ? "border-teal-700 text-slate-900 font-semibold"
-                  : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
-                  }`}
-              >
-                <Palette className="w-4 h-4 shrink-0" />
-                <span>คำอธิบายสี</span>
-                <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
-                  {mapLegendItems.filter((item) => item.is_visible).length}
-                </span>
-              </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mode === "map_legend"}
+                  onClick={() => {
+                    setMode("map_legend");
+                    setEditorOpen(false);
+                  }}
+                  className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "map_legend"
+                    ? "border-teal-700 text-slate-900 font-semibold"
+                    : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
+                    }`}
+                >
+                  <Palette className="w-4 h-4 shrink-0" />
+                  <span>คำอธิบายสี</span>
+                  <span className="text-xs text-slate-500 bg-slate-100 px-1.5 py-0.5 rounded-md tabular-nums font-medium">
+                    {mapLegendItems.filter((item) => item.is_visible).length}
+                  </span>
+                </button>
+              </div>
             </div>
           </div>
         )}
@@ -1916,11 +2019,14 @@ export default function AdminBuildingsWorkspacePage() {
                         }`}
                     >
                       <FolderCog className="w-3.5 h-3.5 text-slate-500" />
-                      <span>จัดการหมวดหมู่</span>
+                      <span>จัดการหมวดหมู่อาคาร</span>
                     </button>
 
                     {categoryMenuOpen && (
                       <div className="absolute left-0 sm:left-auto sm:right-0 top-[calc(100%+6px)] z-50 w-72 rounded-xl bg-white border border-slate-200 shadow-lg p-1.5 space-y-1">
+                        <p className="px-2.5 pt-1 pb-1.5 text-[11px] text-slate-500 leading-relaxed border-b border-slate-100">
+                          หมวดหมู่หลักสำหรับจัดกลุ่มอาคารในตารางและสีบนแผนที่ (แยกจากแท็บ &ldquo;ปุ่มเมนูลัด&rdquo;)
+                        </p>
                         <button
                           type="button"
                           onClick={() => {
@@ -2094,42 +2200,44 @@ export default function AdminBuildingsWorkspacePage() {
               </div>
 
               {/* Row 2: Subtle Flat Category Filter Bar */}
-              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar pt-2 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setSelectedCatId("all")}
-                  className={`h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors cursor-pointer tabular-nums ${selectedCatId === "all"
-                    ? "bg-slate-900 text-white"
-                    : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                    }`}
-                >
-                  ทั้งหมด ({buildings.length})
-                </button>
-                {categories.map((cat) => {
-                  const isActive = selectedCatId === cat.id;
-                  const cnt = countByCatId.get(cat.id) ?? 0;
-                  return (
-                    <button
-                      key={cat.id}
-                      type="button"
-                      onClick={() => setSelectedCatId(cat.id)}
-                      className={`h-8 px-2.5 rounded-lg text-xs font-medium whitespace-nowrap transition-colors inline-flex items-center gap-1.5 cursor-pointer tabular-nums ${isActive
-                        ? "bg-slate-900 text-white"
-                        : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
-                        }`}
-                    >
-                      <span
-                        className="w-1.5 h-1.5 rounded-full shrink-0"
-                        style={{
-                          backgroundColor: isActive ? "#FFFFFF" : cat.color_hex,
-                        }}
-                      />
-                      <span>
-                        {cat.name} ({cnt})
-                      </span>
-                    </button>
-                  );
-                })}
+              <div className="pt-2 border-t border-slate-100">
+                <div className="flex flex-nowrap items-center gap-1 overflow-x-auto overflow-y-hidden touch-pan-x overscroll-x-contain overscroll-y-none [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCatId("all")}
+                    className={`shrink-0 whitespace-nowrap h-8 px-2.5 rounded-lg text-xs font-medium transition-colors cursor-pointer tabular-nums ${selectedCatId === "all"
+                      ? "bg-slate-900 text-white"
+                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                      }`}
+                  >
+                    ทั้งหมด ({buildings.length})
+                  </button>
+                  {categories.map((cat) => {
+                    const isActive = selectedCatId === cat.id;
+                    const cnt = countByCatId.get(cat.id) ?? 0;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        onClick={() => setSelectedCatId(cat.id)}
+                        className={`shrink-0 whitespace-nowrap h-8 px-2.5 rounded-lg text-xs font-medium transition-colors inline-flex items-center gap-1.5 cursor-pointer tabular-nums ${isActive
+                          ? "bg-slate-900 text-white"
+                          : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                          }`}
+                      >
+                        <span
+                          className="w-1.5 h-1.5 rounded-full shrink-0"
+                          style={{
+                            backgroundColor: isActive ? "#FFFFFF" : cat.color_hex,
+                          }}
+                        />
+                        <span>
+                          {cat.name} ({cnt})
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
             </section>
 
@@ -2975,7 +3083,31 @@ export default function AdminBuildingsWorkspacePage() {
                           multiPhotoInputRef.current?.click();
                         }
                       }}
-                      className={`relative rounded-2xl overflow-hidden aspect-[16/9] max-h-[240px] w-full flex items-center justify-center transition-all ${isDraggingPhotos
+                      onTouchStart={(e) => {
+                        if (selectedImages.length > 1) {
+                          photoSwipeStartXRef.current =
+                            e.touches[0]?.clientX ?? null;
+                        }
+                      }}
+                      onTouchEnd={(e) => {
+                        if (
+                          selectedImages.length <= 1 ||
+                          photoSwipeStartXRef.current === null
+                        ) {
+                          return;
+                        }
+                        const endX = e.changedTouches[0]?.clientX;
+                        if (typeof endX === "number") {
+                          const deltaX = endX - photoSwipeStartXRef.current;
+                          if (deltaX <= -40) {
+                            handleNextPhoto();
+                          } else if (deltaX >= 40) {
+                            handlePrevPhoto();
+                          }
+                        }
+                        photoSwipeStartXRef.current = null;
+                      }}
+                      className={`relative rounded-2xl overflow-hidden aspect-[16/9] max-h-[240px] w-full flex items-center justify-center transition-all select-none ${isDraggingPhotos
                         ? "bg-teal-50/80 border-2 border-dashed border-[#0F766E]"
                         : selectedImages[activePhotoIndex]
                           ? "bg-slate-100 border border-slate-200"
@@ -2988,8 +3120,35 @@ export default function AdminBuildingsWorkspacePage() {
                           <img
                             src={selectedImages[activePhotoIndex]}
                             alt={selectedBuilding.name}
+                            draggable={false}
                             className="w-full h-full object-cover"
                           />
+                          {selectedImages.length > 1 && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handlePrevPhoto();
+                                }}
+                                aria-label="รูปก่อนหน้า"
+                                className="absolute left-2.5 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full bg-slate-900/60 hover:bg-slate-900/85 text-white flex items-center justify-center backdrop-blur-xs shadow-sm transition cursor-pointer"
+                              >
+                                <ChevronLeft className="w-4 h-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleNextPhoto();
+                                }}
+                                aria-label="รูปถัดไป"
+                                className="absolute right-2.5 top-1/2 -translate-y-1/2 z-10 w-8 h-8 rounded-full bg-slate-900/60 hover:bg-slate-900/85 text-white flex items-center justify-center backdrop-blur-xs shadow-sm transition cursor-pointer"
+                              >
+                                <ChevronRight className="w-4 h-4" />
+                              </button>
+                            </>
+                          )}
                           <div className="absolute top-2.5 left-2.5 px-2.5 py-1 rounded-full bg-slate-900/75 text-white text-[11px] font-bold backdrop-blur-xs">
                             {activePhotoIndex === 0
                               ? `รูปปก (${activePhotoIndex + 1}/${selectedImages.length})`
@@ -3054,30 +3213,93 @@ export default function AdminBuildingsWorkspacePage() {
                     </div>
 
                     {selectedImages.length > 1 && (
-                      <div className="flex items-center gap-2 overflow-x-auto pb-1">
-                        {selectedImages.map((url, idx) => (
+                      <div className="relative">
+                        {thumbScrollState.canLeft && (
                           <button
-                            key={`${url}-${idx}`}
                             type="button"
-                            onClick={() => setActivePhotoIndex(idx)}
-                            className={`relative w-16 h-12 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${idx === activePhotoIndex
-                              ? "border-[#0F766E] ring-2 ring-teal-500/20"
-                              : "border-slate-200 opacity-75 hover:opacity-100"
-                              }`}
+                            onClick={() => scrollThumbnailsBy(-220)}
+                            aria-label="เลื่อนแถบรูปไปทางซ้าย"
+                            className="absolute left-0 top-1/2 -translate-y-1/2 z-10 w-7 h-7 rounded-full bg-white/95 hover:bg-white border border-slate-200 text-slate-700 shadow-sm flex items-center justify-center transition cursor-pointer"
                           >
-                            {/* eslint-disable-next-line @next/next/no-img-element */}
-                            <img
-                              src={url}
-                              alt={`รูปที่ ${idx + 1}`}
-                              className="w-full h-full object-cover"
-                            />
-                            {idx === 0 && (
-                              <span className="absolute bottom-0 inset-x-0 bg-[#0F766E]/85 text-white text-[9px] font-bold text-center">
-                                ปก
-                              </span>
-                            )}
+                            <ChevronLeft className="w-4 h-4" />
                           </button>
-                        ))}
+                        )}
+                        <div
+                          ref={thumbnailStripRef}
+                          onScroll={updateThumbScrollState}
+                          onMouseDown={(e) => {
+                            const el = thumbnailStripRef.current;
+                            if (!el) return;
+                            thumbDragRef.current = {
+                              isDown: true,
+                              startX: e.pageX - el.offsetLeft,
+                              scrollLeft: el.scrollLeft,
+                              moved: false,
+                            };
+                          }}
+                          onMouseMove={(e) => {
+                            const el = thumbnailStripRef.current;
+                            if (!el || !thumbDragRef.current.isDown) return;
+                            const x = e.pageX - el.offsetLeft;
+                            const walk = x - thumbDragRef.current.startX;
+                            if (Math.abs(walk) > 5) {
+                              thumbDragRef.current.moved = true;
+                            }
+                            if (thumbDragRef.current.moved) {
+                              e.preventDefault();
+                              el.scrollLeft =
+                                thumbDragRef.current.scrollLeft - walk;
+                            }
+                          }}
+                          onMouseUp={() => {
+                            thumbDragRef.current.isDown = false;
+                          }}
+                          onMouseLeave={() => {
+                            thumbDragRef.current.isDown = false;
+                          }}
+                          className="flex flex-nowrap items-center gap-2 py-0.5 px-0.5 overflow-x-auto overflow-y-hidden touch-pan-x overscroll-x-contain overscroll-y-none select-none cursor-grab active:cursor-grabbing [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                        >
+                          {selectedImages.map((url, idx) => (
+                            <button
+                              key={`${url}-${idx}`}
+                              type="button"
+                              onClick={() => {
+                                if (thumbDragRef.current.moved) {
+                                  thumbDragRef.current.moved = false;
+                                  return;
+                                }
+                                setActivePhotoIndex(idx);
+                              }}
+                              className={`relative w-16 h-12 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${idx === activePhotoIndex
+                                ? "border-[#0F766E] ring-2 ring-teal-500/20"
+                                : "border-slate-200 opacity-75 hover:opacity-100"
+                                }`}
+                            >
+                              {/* eslint-disable-next-line @next/next/no-img-element */}
+                              <img
+                                src={url}
+                                alt={`รูปที่ ${idx + 1}`}
+                                draggable={false}
+                                className="w-full h-full object-cover pointer-events-none"
+                              />
+                              {idx === 0 && (
+                                <span className="absolute bottom-0 inset-x-0 bg-[#0F766E]/85 text-white text-[9px] font-bold text-center">
+                                  ปก
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                        {thumbScrollState.canRight && (
+                          <button
+                            type="button"
+                            onClick={() => scrollThumbnailsBy(220)}
+                            aria-label="เลื่อนแถบรูปไปทางขวา"
+                            className="absolute right-0 top-1/2 -translate-y-1/2 z-10 w-7 h-7 rounded-full bg-white/95 hover:bg-white border border-slate-200 text-slate-700 shadow-sm flex items-center justify-center transition cursor-pointer"
+                          >
+                            <ChevronRight className="w-4 h-4" />
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>
@@ -3307,8 +3529,8 @@ export default function AdminBuildingsWorkspacePage() {
         {/* ==================== SERVICE POINTS SUB-MODE ==================== */}
         {mode === "service_points" && (
           <section className="space-y-4 lg:flex-1 lg:min-h-0 lg:overflow-y-auto">
-            <div className="flex items-center justify-between gap-3">
-              <p className="text-sm text-slate-600">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <p className="text-sm text-slate-600 leading-relaxed">
                 สายด่วน จุดประชาสัมพันธ์ จุดยืมรถเข็น และบริการผู้ป่วยที่แสดงในแท็บ
                 &ldquo;จุดบริการ&rdquo; หน้าผู้ใช้
               </p>
@@ -3325,9 +3547,9 @@ export default function AdminBuildingsWorkspacePage() {
                     is_active: true,
                   })
                 }
-                className="min-h-[40px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer shrink-0"
+                className="w-full sm:w-auto justify-center min-h-[40px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0"
               >
-                <Plus className="w-4 h-4" />
+                <Plus className="w-4 h-4 shrink-0" />
                 <span>เพิ่มจุดบริการ</span>
               </button>
             </div>
@@ -3338,18 +3560,18 @@ export default function AdminBuildingsWorkspacePage() {
                   key={sp.id}
                   className="rounded-2xl bg-white border border-slate-200 p-4 flex flex-col justify-between gap-3"
                 >
-                  <div className="space-y-1.5">
+                  <div className="space-y-1.5 min-w-0">
                     <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <span className="inline-block px-2 py-0.5 rounded-md bg-teal-50 text-[#0F766E] text-[11px] font-bold">
+                      <div className="min-w-0">
+                        <span className="inline-block px-2 py-0.5 rounded-md bg-teal-50 text-[#0F766E] text-[11px] font-bold whitespace-nowrap">
                           {SERVICE_TYPE_LABELS[sp.type] || sp.type}
                         </span>
-                        <h3 className="font-heading text-sm font-bold text-[#0F172A] mt-1">
+                        <h3 className="font-heading text-sm font-bold text-[#0F172A] mt-1 break-words">
                           {sp.name}
                         </h3>
                       </div>
                       <span
-                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${sp.is_active
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-bold whitespace-nowrap shrink-0 ${sp.is_active
                           ? "bg-emerald-50 text-emerald-700"
                           : "bg-slate-100 text-slate-500"
                           }`}
@@ -3358,18 +3580,18 @@ export default function AdminBuildingsWorkspacePage() {
                       </span>
                     </div>
                     {sp.description && (
-                      <p className="text-xs text-slate-600 leading-relaxed">
+                      <p className="text-xs text-slate-600 leading-relaxed break-words">
                         {sp.description}
                       </p>
                     )}
                     {sp.phone && (
                       <p className="text-xs font-semibold text-slate-700 inline-flex items-center gap-1">
-                        <Phone className="w-3.5 h-3.5 text-[#0F766E]" />
-                        {sp.phone}
+                        <Phone className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
+                        <span>{sp.phone}</span>
                       </p>
                     )}
                   </div>
-                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100">
+                  <div className="grid grid-cols-2 sm:flex sm:items-center sm:justify-end gap-2 pt-3 border-t border-slate-100">
                     <button
                       type="button"
                       onClick={() =>
@@ -3383,9 +3605,9 @@ export default function AdminBuildingsWorkspacePage() {
                           is_active: sp.is_active,
                         })
                       }
-                      className="min-h-[34px] px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 inline-flex items-center gap-1 cursor-pointer"
+                      className="min-h-[36px] px-3 rounded-lg bg-slate-100 hover:bg-slate-200 text-xs font-bold text-slate-700 inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                     >
-                      <Pencil className="w-3.5 h-3.5" />
+                      <Pencil className="w-3.5 h-3.5 shrink-0" />
                       <span>แก้ไข</span>
                     </button>
                     <button
@@ -3397,9 +3619,9 @@ export default function AdminBuildingsWorkspacePage() {
                           label: sp.name,
                         })
                       }
-                      className="min-h-[34px] px-3 rounded-lg bg-rose-50 hover:bg-rose-100 text-xs font-bold text-[#BE123C] inline-flex items-center gap-1 cursor-pointer"
+                      className="min-h-[36px] px-3 rounded-lg bg-rose-50 hover:bg-rose-100 text-xs font-bold text-[#BE123C] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer"
                     >
-                      <Trash2 className="w-3.5 h-3.5" />
+                      <Trash2 className="w-3.5 h-3.5 shrink-0" />
                       <span>ลบ</span>
                     </button>
                   </div>
@@ -3414,6 +3636,7 @@ export default function AdminBuildingsWorkspacePage() {
           <QuickMenuManager
             buildings={buildings}
             quickMenus={quickMenus}
+            onQuickMenusChange={setQuickMenus}
             onReload={loadAll}
             showToast={showToast}
           />
@@ -3876,25 +4099,25 @@ export default function AdminBuildingsWorkspacePage() {
 
       {/* ==================== MODAL: ADD / EDIT CATEGORY ==================== */}
       {catModal && (
-        <div className="fixed inset-0 z-[800] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[800] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
           <form
             onSubmit={handleSaveCategory}
-            className="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
+            className="w-full max-w-md max-h-[90dvh] rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col overflow-hidden"
           >
-            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-center justify-between shrink-0">
               <h3 className="font-heading text-base font-bold text-[#0F172A]">
                 {catModal.id ? "แก้ไขหมวดหมู่" : "เพิ่มหมวดหมู่ใหม่"}
               </h3>
               <button
                 type="button"
                 onClick={handleCloseCatModal}
-                className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center cursor-pointer"
+                className="w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="p-5 space-y-3.5 text-sm">
+            <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-3.5 text-sm">
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">
                   ชื่อหมวดหมู่ *
@@ -3924,50 +4147,90 @@ export default function AdminBuildingsWorkspacePage() {
                   className="w-full min-h-[40px] px-3 rounded-xl border border-slate-200 focus:outline-none focus:border-[#0F766E]"
                 />
               </div>
-              <div className="grid grid-cols-2 gap-3">
-                <div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="min-w-0">
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     สีหลัก
                   </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={catModal.color_hex}
-                      onChange={(e) =>
-                        setCatModal({ ...catModal, color_hex: e.target.value })
-                      }
-                      className="w-10 h-10 rounded-lg border border-slate-200 cursor-pointer"
-                    />
+                  <div className="flex items-center gap-2 min-w-0">
+                    <label
+                      aria-label="เลือกสีหลัก"
+                      className="relative w-10 h-10 shrink-0 rounded-xl border border-slate-300 shadow-sm cursor-pointer overflow-hidden"
+                      style={{
+                        backgroundColor: /^#[0-9A-Fa-f]{6}$/.test(
+                          catModal.color_hex
+                        )
+                          ? catModal.color_hex
+                          : "#0F766E",
+                      }}
+                    >
+                      <input
+                        type="color"
+                        value={
+                          /^#[0-9A-Fa-f]{6}$/.test(catModal.color_hex)
+                            ? catModal.color_hex
+                            : "#0F766E"
+                        }
+                        onChange={(e) =>
+                          setCatModal({
+                            ...catModal,
+                            color_hex: e.target.value.toUpperCase(),
+                          })
+                        }
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      />
+                    </label>
                     <input
                       type="text"
                       value={catModal.color_hex}
                       onChange={(e) =>
                         setCatModal({ ...catModal, color_hex: e.target.value })
                       }
-                      className="flex-1 min-h-[40px] px-2.5 rounded-xl border border-slate-200 text-xs font-mono"
+                      maxLength={7}
+                      className="min-w-0 flex-1 min-h-[40px] px-2.5 rounded-xl border border-slate-200 text-xs font-mono uppercase focus:outline-none focus:border-[#0F766E]"
                     />
                   </div>
                 </div>
-                <div>
+                <div className="min-w-0">
                   <label className="block text-xs font-bold text-slate-700 mb-1">
                     สีพื้นป้าย
                   </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="color"
-                      value={catModal.badge_bg}
-                      onChange={(e) =>
-                        setCatModal({ ...catModal, badge_bg: e.target.value })
-                      }
-                      className="w-10 h-10 rounded-lg border border-slate-200 cursor-pointer"
-                    />
+                  <div className="flex items-center gap-2 min-w-0">
+                    <label
+                      aria-label="เลือกสีพื้นป้าย"
+                      className="relative w-10 h-10 shrink-0 rounded-xl border border-slate-300 shadow-sm cursor-pointer overflow-hidden"
+                      style={{
+                        backgroundColor: /^#[0-9A-Fa-f]{6}$/.test(
+                          catModal.badge_bg
+                        )
+                          ? catModal.badge_bg
+                          : "#CCFBF1",
+                      }}
+                    >
+                      <input
+                        type="color"
+                        value={
+                          /^#[0-9A-Fa-f]{6}$/.test(catModal.badge_bg)
+                            ? catModal.badge_bg
+                            : "#CCFBF1"
+                        }
+                        onChange={(e) =>
+                          setCatModal({
+                            ...catModal,
+                            badge_bg: e.target.value.toUpperCase(),
+                          })
+                        }
+                        className="absolute inset-0 w-full h-full opacity-0 cursor-pointer"
+                      />
+                    </label>
                     <input
                       type="text"
                       value={catModal.badge_bg}
                       onChange={(e) =>
                         setCatModal({ ...catModal, badge_bg: e.target.value })
                       }
-                      className="flex-1 min-h-[40px] px-2.5 rounded-xl border border-slate-200 text-xs font-mono"
+                      maxLength={7}
+                      className="min-w-0 flex-1 min-h-[40px] px-2.5 rounded-xl border border-slate-200 text-xs font-mono uppercase focus:outline-none focus:border-[#0F766E]"
                     />
                   </div>
                 </div>
@@ -3988,7 +4251,7 @@ export default function AdminBuildingsWorkspacePage() {
               </label>
             </div>
 
-            <div className="px-5 py-3.5 border-t border-slate-100 flex justify-end gap-2">
+            <div className="px-5 pt-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))] border-t border-slate-100 flex justify-end gap-2 shrink-0">
               <button
                 type="button"
                 onClick={handleCloseCatModal}

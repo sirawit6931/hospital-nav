@@ -147,6 +147,7 @@ func main() {
 	defer stopSignals()
 
 	config.StartAuditRetentionWorker(shutdownCtx, 6*time.Hour)
+	config.StartAnalyticsRetentionWorker(shutdownCtx, 24*time.Hour)
 
 	if err := keywords.SyncAllKeywords(config.DB); err != nil {
 		log.Printf("Warning: auto-keywords sync failed: %v", err)
@@ -206,6 +207,7 @@ func main() {
 		api.GET("/announcements", handlers.GetPublicAnnouncements)
 		api.GET("/quick-menus", handlers.GetPublicQuickMenus)
 		api.GET("/map-legend", handlers.GetMapLegend)
+		api.POST("/analytics/event", handlers.RecordAnalyticsEvent)
 
 		// Public admin authentication & logout
 		api.POST("/admin/login", handlers.AdminLogin)
@@ -304,6 +306,10 @@ func main() {
 			// Audit Logs & Rollback
 			admin.GET("/audit-logs", handlers.GetAuditLogs)
 			admin.POST("/audit-logs/:id/rollback", handlers.RollbackAuditLog)
+
+			// PDPA-Safe Analytics Dashboard & CSV Export
+			admin.GET("/analytics/summary", handlers.GetAnalyticsSummary)
+			admin.GET("/analytics/export", handlers.ExportAnalyticsCSV)
 		}
 	}
 

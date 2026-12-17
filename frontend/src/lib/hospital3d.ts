@@ -69,6 +69,8 @@ export interface Building3DProps {
   is_wing?: boolean;
   is_blank?: boolean;
   parent_id?: string | null;
+  group_id?: string | null;
+  group_name?: string | null;
   width_m?: number;
   depth_m?: number;
   angle_deg?: number;
@@ -99,6 +101,7 @@ export interface Building3DOverride {
   is_blank?: boolean;
   linked_node_id?: number | null;
   polygon_ring?: [number, number][];
+  group_id?: string;
 }
 
 export interface Custom3DPart {
@@ -119,6 +122,7 @@ export interface Custom3DPart {
   opacity?: number;
   linked_node_id?: number | null;
   polygon_ring?: [number, number][];
+  group_id?: string;
 }
 
 export type CustomMapElementKind =
@@ -144,6 +148,17 @@ export interface CustomMapElement {
   base_height?: number;
   color?: string;
   polygon_ring?: [number, number][];
+  group_id?: string;
+}
+
+export interface Map3DGroup {
+  id: string;
+  name: string;
+  linked_node_id?: number | null;
+  hidden?: boolean;
+  locked?: boolean;
+  angle_deg?: number;
+  notes?: string;
 }
 
 export interface WalkwayLineOverride {
@@ -160,6 +175,7 @@ export interface Map3DOverridesPayload {
   hidden_element_ids?: string[];
   walkway_lines?: WalkwayLineOverride[];
   hidden_walkway_line_ids?: string[];
+  groups?: Map3DGroup[];
   revision?: string;
   base_revision?: string;
 }
@@ -171,6 +187,7 @@ export const EMPTY_MAP_3D_OVERRIDES: Map3DOverridesPayload = {
   hidden_element_ids: [],
   walkway_lines: [],
   hidden_walkway_line_ids: [],
+  groups: [],
 };
 
 export const WALL_MAP_COLOR_PRESETS: { label: string; color: string }[] = [
@@ -544,6 +561,7 @@ export function buildingIdsNearPoint(
   const padLng = (maxM + 4) / (111320 * Math.cos((pLat * Math.PI) / 180));
 
   const matchedRoots = new Set<string>();
+  const matchedGroupIds = new Set<string>();
   const matchedIds = new Set<string>();
 
   for (const feat of features) {
@@ -577,17 +595,25 @@ export function buildingIdsNearPoint(
       matchedIds.add(id);
       const parentId = feat.properties.parent_id;
       matchedRoots.add(parentId || id);
+      if (feat.properties.group_id) {
+        matchedGroupIds.add(feat.properties.group_id);
+      }
     }
   }
 
-  if (matchedRoots.size === 0) return [];
+  if (matchedRoots.size === 0 && matchedGroupIds.size === 0) return [];
 
-  // Expand to include main building + all wings/crowns sharing the same parent_id
+  // Expand to include main building + all wings/crowns sharing the same parent_id or group_id
   for (const feat of features) {
     const id = feat?.properties?.id;
     if (!id) continue;
     const parentId = feat.properties.parent_id;
-    if (matchedRoots.has(id) || (parentId && matchedRoots.has(parentId))) {
+    const groupId = feat.properties.group_id;
+    if (
+      matchedRoots.has(id) ||
+      (parentId && matchedRoots.has(parentId)) ||
+      (groupId && matchedGroupIds.has(groupId))
+    ) {
       matchedIds.add(id);
     }
   }
@@ -757,6 +783,10 @@ export function apply3DOverrides(
   const customParts = payload.custom_parts || [];
   const customElements = payload.custom_elements || [];
   const hiddenIds = new Set(payload.hidden_element_ids || []);
+  const groupById = new Map<string, Map3DGroup>();
+  for (const g of payload.groups || []) {
+    if (g?.id) groupById.set(g.id, g);
+  }
 
   const updatedBuildings: GeoJSONPolygonFeature<Building3DProps>[] = [];
   for (const feat of dataset.buildings.features) {
@@ -773,7 +803,8 @@ export function apply3DOverrides(
       });
       continue;
     }
-    if (ov.hidden) {
+    const ovGroup = ov.group_id ? groupById.get(ov.group_id) : undefined;
+    if (ov.hidden || ovGroup?.hidden) {
       continue;
     }
     const nextLat = ov.center_lat ?? feat.properties.center_lat;
@@ -813,8 +844,11 @@ export function apply3DOverrides(
           ov.is_blank !== undefined
             ? ov.is_blank
             : feat.properties.is_blank ?? false,
-        linked_node_id:
-          ov.linked_node_id !== undefined
+        group_id: ovGroup ? ovGroup.id : null,
+        group_name: ovGroup ? ovGroup.name : null,
+        linked_node_id: ovGroup
+          ? ovGroup.linked_node_id ?? null
+          : ov.linked_node_id !== undefined
             ? ov.linked_node_id
             : feat.properties.linked_node_id ?? null,
       },
@@ -830,6 +864,10 @@ export function apply3DOverrides(
   }
 
   for (const part of customParts) {
+    const partGroup = part.group_id ? groupById.get(part.group_id) : undefined;
+    if (partGroup?.hidden) {
+      continue;
+    }
     const hasCustomRing =
       Array.isArray(part.polygon_ring) && part.polygon_ring.length >= 3;
     const centroid = hasCustomRing
@@ -857,12 +895,16 @@ export function apply3DOverrides(
         is_wing: part.is_wing,
         is_blank: Boolean(part.is_blank),
         parent_id: part.parent_id || null,
+        group_id: partGroup ? partGroup.id : null,
+        group_name: partGroup ? partGroup.name : null,
         width_m: part.width_m,
         depth_m: part.depth_m,
         angle_deg: part.angle_deg,
         center_lat: centroid.lat,
         center_lng: centroid.lng,
-        linked_node_id: part.linked_node_id ?? null,
+        linked_node_id: partGroup
+          ? partGroup.linked_node_id ?? null
+          : part.linked_node_id ?? null,
       },
       geometry: {
         type: "Polygon",
@@ -909,6 +951,8 @@ export function apply3DOverrides(
   );
 
   for (const el of customElements) {
+    const elGroup = el.group_id ? groupById.get(el.group_id) : undefined;
+    if (hiddenIds.has(el.id) || elGroup?.hidden) continue;
     const hasRing =
       Array.isArray(el.polygon_ring) && el.polygon_ring.length >= 3;
     const centroid = hasRing
@@ -1173,9 +1217,9 @@ export function bindMapNodesTo3DBuildings(
     dbNodeById.set(node.id, node);
   }
 
-  // 0. Honor explicit admin-assigned linked_node_id first (supports multi-block buildings & wings!)
+  // 0. Honor explicit admin-assigned linked_node_id first (supports multi-block buildings, groups & wings!)
   for (const f of clonedFeatures) {
-    if (f.properties.is_blank) continue;
+    if (f.properties.is_blank && !f.properties.group_id) continue;
     const explicitId = f.properties.linked_node_id;
     if (explicitId && dbNodeById.has(explicitId)) {
       const node = dbNodeById.get(explicitId)!;
@@ -1208,11 +1252,12 @@ export function bindMapNodesTo3DBuildings(
     }
     let matched: GeoJSONPolygonFeature<Building3DProps> | null = null;
 
-    // 1. Exact Point-in-Polygon containment check (skip architectural wings & standalone blank blocks)
+    // 1. Exact Point-in-Polygon containment check (skip architectural wings, grouped tiers & standalone blank blocks)
     for (const f of clonedFeatures) {
       if (
         f.properties.is_wing ||
         f.properties.is_blank ||
+        f.properties.group_id ||
         claimedFeatureIds.has(f.properties.id)
       ) {
         continue;
@@ -1231,6 +1276,7 @@ export function bindMapNodesTo3DBuildings(
         if (
           f.properties.is_wing ||
           f.properties.is_blank ||
+          f.properties.group_id ||
           claimedFeatureIds.has(f.properties.id)
         ) {
           continue;
@@ -1284,9 +1330,10 @@ export function bindMapNodesTo3DBuildings(
   let hasRouteThroughAnyBuilding = false;
   let userInsideBuildingName: string | null = null;
   const userInsideGroupIds = new Set<string>();
+  const userInsideBuildingGroupIds = new Set<string>();
   const userInsideLinkedNodeIds = new Set<number>();
 
-  // Pass 1: detect which building/wing the user's current position is inside
+  // Pass 1: detect which building/wing/group the user's current position is inside
   if (userCoords) {
     const [userLat, userLng] = userCoords;
     for (const f of clonedFeatures) {
@@ -1297,22 +1344,26 @@ export function bindMapNodesTo3DBuildings(
         if (f.properties.parent_id) {
           userInsideGroupIds.add(f.properties.parent_id);
         }
+        if (f.properties.group_id) {
+          userInsideBuildingGroupIds.add(f.properties.group_id);
+        }
         if (f.properties.linked_node_id) {
           userInsideLinkedNodeIds.add(f.properties.linked_node_id);
         }
-        if (!userInsideBuildingName && f.properties.short_name) {
-          userInsideBuildingName = f.properties.short_name;
+        if (!userInsideBuildingName && (f.properties.group_name || f.properties.short_name)) {
+          userInsideBuildingName = f.properties.group_name || f.properties.short_name;
         }
       }
     }
   }
 
-  // Pass 2: propagate translucency to the entire multi-part building (main block + all wings/roof tiers),
+  // Pass 2: propagate translucency to the entire multi-part building (main block + all wings/roof tiers/group members),
   // plus corridor flanking buildings & camera-occluding foreground buildings during Active Navigation.
   const isNavMode = Boolean(navOptions?.isNavigating);
   const corridorBufferM = navOptions?.corridorBufferM ?? 13;
   const cameraRay = navOptions?.cameraRay ?? null;
   const occludedGroupIds = new Set<string>();
+  const occludedBuildingGroupIds = new Set<string>();
   const occludedLinkedNodeIds = new Set<number>();
 
   if (isNavMode) {
@@ -1336,6 +1387,9 @@ export function bindMapNodesTo3DBuildings(
         if (f.properties.parent_id) {
           occludedGroupIds.add(f.properties.parent_id);
         }
+        if (f.properties.group_id) {
+          occludedBuildingGroupIds.add(f.properties.group_id);
+        }
         if (f.properties.linked_node_id != null) {
           occludedLinkedNodeIds.add(f.properties.linked_node_id);
         }
@@ -1352,14 +1406,18 @@ export function bindMapNodesTo3DBuildings(
         f.properties.parent_id && userInsideGroupIds.has(f.properties.parent_id)
       ) ||
       Boolean(
+        f.properties.group_id &&
+          userInsideBuildingGroupIds.has(f.properties.group_id)
+      ) ||
+      Boolean(
         f.properties.linked_node_id &&
           userInsideLinkedNodeIds.has(f.properties.linked_node_id)
       );
 
     if (inUserGroup) {
       f.properties.user_inside = true;
-      if (!userInsideBuildingName && f.properties.short_name) {
-        userInsideBuildingName = f.properties.short_name;
+      if (!userInsideBuildingName && (f.properties.group_name || f.properties.short_name)) {
+        userInsideBuildingName = f.properties.group_name || f.properties.short_name;
       }
     }
 
@@ -1376,6 +1434,10 @@ export function bindMapNodesTo3DBuildings(
           f.properties.parent_id && occludedGroupIds.has(f.properties.parent_id)
         ) ||
         Boolean(
+          f.properties.group_id &&
+            occludedBuildingGroupIds.has(f.properties.group_id)
+        ) ||
+        Boolean(
           f.properties.linked_node_id != null &&
             occludedLinkedNodeIds.has(f.properties.linked_node_id)
         ));
@@ -1388,36 +1450,131 @@ export function bindMapNodesTo3DBuildings(
     }
   }
 
-  // Generate GeoJSON point labels for MapLibre Symbol Layers (skip architectural wings & empty labels)
-  const labelFeatures: GeoJSONPointFeature<BuildingLabelProps>[] =
-    clonedFeatures
-      .filter(
-        (f) => !f.properties.is_wing && Boolean(f.properties.short_name?.trim())
-      )
-      .map((f) => {
-        const p = f.properties;
-        const isTarget = Boolean(p.is_target);
-        const hasCustomBlankLabel = Boolean(p.is_blank && p.short_name?.trim());
-        return {
-          type: "Feature",
-          properties: {
-            id: p.id,
-            name: p.name,
-            short_name: p.is_disabled ? `${p.short_name} (ปิดใช้งาน)` : p.short_name,
-            category: p.category,
-            priority: isTarget || hasCustomBlankLabel ? 1 : p.priority,
-            height: p.height,
-            is_target: isTarget,
-            is_disabled: Boolean(p.is_disabled),
-            linked_node_id: p.linked_node_id ?? null,
-            sort_key: isTarget ? 0 : p.priority === 1 || hasCustomBlankLabel ? 10 : p.linked_node_id ? 20 : 30,
-          },
-          geometry: {
-            type: "Point",
-            coordinates: [p.center_lng, p.center_lat],
-          },
-        };
-      });
+  // Generate GeoJSON point labels for MapLibre Symbol Layers:
+  // - Ungrouped features: skip architectural wings & empty labels.
+  // - Grouped features: emit ONLY 1 unified label per group at the group's footprint centroid!
+  const labelFeatures: GeoJSONPointFeature<BuildingLabelProps>[] = [];
+  const groupedBuckets = new Map<
+    string,
+    GeoJSONPolygonFeature<Building3DProps>[]
+  >();
+
+  for (const f of clonedFeatures) {
+    const p = f.properties;
+    if (p.group_id) {
+      const bucket = groupedBuckets.get(p.group_id) || [];
+      bucket.push(f);
+      groupedBuckets.set(p.group_id, bucket);
+      continue;
+    }
+    if (p.is_wing || !p.short_name?.trim()) continue;
+    const isTarget = Boolean(p.is_target);
+    const hasCustomBlankLabel = Boolean(p.is_blank && p.short_name?.trim());
+    labelFeatures.push({
+      type: "Feature",
+      properties: {
+        id: p.id,
+        name: p.name,
+        short_name: p.is_disabled ? `${p.short_name} (ปิดใช้งาน)` : p.short_name,
+        category: p.category,
+        priority: isTarget || hasCustomBlankLabel ? 1 : p.priority,
+        height: p.height,
+        is_target: isTarget,
+        is_disabled: Boolean(p.is_disabled),
+        linked_node_id: p.linked_node_id ?? null,
+        sort_key: isTarget ? 0 : p.priority === 1 || hasCustomBlankLabel ? 10 : p.linked_node_id ? 20 : 30,
+      },
+      geometry: {
+        type: "Point",
+        coordinates: [p.center_lng, p.center_lat],
+      },
+    });
+  }
+
+  for (const [groupId, members] of groupedBuckets.entries()) {
+    if (members.length === 0) continue;
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLng = Infinity;
+    let maxLng = -Infinity;
+    let maxH = 0;
+    let isTarget = false;
+    let isDisabled = false;
+    let linkedNodeId: number | null = null;
+    let groupDisplayName = "";
+    let category: Building3DProps["category"] = "support";
+
+    for (const m of members) {
+      const p = m.properties;
+      const ring = m.geometry?.coordinates?.[0];
+      if (ring && ring.length >= 3) {
+        for (const pt of ring) {
+          if (pt[1] < minLat) minLat = pt[1];
+          if (pt[1] > maxLat) maxLat = pt[1];
+          if (pt[0] < minLng) minLng = pt[0];
+          if (pt[0] > maxLng) maxLng = pt[0];
+        }
+      } else {
+        if (p.center_lat < minLat) minLat = p.center_lat;
+        if (p.center_lat > maxLat) maxLat = p.center_lat;
+        if (p.center_lng < minLng) minLng = p.center_lng;
+        if (p.center_lng > maxLng) maxLng = p.center_lng;
+      }
+      if (p.height > maxH) maxH = p.height;
+      if (p.is_target) isTarget = true;
+      if (p.is_disabled) isDisabled = true;
+      if (linkedNodeId == null && p.linked_node_id) {
+        linkedNodeId = p.linked_node_id;
+        const dbNode = dbNodeById.get(p.linked_node_id);
+        if (dbNode?.name?.trim()) {
+          groupDisplayName = dbNode.name.trim();
+        }
+      }
+      if (!groupDisplayName && p.group_name?.trim()) {
+        groupDisplayName = p.group_name.trim();
+      }
+      if (p.category && p.category !== "support") {
+        category = p.category;
+      }
+    }
+
+    if (!groupDisplayName) {
+      const namedMember = members.find(
+        (m) => m.properties.short_name?.trim() || m.properties.name?.trim()
+      );
+      groupDisplayName =
+        namedMember?.properties.short_name?.trim() ||
+        namedMember?.properties.name?.trim() ||
+        "";
+    }
+    if (!groupDisplayName || !Number.isFinite(minLat) || !Number.isFinite(minLng)) {
+      continue;
+    }
+
+    const cLat = Number(((minLat + maxLat) * 0.5).toFixed(6));
+    const cLng = Number(((minLng + maxLng) * 0.5).toFixed(6));
+    labelFeatures.push({
+      type: "Feature",
+      properties: {
+        id: groupId,
+        name: groupDisplayName,
+        short_name: isDisabled
+          ? `${groupDisplayName} (ปิดใช้งาน)`
+          : groupDisplayName,
+        category,
+        priority: 1,
+        height: maxH,
+        is_target: isTarget,
+        is_disabled: isDisabled,
+        linked_node_id: linkedNodeId,
+        sort_key: isTarget ? 0 : linkedNodeId ? 10 : 15,
+      },
+      geometry: {
+        type: "Point",
+        coordinates: [cLng, cLat],
+      },
+    });
+  }
 
   return {
     features: clonedFeatures,
