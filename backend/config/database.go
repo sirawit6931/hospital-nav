@@ -478,14 +478,19 @@ func InsertInitialHospitalSeed(db *gorm.DB) error {
 		keyToID := make(map[string]uint, len(initialNodes))
 
 		for _, spec := range initialNodes {
+			nodeType := "junction"
+			if spec.IsBuilding {
+				nodeType = "building"
+			}
 			var createdID uint
 			if err := tx.Raw(`
-				INSERT INTO map_nodes (name, is_building, keywords, indoor_guide, image_url, lat, lng, geom)
-				VALUES (?, ?, ?, ?, '', ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				INSERT INTO map_nodes (name, is_building, node_type, keywords, indoor_guide, image_url, lat, lng, geom)
+				VALUES (?, ?, ?, ?, ?, '', ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 				RETURNING id
 			`,
 				spec.Name,
 				spec.IsBuilding,
+				nodeType,
 				spec.Keywords,
 				spec.IndoorGuide,
 				spec.Lat,
@@ -805,7 +810,7 @@ func MigrateAndSeedAdminTables() error {
 	if err := DB.Exec(`
 		CREATE TABLE IF NOT EXISTS system_migrations (
 			key TEXT PRIMARY KEY,
-			applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+			applied_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		);
 	`).Error; err != nil {
 		return fmt.Errorf("failed to create system_migrations table: %w", err)
@@ -876,6 +881,70 @@ func MigrateAndSeedAdminTables() error {
 		log.Printf("Warning: found %d map_versions with is_live = true; skipping idx_map_versions_single_live creation until resolved", liveVersionCount)
 	}
 
+	// 13. Non-destructive integrity constraints on map_nodes and map_edges (guarded so legacy restores never crash startup)
+	var badCatCount int64
+	if err := DB.Raw(`
+		SELECT COUNT(*) FROM map_nodes n
+		LEFT JOIN categories c ON c.id = n.category_id
+		WHERE n.category_id IS NOT NULL AND c.id IS NULL
+	`).Scan(&badCatCount).Error; err != nil {
+		log.Printf("Warning: failed to check map_nodes.category_id before adding FK: %v", err)
+	} else if badCatCount == 0 {
+		if fkErr := DB.Exec(`
+			DO $$
+			BEGIN
+				IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'fk_map_nodes_category_id') THEN
+					ALTER TABLE map_nodes
+						ADD CONSTRAINT fk_map_nodes_category_id
+						FOREIGN KEY (category_id) REFERENCES categories(id) ON DELETE SET NULL;
+				END IF;
+			END $$;
+		`).Error; fkErr != nil {
+			log.Printf("Warning: failed to create fk_map_nodes_category_id: %v", fkErr)
+		}
+	} else {
+		log.Printf("Warning: found %d map_nodes with invalid category_id; skipping fk_map_nodes_category_id", badCatCount)
+	}
+
+	var selfLoopCount int64
+	if err := DB.Raw(`SELECT COUNT(*) FROM map_edges WHERE from_node = to_node`).Scan(&selfLoopCount).Error; err != nil {
+		log.Printf("Warning: failed to check map_edges self-loops before adding CHECK: %v", err)
+	} else if selfLoopCount == 0 {
+		if chkErr := DB.Exec(`
+			DO $$
+			BEGIN
+				IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname = 'chk_map_edges_no_self_loop') THEN
+					ALTER TABLE map_edges
+						ADD CONSTRAINT chk_map_edges_no_self_loop
+						CHECK (from_node <> to_node);
+				END IF;
+			END $$;
+		`).Error; chkErr != nil {
+			log.Printf("Warning: failed to create chk_map_edges_no_self_loop: %v", chkErr)
+		}
+	} else {
+		log.Printf("Warning: found %d self-loop map_edges; skipping chk_map_edges_no_self_loop", selfLoopCount)
+	}
+
+	var dupEdgeGroups int64
+	if err := DB.Raw(`
+		SELECT COUNT(*) FROM (
+			SELECT version_id, LEAST(from_node, to_node), GREATEST(from_node, to_node)
+			FROM map_edges GROUP BY 1, 2, 3 HAVING COUNT(*) > 1
+		) t
+	`).Scan(&dupEdgeGroups).Error; err != nil {
+		log.Printf("Warning: failed to check duplicate undirected map_edges before adding unique index: %v", err)
+	} else if dupEdgeGroups == 0 {
+		if idxErr := DB.Exec(`
+			CREATE UNIQUE INDEX IF NOT EXISTS idx_map_edges_unique_undirected
+			ON map_edges (version_id, LEAST(from_node, to_node), GREATEST(from_node, to_node))
+		`).Error; idxErr != nil {
+			log.Printf("Warning: failed to create idx_map_edges_unique_undirected: %v", idxErr)
+		}
+	} else {
+		log.Printf("Warning: found %d duplicate undirected map_edges group(s); skipping idx_map_edges_unique_undirected", dupEdgeGroups)
+	}
+
 	return nil
 }
 
@@ -888,9 +957,21 @@ func migrateAndSeedMapLegendItems() error {
 			color VARCHAR(16) NOT NULL DEFAULT '#0F766E',
 			sort_order INT NOT NULL DEFAULT 0,
 			is_visible BOOLEAN NOT NULL DEFAULT TRUE,
-			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		);
+		DO $$
+		BEGIN
+			IF EXISTS (
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema = 'public' AND table_name = 'map_legend_items'
+				  AND column_name = 'created_at' AND data_type = 'timestamp without time zone'
+			) THEN
+				ALTER TABLE map_legend_items
+					ALTER COLUMN created_at TYPE TIMESTAMPTZ USING created_at AT TIME ZONE 'Asia/Bangkok',
+					ALTER COLUMN updated_at TYPE TIMESTAMPTZ USING updated_at AT TIME ZONE 'Asia/Bangkok';
+			END IF;
+		END $$;
 	`
 	if err := DB.Exec(createSQL).Error; err != nil {
 		return fmt.Errorf("failed to create map_legend_items table: %w", err)
@@ -967,9 +1048,21 @@ func migrateAndSeedQuickMenuButtons(liveVersionID uint) error {
 			building_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
 			sort_order INT NOT NULL DEFAULT 0,
 			is_active BOOLEAN NOT NULL DEFAULT TRUE,
-			created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-			updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+			created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
 		);
+		DO $$
+		BEGIN
+			IF EXISTS (
+				SELECT 1 FROM information_schema.columns
+				WHERE table_schema = 'public' AND table_name = 'quick_menu_buttons'
+				  AND column_name = 'created_at' AND data_type = 'timestamp without time zone'
+			) THEN
+				ALTER TABLE quick_menu_buttons
+					ALTER COLUMN created_at TYPE TIMESTAMPTZ USING created_at AT TIME ZONE 'Asia/Bangkok',
+					ALTER COLUMN updated_at TYPE TIMESTAMPTZ USING updated_at AT TIME ZONE 'Asia/Bangkok';
+			END IF;
+		END $$;
 	`
 	if err := DB.Exec(createSQL).Error; err != nil {
 		return fmt.Errorf("failed to create quick_menu_buttons table: %w", err)
@@ -1243,6 +1336,70 @@ func applyLatestHospitalRelocations() error {
 	return nil
 }
 
+// inferBuildingMetadata infers a category slug, default badge label, default floor range,
+// and default service status from a building's name and keywords ONLY (excluding indoor_guide
+// so phrases like "ใกล้กับอาคารผู้ป่วยกุมารเวชกรรม" do not miscategorize nearby buildings).
+// Unmatched buildings intentionally return slug = "" so category_id stays NULL instead of
+// being dumped into `specialty` ("ตึก 8 ชั้น / เฉพาะทาง").
+func inferBuildingMetadata(name, kw string, catIDBySlug map[string]uint) (matchedSlug, defaultBadge, defaultFloors, defaultStatus string) {
+	nameLower := strings.ToLower(name)
+	matchText := strings.ToLower(name + " " + kw)
+
+	if strings.Contains(nameLower, "ฉุกเฉิน") || strings.Contains(nameLower, "อุบัติเหตุ") || strings.Contains(nameLower, "er") {
+		defaultStatus = "open_24h"
+	} else {
+		defaultStatus = "open"
+	}
+
+	switch {
+	case strings.Contains(nameLower, "10 ชั้น") || strings.Contains(nameLower, "ร่มเย็น"):
+		matchedSlug = "maternal_child"
+		defaultBadge = "10 ชั้น"
+		defaultFloors = "1 - 10"
+	case strings.Contains(nameLower, "8 ชั้น") || strings.Contains(nameLower, "ร่มธรรม"):
+		matchedSlug = "specialty"
+		defaultBadge = "8 ชั้น"
+		defaultFloors = "G - 7"
+	case strings.Contains(nameLower, "หัวใจเพื่อแผ่นดิน"):
+		if _, ok := catIDBySlug["heart_center"]; ok {
+			matchedSlug = "heart_center"
+		}
+		defaultBadge = "CICU"
+		defaultFloors = "1 - 4"
+	case strings.Contains(nameLower, "ฉุกเฉิน") || strings.Contains(nameLower, "อุบัติเหตุ"):
+		matchedSlug = "er_opd"
+		defaultBadge = "ER / OPD"
+		defaultFloors = "1 - 9"
+	case strings.Contains(nameLower, "รังสีรักษา") || strings.Contains(nameLower, "mri"):
+		matchedSlug = "diagnostic"
+		defaultBadge = "MRI"
+		defaultFloors = "1 - 4"
+	case strings.Contains(nameLower, "วิเคราะห์"):
+		matchedSlug = "diagnostic"
+		defaultBadge = "LAB"
+		defaultFloors = "1 - 2"
+	case strings.Contains(nameLower, "ล้างไต") || strings.Contains(nameLower, "เอ็กซ์เรย์"):
+		matchedSlug = "diagnostic"
+		defaultBadge = "X-Ray"
+		defaultFloors = "1 - 2"
+	case strings.Contains(nameLower, "กายภาพ"):
+		matchedSlug = "diagnostic"
+		defaultBadge = "กายภาพ"
+		defaultFloors = "1 - 2"
+	case strings.Contains(matchText, "เด็ก") || strings.Contains(matchText, "กุมาร") || strings.Contains(matchText, "สูติ") || strings.Contains(matchText, "คลอด"):
+		matchedSlug = "maternal_child"
+		defaultBadge = "เด็ก / สูติฯ"
+	case strings.Contains(matchText, "เภสัช") || strings.Contains(matchText, "ร่มโพธิ์") || strings.Contains(matchText, "จ่ายกลาง") || strings.Contains(matchText, "ร่มฟ้า") || strings.Contains(matchText, "ร่มฉัตร"):
+		matchedSlug = "support"
+		defaultBadge = "บริการ"
+	default:
+		matchedSlug = ""
+		defaultBadge = "อาคาร"
+	}
+
+	return matchedSlug, defaultBadge, defaultFloors, defaultStatus
+}
+
 // backfillBuildingMetadata populates default badge_label, floor_range, service_status,
 // and category_id for existing building rows without overwriting any values already set by admins.
 func backfillBuildingMetadata() error {
@@ -1262,8 +1419,7 @@ func backfillBuildingMetadata() error {
 
 	updatedCount := 0
 	for _, b := range buildings {
-		nameLower := strings.ToLower(b.Name)
-		allText := strings.ToLower(b.Name + " " + b.Keywords + " " + b.IndoorGuide)
+		matchedSlug, defaultBadge, defaultFloors, defaultStatus := inferBuildingMetadata(b.Name, b.Keywords, catIDBySlug)
 
 		nextBadge := strings.TrimSpace(b.BadgeLabel)
 		nextFloors := strings.TrimSpace(b.FloorRange)
@@ -1271,102 +1427,16 @@ func backfillBuildingMetadata() error {
 		nextCatID := b.CategoryID
 
 		if nextStatus == "" {
-			if strings.Contains(nameLower, "ฉุกเฉิน") || strings.Contains(nameLower, "อุบัติเหตุ") || strings.Contains(nameLower, "er") {
-				nextStatus = "open_24h"
-			} else {
-				nextStatus = "open"
-			}
+			nextStatus = defaultStatus
+		}
+		if nextBadge == "" && defaultBadge != "" {
+			nextBadge = defaultBadge
+		}
+		if nextFloors == "" && defaultFloors != "" {
+			nextFloors = defaultFloors
 		}
 
-		// Match category slug, default badge, and floor range
-		var matchedSlug string
-		switch {
-		case strings.Contains(nameLower, "10 ชั้น") || strings.Contains(nameLower, "ร่มเย็น"):
-			matchedSlug = "maternal_child"
-			if nextBadge == "" {
-				nextBadge = "10 ชั้น"
-			}
-			if nextFloors == "" {
-				nextFloors = "1 - 10"
-			}
-		case strings.Contains(nameLower, "8 ชั้น") || strings.Contains(nameLower, "ร่มธรรม"):
-			matchedSlug = "specialty"
-			if nextBadge == "" {
-				nextBadge = "8 ชั้น"
-			}
-			if nextFloors == "" {
-				nextFloors = "G - 7"
-			}
-		case strings.Contains(nameLower, "หัวใจเพื่อแผ่นดิน"):
-			if _, ok := catIDBySlug["heart_center"]; ok {
-				matchedSlug = "heart_center"
-			} else {
-				matchedSlug = "specialty"
-			}
-			if nextBadge == "" {
-				nextBadge = "CICU"
-			}
-			if nextFloors == "" {
-				nextFloors = "1 - 4"
-			}
-		case strings.Contains(nameLower, "ฉุกเฉิน") || strings.Contains(nameLower, "อุบัติเหตุ"):
-			matchedSlug = "er_opd"
-			if nextBadge == "" {
-				nextBadge = "ER / OPD"
-			}
-			if nextFloors == "" {
-				nextFloors = "1 - 9"
-			}
-		case strings.Contains(nameLower, "รังสีรักษา") || strings.Contains(nameLower, "mri"):
-			matchedSlug = "diagnostic"
-			if nextBadge == "" {
-				nextBadge = "MRI"
-			}
-			if nextFloors == "" {
-				nextFloors = "1 - 4"
-			}
-		case strings.Contains(nameLower, "วิเคราะห์"):
-			matchedSlug = "diagnostic"
-			if nextBadge == "" {
-				nextBadge = "LAB"
-			}
-			if nextFloors == "" {
-				nextFloors = "1 - 2"
-			}
-		case strings.Contains(nameLower, "ล้างไต") || strings.Contains(nameLower, "เอ็กซ์เรย์"):
-			matchedSlug = "diagnostic"
-			if nextBadge == "" {
-				nextBadge = "X-Ray"
-			}
-			if nextFloors == "" {
-				nextFloors = "1 - 2"
-			}
-		case strings.Contains(nameLower, "กายภาพ"):
-			matchedSlug = "diagnostic"
-			if nextBadge == "" {
-				nextBadge = "กายภาพ"
-			}
-			if nextFloors == "" {
-				nextFloors = "1 - 2"
-			}
-		case strings.Contains(allText, "เด็ก") || strings.Contains(allText, "กุมาร") || strings.Contains(allText, "สูติ") || strings.Contains(allText, "คลอด"):
-			matchedSlug = "maternal_child"
-			if nextBadge == "" {
-				nextBadge = "เด็ก / สูติฯ"
-			}
-		case strings.Contains(allText, "เภสัช") || strings.Contains(allText, "ร่มโพธิ์") || strings.Contains(allText, "จ่ายกลาง") || strings.Contains(allText, "ร่มฟ้า") || strings.Contains(allText, "ร่มฉัตร"):
-			matchedSlug = "support"
-			if nextBadge == "" {
-				nextBadge = "บริการ"
-			}
-		default:
-			matchedSlug = "specialty"
-			if nextBadge == "" {
-				nextBadge = "อาคาร"
-			}
-		}
-
-		if nextCatID == nil {
+		if nextCatID == nil && matchedSlug != "" {
 			if cid, ok := catIDBySlug[matchedSlug]; ok {
 				cCopy := cid
 				nextCatID = &cCopy

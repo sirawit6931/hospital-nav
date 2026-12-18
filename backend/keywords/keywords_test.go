@@ -57,3 +57,22 @@ func TestGenerateNodeKeywordsLinkedBuilding(t *testing.T) {
 		}
 	}
 }
+
+func TestGenerateNodeKeywordsNoCategoryNoSpecialtyPollution(t *testing.T) {
+	bldg := models.MapNode{
+		ID:         99,
+		Name:       "โรงพักขยะ",
+		BadgeLabel: "อาคาร",
+		IsBuilding: true,
+		CategoryID: nil,
+	}
+	got := GenerateNodeKeywords(bldg, "", nil, nil)
+	for _, forbidden := range []string{"ตึก 8 ชั้น", "เฉพาะทาง", "ตึก 8 ชั้น / เฉพาะทาง"} {
+		if strings.Contains(got, forbidden) {
+			t.Errorf("uncategorized building keywords = %q; must not contain %q", got, forbidden)
+		}
+	}
+	if !strings.Contains(got, "โรงพักขยะ") {
+		t.Errorf("uncategorized building keywords = %q; want to contain building name", got)
+	}
+}
