@@ -259,6 +259,13 @@ func CreateDepartment(c *gin.Context) {
 		return
 	}
 	_ = keywords.SyncBuildingKeywords(config.DB, item.NodeID)
+	if node.IsBuilding {
+		if isLive, liveErr := isMapVersionLive(node.VersionID); liveErr == nil && isLive {
+			if _, mirrorErr := syncLiveBuildingDepartmentsToDrafts(config.DB, node); mirrorErr != nil {
+				log.Printf("[Directory] Warning: failed to mirror new department #%d (building #%d) to drafts: %v", item.ID, node.ID, mirrorErr)
+			}
+		}
+	}
 	if shouldAuditVersion(node.VersionID) {
 		RecordAuditLog(c, AuditEntry{
 			ActionType:  "department_create",
@@ -332,6 +339,21 @@ func UpdateDepartment(c *gin.Context) {
 	if oldNodeID != 0 && oldNodeID != item.NodeID {
 		_ = keywords.SyncBuildingKeywords(config.DB, oldNodeID)
 	}
+	if node.IsBuilding {
+		if isLive, liveErr := isMapVersionLive(node.VersionID); liveErr == nil && isLive {
+			if _, mirrorErr := syncLiveBuildingDepartmentsToDrafts(config.DB, node); mirrorErr != nil {
+				log.Printf("[Directory] Warning: failed to mirror updated department #%d (building #%d) to drafts: %v", item.ID, node.ID, mirrorErr)
+			}
+			if oldNodeID != 0 && oldNodeID != item.NodeID {
+				var oldNode models.MapNode
+				if err := config.DB.First(&oldNode, oldNodeID).Error; err == nil && oldNode.IsBuilding {
+					if _, mirrorErr := syncLiveBuildingDepartmentsToDrafts(config.DB, oldNode); mirrorErr != nil {
+						log.Printf("[Directory] Warning: failed to mirror moved department #%d from old building #%d to drafts: %v", item.ID, oldNode.ID, mirrorErr)
+					}
+				}
+			}
+		}
+	}
 	if shouldAuditVersion(node.VersionID) {
 		RecordAuditLog(c, AuditEntry{
 			ActionType:  "department_update",
@@ -368,6 +390,13 @@ func DeleteDepartment(c *gin.Context) {
 		return
 	}
 	_ = keywords.SyncBuildingKeywords(config.DB, before.NodeID)
+	if node.IsBuilding {
+		if isLive, liveErr := isMapVersionLive(node.VersionID); liveErr == nil && isLive {
+			if _, mirrorErr := syncLiveBuildingDepartmentsToDrafts(config.DB, node); mirrorErr != nil {
+				log.Printf("[Directory] Warning: failed to mirror deleted department #%d (building #%d) to drafts: %v", before.ID, node.ID, mirrorErr)
+			}
+		}
+	}
 	targetTitle := node.Name
 	if targetTitle == "" {
 		targetTitle = fmt.Sprintf("อาคาร #%d", before.NodeID)

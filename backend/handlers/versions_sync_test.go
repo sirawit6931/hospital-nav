@@ -192,3 +192,48 @@ func TestBuildDraftSyncMessage(t *testing.T) {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
 }
+
+func TestDepartmentsDiffer(t *testing.T) {
+	cat1 := uint(1)
+	cat2 := uint(2)
+
+	t.Run("treats identical multisets in different order and different IDs as equal", func(t *testing.T) {
+		a := []models.Department{
+			{ID: 1, NodeID: 100, CategoryID: &cat1, Name: "ตึกตา", Floor: "ชั้น 6", Phone: "1066-7"},
+			{ID: 2, NodeID: 100, CategoryID: nil, Name: "ตึกนรีเวชกรรม", Floor: "ชั้น 8", Phone: "1086-7"},
+		}
+		b := []models.Department{
+			{ID: 50, NodeID: 200, CategoryID: nil, Name: " ตึกนรีเวชกรรม ", Floor: "ชั้น 8", Phone: "1086-7"},
+			{ID: 51, NodeID: 200, CategoryID: &cat1, Name: "ตึกตา", Floor: "ชั้น 6", Phone: "1066-7"},
+		}
+		if departmentsDiffer(a, b) {
+			t.Fatalf("expected identical department multisets to be considered equal")
+		}
+	})
+
+	t.Run("detects floor, phone, category, or count changes", func(t *testing.T) {
+		base := []models.Department{
+			{ID: 1, NodeID: 100, CategoryID: &cat1, Name: "ตึกตา", Floor: "ชั้น 6", Phone: "1066-7"},
+		}
+		floorChanged := []models.Department{
+			{ID: 2, NodeID: 200, CategoryID: &cat1, Name: "ตึกตา", Floor: "ชั้น 7", Phone: "1066-7"},
+		}
+		catChanged := []models.Department{
+			{ID: 2, NodeID: 200, CategoryID: &cat2, Name: "ตึกตา", Floor: "ชั้น 6", Phone: "1066-7"},
+		}
+		added := []models.Department{
+			{ID: 2, NodeID: 200, CategoryID: &cat1, Name: "ตึกตา", Floor: "ชั้น 6", Phone: "1066-7"},
+			{ID: 3, NodeID: 200, CategoryID: nil, Name: "คลินิกนมแม่", Floor: "ชั้น 9", Phone: "1098"},
+		}
+
+		if !departmentsDiffer(base, floorChanged) {
+			t.Fatalf("expected floor change to be detected")
+		}
+		if !departmentsDiffer(base, catChanged) {
+			t.Fatalf("expected category change to be detected")
+		}
+		if !departmentsDiffer(base, added) {
+			t.Fatalf("expected added department to be detected")
+		}
+	})
+}

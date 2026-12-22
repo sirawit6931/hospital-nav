@@ -21,6 +21,7 @@ import (
 	"gorm.io/gorm/clause"
 
 	"hospital-nav-backend/config"
+	"hospital-nav-backend/keywords"
 	"hospital-nav-backend/middleware"
 	"hospital-nav-backend/models"
 )
@@ -1468,15 +1469,21 @@ func SyncBuildingsFromLive(c *gin.Context) {
 			}
 		}
 
-		// 2. Sync directory metadata & is_active for matched pairs (preserving DRAFT coordinates)
+		// 2. Sync directory metadata, departments/floors & is_active for matched pairs (preserving DRAFT coordinates)
 		for _, pair := range plan.MatchedPairs {
-			if !buildingMetadataDiffers(pair.Live, pair.Draft) {
-				continue
+			metaChanged := buildingMetadataDiffers(pair.Live, pair.Draft)
+			if metaChanged {
+				if err := applyLiveMetadataToDraftBuildingTx(tx, pair.Live, pair.Draft); err != nil {
+					return err
+				}
 			}
-			if err := applyLiveMetadataToDraftBuildingTx(tx, pair.Live, pair.Draft); err != nil {
+			deptsChanged, err := syncBuildingDepartmentsTx(tx, pair.Live.ID, pair.Draft.ID)
+			if err != nil {
 				return err
 			}
-			updatedCount++
+			if metaChanged || deptsChanged {
+				updatedCount++
+			}
 		}
 
 		// 3. Prune stale cloned/synced DRAFT buildings that were deleted from LIVE
@@ -1640,6 +1647,132 @@ func syncUpdatedLiveBuildingToDrafts(db *gorm.DB, before, updated models.MapNode
 				return err
 			}
 			updatedCount++
+		}
+		return nil
+	})
+	return updatedCount, txErr
+}
+
+func departmentSyncSignature(d models.Department) string {
+	cat := "nil"
+	if d.CategoryID != nil {
+		cat = strconv.FormatUint(uint64(*d.CategoryID), 10)
+	}
+	return strings.Join([]string{
+		cat,
+		strings.TrimSpace(d.Name),
+		strings.TrimSpace(d.Floor),
+		strings.TrimSpace(d.OperatingHours),
+		strings.TrimSpace(d.Phone),
+		strings.TrimSpace(d.Keywords),
+	}, "\x1f")
+}
+
+// departmentsDiffer performs an order-independent multiset comparison of department
+// records attached to two corresponding buildings (ignoring primary keys and timestamps).
+func departmentsDiffer(a, b []models.Department) bool {
+	if len(a) != len(b) {
+		return true
+	}
+	if len(a) == 0 {
+		return false
+	}
+	counts := make(map[string]int, len(a))
+	for _, d := range a {
+		counts[departmentSyncSignature(d)]++
+	}
+	for _, d := range b {
+		sig := departmentSyncSignature(d)
+		counts[sig]--
+		if counts[sig] < 0 {
+			return true
+		}
+	}
+	for _, c := range counts {
+		if c != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// syncBuildingDepartmentsTx reconciles departments attached to draftBuildingID to match
+// liveBuildingID inside an active transaction, updating building search keywords when changed.
+func syncBuildingDepartmentsTx(tx *gorm.DB, liveBuildingID, draftBuildingID uint) (bool, error) {
+	if tx == nil || liveBuildingID == 0 || draftBuildingID == 0 || liveBuildingID == draftBuildingID {
+		return false, nil
+	}
+	var liveDepts []models.Department
+	if err := tx.Where("node_id = ?", liveBuildingID).Order("id ASC").Find(&liveDepts).Error; err != nil {
+		return false, err
+	}
+	var draftDepts []models.Department
+	if err := tx.Where("node_id = ?", draftBuildingID).Order("id ASC").Find(&draftDepts).Error; err != nil {
+		return false, err
+	}
+	if !departmentsDiffer(liveDepts, draftDepts) {
+		return false, nil
+	}
+
+	if err := tx.Where("node_id = ?", draftBuildingID).Delete(&models.Department{}).Error; err != nil {
+		return false, err
+	}
+	if len(liveDepts) > 0 {
+		clones := make([]models.Department, 0, len(liveDepts))
+		for _, d := range liveDepts {
+			clones = append(clones, cloneDepartmentForNode(d, draftBuildingID))
+		}
+		if err := tx.Create(&clones).Error; err != nil {
+			return false, err
+		}
+	}
+	if err := keywords.SyncBuildingKeywords(tx, draftBuildingID); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// syncLiveBuildingDepartmentsToDrafts mirrors LIVE building department/floor edits
+// (create, update, move, delete) into every existing non-live DRAFT version strictly 1-to-1.
+func syncLiveBuildingDepartmentsToDrafts(db *gorm.DB, liveBuilding models.MapNode) (int, error) {
+	if db == nil || !liveBuilding.IsBuilding || liveBuilding.ID == 0 || liveBuilding.VersionID == 0 {
+		return 0, nil
+	}
+
+	var draftVersions []models.MapVersion
+	if err := db.Where("is_live = ? AND id <> ?", false, liveBuilding.VersionID).
+		Order("id ASC").
+		Find(&draftVersions).Error; err != nil {
+		return 0, err
+	}
+	if len(draftVersions) == 0 {
+		return 0, nil
+	}
+
+	updatedCount := 0
+	txErr := db.Transaction(func(tx *gorm.DB) error {
+		lineageMap, err := loadAllNodeLineageTx(tx)
+		if err != nil {
+			return err
+		}
+		for _, draft := range draftVersions {
+			var draftBuildings []models.MapNode
+			if err := tx.Where("version_id = ? AND is_building = ?", draft.ID, true).
+				Order("id ASC").
+				Find(&draftBuildings).Error; err != nil {
+				return err
+			}
+			target, ok := matchSingleDraftBuildingForLiveNode(liveBuilding, nil, draftBuildings, lineageMap)
+			if !ok {
+				continue
+			}
+			changed, err := syncBuildingDepartmentsTx(tx, liveBuilding.ID, target.ID)
+			if err != nil {
+				return err
+			}
+			if changed {
+				updatedCount++
+			}
 		}
 		return nil
 	})
