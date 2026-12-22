@@ -5338,6 +5338,7 @@ function HomePageContent() {
 
             {/* Scrollable Panel Body */}
             <div
+              data-panel-scroll-container="true"
               className={`flex-1 min-h-0 overflow-y-auto overscroll-contain ${panelView === "detail" ? "p-0" : "p-3.5"
                 }`}
             >

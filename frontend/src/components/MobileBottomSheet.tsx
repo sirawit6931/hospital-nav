@@ -320,6 +320,7 @@ export default function MobileBottomSheet({
       {/* Zone 3: Isolated Scrollable Body with iOS/Android Safe Area Bottom Padding */}
       <div
         ref={bodyScrollRef}
+        data-panel-scroll-container="true"
         onTouchStart={handleBodyTouchStart}
         onTouchMove={handleBodyTouchMove}
         onTouchEnd={handleBodyTouchEnd}

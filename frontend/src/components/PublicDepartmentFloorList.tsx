@@ -127,7 +127,6 @@ export default function PublicDepartmentFloorList({
   );
 
   const matchedSelectedDepartment = useMemo(() => {
-    if (!isArrivalMode) return null;
     if (selectedDepartment) {
       const matched = findMatchingDepartment(departments, selectedDepartment);
       if (matched) return matched;
@@ -137,7 +136,7 @@ export default function PublicDepartmentFloorList({
       if (byId) return byId;
     }
     return null;
-  }, [isArrivalMode, departments, selectedDepartment, selectedDepartmentId]);
+  }, [departments, selectedDepartment, selectedDepartmentId]);
 
   const effectiveHighlightFloorKey = useMemo(() => {
     if (!isArrivalMode) return null;
@@ -288,16 +287,14 @@ export default function PublicDepartmentFloorList({
             displayName,
             normalizedQuery
           );
-          const isSelected =
-            isArrivalMode &&
-            Boolean(
-              (matchedSelectedDepartment &&
-                isSameDepartment(dept, matchedSelectedDepartment)) ||
-                (selectedDepartment &&
-                  isSameDepartment(dept, selectedDepartment)) ||
-                (selectedDepartmentId != null &&
-                  dept.id === selectedDepartmentId)
-            );
+          const isSelected = Boolean(
+            (matchedSelectedDepartment &&
+              isSameDepartment(dept, matchedSelectedDepartment)) ||
+              (selectedDepartment &&
+                isSameDepartment(dept, selectedDepartment)) ||
+              (selectedDepartmentId != null &&
+                dept.id === selectedDepartmentId)
+          );
           return {
             dept,
             displayName,
@@ -542,7 +539,9 @@ export default function PublicDepartmentFloorList({
                             }
                             className={`px-3 py-2.5 flex items-center justify-between gap-2.5 transition-colors ${
                               isSelected
-                                ? "bg-emerald-100/70 border-l-4 border-l-emerald-600"
+                                ? isArrivalMode
+                                  ? "bg-emerald-100/70 border-l-4 border-l-emerald-600"
+                                  : "bg-emerald-50/80 border-l-4 border-l-emerald-500"
                                 : isMatched
                                 ? "bg-emerald-50/60 border-l-2 border-l-emerald-500"
                                 : isClickableArrivalRow
@@ -620,16 +619,39 @@ export default function PublicDepartmentFloorList({
                               <button
                                 type="button"
                                 onClick={() => onNavigateToDepartment(dept)}
-                                aria-label={t(
-                                  `นำทางไป ${displayName} ${floorLabel}`,
-                                  `Navigate to ${displayName} ${floorLabel}`
-                                )}
-                                className="shrink-0 min-h-[34px] max-w-[144px] px-2.5 py-1 rounded-full text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap bg-teal-50 hover:bg-[#0F766E] text-[#0F766E] hover:text-white border border-teal-200 hover:border-[#0F766E] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-1"
+                                aria-pressed={isSelected}
+                                aria-label={
+                                  isSelected
+                                    ? t(
+                                        `กำลังไป ${displayName} ${floorLabel}`,
+                                        `Selected destination ${displayName} ${floorLabel}`
+                                      )
+                                    : t(
+                                        `นำทางไป ${displayName} ${floorLabel}`,
+                                        `Navigate to ${displayName} ${floorLabel}`
+                                      )
+                                }
+                                className={`shrink-0 min-h-[34px] max-w-[148px] px-2.5 py-1 rounded-full text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-1 ${
+                                  isSelected
+                                    ? "bg-emerald-600 hover:bg-emerald-700 text-white border border-emerald-600 shadow-2xs"
+                                    : "bg-teal-50 hover:bg-[#0F766E] text-[#0F766E] hover:text-white border border-teal-200 hover:border-[#0F766E]"
+                                }`}
                               >
-                                <Navigation className="w-3.5 h-3.5 shrink-0" />
-                                <span className="truncate">
-                                  {navActionLabel}
-                                </span>
+                                {isSelected ? (
+                                  <>
+                                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">
+                                      {t("กำลังไปชั้นนี้", "Going here")}
+                                    </span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Navigation className="w-3.5 h-3.5 shrink-0" />
+                                    <span className="truncate">
+                                      {navActionLabel}
+                                    </span>
+                                  </>
+                                )}
                               </button>
                             ) : (
                               contact.kind !== "none" && (

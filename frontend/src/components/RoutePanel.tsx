@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Accessibility,
   AlertTriangle,
@@ -9,10 +9,12 @@ import {
   Building2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Compass,
   CornerUpLeft,
   CornerUpRight,
   Info,
+  Layers,
   Loader2,
   LocateFixed,
   MapPin,
@@ -54,6 +56,7 @@ import {
   getBuildingName,
   getDepartmentName,
   translateFloor,
+  translateHours,
   translateMultiline,
   translateText,
   type TranslationLang,
@@ -309,11 +312,96 @@ export default function RoutePanel({
 }: RoutePanelProps) {
   const { lang, t } = useLanguage();
   const routeTopRef = useRef<HTMLDivElement | null>(null);
+  const floorPulseTimerRef = useRef<number | null>(null);
+  const [isFloorCardPulsing, setIsFloorCardPulsing] = useState(false);
   const [landmarks, setLandmarks] = useState<NavigationLandmark[]>([]);
   const [photoState, setPhotoState] = useState<{
     buildingId: number | null;
     idx: number;
   }>({ buildingId: null, idx: 0 });
+
+  const clearFloorCardPulse = useCallback(() => {
+    if (floorPulseTimerRef.current !== null) {
+      window.clearTimeout(floorPulseTimerRef.current);
+      floorPulseTimerRef.current = null;
+    }
+    setIsFloorCardPulsing(false);
+  }, []);
+
+  const triggerFloorCardPulse = useCallback(() => {
+    if (floorPulseTimerRef.current !== null) {
+      window.clearTimeout(floorPulseTimerRef.current);
+      floorPulseTimerRef.current = null;
+    }
+    setIsFloorCardPulsing(true);
+    floorPulseTimerRef.current = window.setTimeout(() => {
+      floorPulseTimerRef.current = null;
+      setIsFloorCardPulsing(false);
+    }, 1200);
+  }, []);
+
+  const scrollRoutePanelToTop = useCallback((behavior: ScrollBehavior) => {
+    const rootEl = routeTopRef.current;
+    if (!rootEl) return;
+
+    let scrollContainer = rootEl.closest<HTMLElement>(
+      '[data-panel-scroll-container="true"]'
+    );
+
+    if (!scrollContainer && typeof window !== "undefined") {
+      let curr: HTMLElement | null = rootEl.parentElement;
+      while (curr) {
+        const overflowY = window.getComputedStyle(curr).overflowY;
+        if (
+          (overflowY === "auto" || overflowY === "scroll") &&
+          curr.scrollHeight > curr.clientHeight
+        ) {
+          scrollContainer = curr;
+          break;
+        }
+        curr = curr.parentElement;
+      }
+    }
+
+    if (scrollContainer) {
+      if (typeof scrollContainer.scrollTo === "function") {
+        scrollContainer.scrollTo({ top: 0, behavior });
+      } else {
+        scrollContainer.scrollTop = 0;
+      }
+      return;
+    }
+
+    if (typeof rootEl.scrollIntoView === "function") {
+      rootEl.scrollIntoView({ behavior, block: "start" });
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (floorPulseTimerRef.current !== null) {
+        window.clearTimeout(floorPulseTimerRef.current);
+        floorPulseTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Ensure entering RoutePanel (e.g. from BuildingDetailView) always starts cleanly at top: 0
+  // and clears any stale floor-card pulse highlight when switching destination building.
+  useEffect(() => {
+    clearFloorCardPulse();
+    if (compactHeaderOnly) return;
+    scrollRoutePanelToTop("auto");
+    const rafId = window.requestAnimationFrame(() => {
+      scrollRoutePanelToTop("auto");
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [
+    compactHeaderOnly,
+    targetBuilding?.id,
+    clearFloorCardPulse,
+    scrollRoutePanelToTop,
+  ]);
 
   useEffect(() => {
     let active = true;
@@ -347,6 +435,9 @@ export default function RoutePanel({
     : "";
   const selectedDeptDisplayName = selectedTargetDepartment
     ? getDepartmentName(selectedTargetDepartment, lang)
+    : "";
+  const selectedDeptHours = selectedTargetDepartment?.operating_hours
+    ? translateHours(selectedTargetDepartment.operating_hours, lang)
     : "";
   const selectedFloorKey = getFloorKeyForDepartment(selectedTargetDepartment);
 
@@ -441,23 +532,53 @@ export default function RoutePanel({
         </button>
       </div>
 
-      {/* Selected Department / Floor Target Reminder Chip */}
+      {/* Prominent Selected Floor & Department Card directly beneath "ไป: <Building>" */}
       {selectedTargetDepartment && (
-        <div className="mt-2.5 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
-          <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-xs font-semibold text-emerald-900 min-w-0">
-            <Navigation className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-            <span className="truncate">
-              {t("ปลายทาง:", "Target:")} {selectedDeptDisplayName}
-              {selectedDeptFloorLabel ? ` · ${selectedDeptFloorLabel}` : ""}
+        <div
+          data-selected-floor-card="true"
+          className={`mt-2.5 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3 py-2 flex items-center justify-between gap-2.5 transition-all duration-300 ${
+            isFloorCardPulsing
+              ? "ring-2 ring-emerald-400/70 shadow-sm bg-emerald-50"
+              : "ring-0"
+          }`}
+        >
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-xs font-bold shrink-0 shadow-2xs whitespace-nowrap">
+              <Layers className="w-3.5 h-3.5 shrink-0" />
+              <span>
+                {selectedDeptFloorLabel || t("แผนกปลายทาง", "Target")}
+              </span>
             </span>
+
+            <div className="min-w-0 flex-1">
+              <p className="text-[13px] font-semibold text-slate-800 leading-snug line-clamp-2 break-words">
+                {selectedDeptDisplayName}
+              </p>
+              {selectedDeptHours && (
+                <p className="mt-0.5 flex items-center gap-1 text-[11px] text-slate-600 leading-tight min-w-0">
+                  <Clock className="w-3 h-3 text-emerald-700/80 shrink-0" />
+                  <span className="truncate">{selectedDeptHours}</span>
+                </p>
+              )}
+            </div>
           </div>
+
           {onClearTargetDepartment && (
             <button
               type="button"
-              onClick={onClearTargetDepartment}
-              aria-label={t("ล้างแผนกที่เลือก", "Clear selected department")}
-              title={t("ล้างแผนกที่เลือก", "Clear selected department")}
-              className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+              onClick={() => {
+                clearFloorCardPulse();
+                onClearTargetDepartment();
+              }}
+              aria-label={t(
+                "ล้างชั้นและแผนกที่เลือก",
+                "Clear selected floor & department"
+              )}
+              title={t(
+                "ล้างชั้นและแผนกที่เลือก",
+                "Clear selected floor & department"
+              )}
+              className="w-7 h-7 rounded-full hover:bg-emerald-100/90 text-emerald-700/75 hover:text-emerald-950 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
             >
               <X className="w-3.5 h-3.5" />
             </button>
@@ -931,16 +1052,10 @@ export default function RoutePanel({
                 onSelectTargetDepartment
                   ? (dept) => {
                       onSelectTargetDepartment(dept);
-                      if (!isNavigating && routeData && onStartNavigation) {
-                        onStartNavigation();
-                      } else {
-                        window.requestAnimationFrame(() => {
-                          routeTopRef.current?.scrollIntoView({
-                            behavior: "smooth",
-                            block: "start",
-                          });
-                        });
-                      }
+                      triggerFloorCardPulse();
+                      window.requestAnimationFrame(() => {
+                        scrollRoutePanelToTop("smooth");
+                      });
                     }
                   : undefined
               }
