@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import type { MapNode } from "@/lib/api";
+import { summarizeBuildingCounts } from "@/utils/adminHelpers";
 
 export interface SearchableBuildingSelectProps {
   buildings: MapNode[];
@@ -163,6 +164,11 @@ export default function SearchableBuildingSelect({
     }
   };
 
+  const buildingCounts = useMemo(
+    () => summarizeBuildingCounts(buildings),
+    [buildings]
+  );
+
   const nearestId = enrichedBuildings[0]?.node.id ?? null;
 
   return (
@@ -245,7 +251,7 @@ export default function SearchableBuildingSelect({
             <span>
               {query.trim()
                 ? `พบ ${filtered.length} อาคาร`
-                : `อาคารทั้งหมด (${filtered.length}) — เรียงจากใกล้จุดนี้ที่สุด`}
+                : `อาคารทั้งหมด (${filtered.length})${buildingCounts.inactive > 0 ? ` · ปิดชั่วคราว ${buildingCounts.inactive}` : ""} — เรียงจากใกล้จุดนี้ที่สุด`}
             </span>
             <div className="flex items-center gap-2 shrink-0">
               {canSyncFromLive && onSyncFromLive && (
@@ -349,6 +355,11 @@ export default function SearchableBuildingSelect({
                         <span className="text-xs font-bold text-[#0F172A] truncate">
                           {displayName}
                         </span>
+                        {node.is_active === false && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-bold shrink-0">
+                            ปิดชั่วคราว
+                          </span>
+                        )}
                         {isNearest && (
                           <span className="px-1.5 py-0.5 rounded-md bg-emerald-100 text-emerald-800 text-[10px] font-bold shrink-0">
                             ใกล้สุด

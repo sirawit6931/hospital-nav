@@ -236,9 +236,16 @@ export default function PlaceBuildingModal({
                         }}
                       />
                       <div className="flex-1 min-w-0">
-                        <span className="block text-xs font-bold text-[#0F172A] truncate">
-                          {b.name || `อาคาร #${b.id}`}
-                        </span>
+                        <div className="flex items-center gap-1.5">
+                          <span className="block text-xs font-bold text-[#0F172A] truncate">
+                            {b.name || `อาคาร #${b.id}`}
+                          </span>
+                          {b.is_active === false && (
+                            <span className="px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[10px] font-bold shrink-0">
+                              ปิดชั่วคราว
+                            </span>
+                          )}
+                        </div>
                         {b.keywords && (
                           <span className="block text-[11px] text-slate-500 truncate">
                             {b.keywords}

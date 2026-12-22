@@ -144,6 +144,7 @@ import {
   ungroupInPayload,
 } from "@/utils/group3dMath";
 import { calculateDistanceMeters } from "@/lib/hospital";
+import { filterBuildingNodes } from "@/utils/adminHelpers";
 import {
   DEFAULT_RECENT_COLOR_SLOTS,
   RECENT_COLORS_STORAGE_KEY,
@@ -338,6 +339,7 @@ export default function AdminMapPage() {
   // Map Versioning state (Live / Clone Draft / Switch Live)
   const [versions, setVersions] = useState<MapVersion[]>([]);
   const [activeVersionId, setActiveVersionId] = useState<number | null>(null);
+  const activeVersionIdRef = useRef<number | null>(activeVersionId);
   const [isSyncingBuildings, setIsSyncingBuildings] = useState(false);
   const activeVersion = useMemo(
     () => versions.find((v) => v.id === activeVersionId) ?? versions[0] ?? null,
@@ -348,8 +350,9 @@ export default function AdminMapPage() {
   const isLiveEditing = Boolean(activeVersion?.is_live && liveEditUnlocked);
   const isReadOnly = Boolean(activeVersion?.is_live && !liveEditUnlocked);
 
-  // Re-lock LIVE editing whenever switching map versions
+  // Re-lock LIVE editing and sync ref whenever switching map versions
   useEffect(() => {
+    activeVersionIdRef.current = activeVersionId;
     setLiveEditUnlocked(false);
     setPlaceNodePopover(null);
   }, [activeVersionId]);
@@ -597,10 +600,7 @@ export default function AdminMapPage() {
       }
     });
   }, []);
-  const dbBuildings = useMemo(
-    () => nodes.filter((n) => n.is_building),
-    [nodes]
-  );
+  const dbBuildings = useMemo(() => filterBuildingNodes(nodes), [nodes]);
   const placed3DNodeIds = useMemo(
     () => computePlaced3DBuildingNodeIds(dataset3D, overrides3D, dbBuildings),
     [dataset3D, overrides3D, dbBuildings]
@@ -742,6 +742,16 @@ export default function AdminMapPage() {
 
   // Optimistic locking revision token for 3D map overrides
   const map3DRevisionRef = useRef<string>("");
+
+  // Immediately invalidate in-flight saves and clear all undo/redo stacks on version switch
+  // (guards against A -> B -> A stale save responses and cross-version Ctrl+Z/Ctrl+Y)
+  useEffect(() => {
+    saveSeqRef.current += 1;
+    setIsSaving3D(false);
+    setUndoStack([]);
+    setRedoStack([]);
+    setMapUndoStack([]);
+  }, [activeVersionId]);
   const [map3DConflictMessage, setMap3DConflictMessage] = useState<string | null>(
     null
   );
@@ -769,28 +779,38 @@ export default function AdminMapPage() {
       try {
         const res = await api.post<{
           synced_count?: number;
+          updated_count?: number;
+          pruned_count?: number;
           synced_buildings?: MapNode[];
           version?: MapVersion;
           message?: string;
         }>(`/api/admin/map-versions/${targetVersionId}/sync-buildings`);
         const syncedCount = res.data?.synced_count ?? 0;
+        const updatedCount = res.data?.updated_count ?? 0;
+        const prunedCount = res.data?.pruned_count ?? 0;
+        const totalChanges = syncedCount + updatedCount + prunedCount;
         const updatedVersion = res.data?.version;
         if (updatedVersion) {
           setVersions((prev) =>
             prev.map((v) => (v.id === updatedVersion.id ? updatedVersion : v))
           );
         }
-        if (options?.refreshNodesOnly && syncedCount > 0) {
+        if (options?.refreshNodesOnly && totalChanges > 0) {
           const nodesRes = await api.get<MapNode[]>("/api/admin/nodes", {
             params: { version_id: targetVersionId },
           });
           setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
         }
-        if (syncedCount > 0) {
+        if (totalChanges > 0) {
+          const fallbackParts: string[] = [];
+          if (syncedCount > 0) fallbackParts.push(`เพิ่มใหม่ ${syncedCount} อาคาร`);
+          if (updatedCount > 0) fallbackParts.push(`อัปเดต ${updatedCount} อาคาร`);
+          if (prunedCount > 0)
+            fallbackParts.push(`นำตึกที่ถูกลบใน LIVE ออก ${prunedCount} อาคาร`);
           showToast(
             "success",
             res.data?.message ||
-              `ดึงตึกใหม่จาก LIVE เข้าสู่ฉบับร่างแล้ว ${syncedCount} อาคาร`
+              `ซิงค์ข้อมูลอาคารจาก LIVE แล้ว: ${fallbackParts.join(", ")}`
           );
         } else if (!options?.silentWhenZero) {
           showToast(
@@ -798,7 +818,7 @@ export default function AdminMapPage() {
             res.data?.message || "ข้อมูลอาคารในฉบับร่างนี้ครบตรงกับ LIVE แล้ว"
           );
         }
-        return syncedCount;
+        return totalChanges;
       } catch (err) {
         if (!options?.silentWhenZero) {
           showToast(
@@ -842,6 +862,8 @@ export default function AdminMapPage() {
   const loadVersionData = useCallback(
     async (versionId: number, options?: { autoSyncDraft?: boolean }) => {
       const loadSeq = ++loadVersionSeqRef.current;
+      saveSeqRef.current += 1;
+      setIsSaving3D(false);
       setIsLoadingData(true);
       try {
         if (options?.autoSyncDraft) {
@@ -888,6 +910,8 @@ export default function AdminMapPage() {
         setPlacingElementKind(null);
         setSelectedSourceNodeId(null);
         setUndoStack([]);
+        setRedoStack([]);
+        setMapUndoStack([]);
         if (overridesRes.data) {
           map3DRevisionRef.current = overridesRes.data.revision || "";
           setMap3DConflictMessage(null);
@@ -943,6 +967,7 @@ export default function AdminMapPage() {
           null;
 
         if (targetVer) {
+          activeVersionIdRef.current = targetVer.id;
           setActiveVersionId(targetVer.id);
           await loadVersionData(targetVer.id, {
             autoSyncDraft: !targetVer.is_live,
@@ -1058,6 +1083,7 @@ export default function AdminMapPage() {
       });
       if (!ok) return;
     }
+    activeVersionIdRef.current = nextVersionId;
     setActiveVersionId(nextVersionId);
     setLiveWarningDismissed(false);
     const nextVer = versions.find((v) => v.id === nextVersionId);
@@ -1066,9 +1092,37 @@ export default function AdminMapPage() {
     });
   };
 
+  const confirmProceedWithUnsavedEdits = async (
+    action: "publish" | "clone"
+  ): Promise<boolean> => {
+    const hasPending =
+      !isReadOnly &&
+      (hasUnsaved3D ||
+        hasUnsaved3DRef.current ||
+        draftPathPoints.length > 0 ||
+        isDrawingWalkway);
+    if (!hasPending) return true;
+    const isPublish = action === "publish";
+    return confirm({
+      variant: "warning",
+      title: isPublish
+        ? "มีการแก้ไขที่ยังไม่ได้บันทึกก่อนเผยแพร่"
+        : "มีการแก้ไขที่ยังไม่ได้บันทึกก่อนคัดลอก",
+      description: isPublish
+        ? "คุณมีการแก้ไขแผนที่ 3D หรือเส้นทางที่ยังไม่ได้บันทึก การแก้ไขเหล่านี้จะไม่ถูกรวมในการเผยแพร่และจะสูญหายเมื่อโหลดเวอร์ชันใหม่ ต้องการดำเนินการต่อโดยไม่บันทึกใช่หรือไม่?"
+        : "คุณมีการแก้ไขแผนที่ 3D หรือเส้นทางที่ยังไม่ได้บันทึก การแก้ไขเหล่านี้จะไม่ถูกคัดลอกไปยังฉบับร่างใหม่และจะสูญหายเมื่อสลับไปฉบับร่างใหม่ ต้องการดำเนินการต่อโดยไม่บันทึกใช่หรือไม่?",
+      confirmLabel: isPublish
+        ? "เผยแพร่ต่อโดยไม่บันทึก"
+        : "คัดลอกต่อโดยไม่บันทึก",
+      cancelLabel: "กลับไปบันทึกก่อน",
+    });
+  };
+
   // One-click "สร้างฉบับร่างเพื่อแก้ไข" directly from the LIVE Read-Only banner
   const handleQuickCreateDraftFromLive = async () => {
     if (!activeVersionId || !activeVersion || isVersionBusy) return;
+    const canProceed = await confirmProceedWithUnsavedEdits("clone");
+    if (!canProceed) return;
     setIsVersionBusy(true);
     try {
       const nowStamp = new Date().toLocaleString("th-TH", {
@@ -1100,7 +1154,9 @@ export default function AdminMapPage() {
     }
   };
 
-  const handleOpenCloneModal = () => {
+  const handleOpenCloneModal = async () => {
+    const canProceed = await confirmProceedWithUnsavedEdits("clone");
+    if (!canProceed) return;
     const curr = versions.find((v) => v.id === activeVersionId);
     setCloneName(
       curr ? `ชุดเส้นทางใหม่จาก ${curr.name}` : `ฉบับร่างแผนที่ใหม่`
@@ -1384,6 +1440,8 @@ export default function AdminMapPage() {
   };
 
   const handlePublishVersion = async (targetVer: MapVersion) => {
+    const canProceed = await confirmProceedWithUnsavedEdits("publish");
+    if (!canProceed) return;
     await confirm({
       variant: "primary",
       title: "ยืนยันการตั้งเป็นแผนที่ใช้งานจริง (Live)",
@@ -2647,6 +2705,7 @@ export default function AdminMapPage() {
       const suppressErrorToast = Boolean(options?.suppressErrorToast);
       flushActiveEditableInput();
       const seq = ++saveSeqRef.current;
+      const savedVersionId = activeVersionId;
       const mutationSeqAtSaveStart = editMutationSeqRef.current;
       const payload = overrides3DRef.current;
       setIsSaving3D(true);
@@ -2658,19 +2717,25 @@ export default function AdminMapPage() {
             ? { ...payload, base_revision: expectedRevision }
             : payload,
           {
-            params: activeVersionId
-              ? { version_id: activeVersionId }
+            params: savedVersionId
+              ? { version_id: savedVersionId }
               : undefined,
             headers: expectedRevision
               ? { "If-Match": expectedRevision }
               : undefined,
           }
         );
+        const isCurrentSave = () =>
+          seq === saveSeqRef.current &&
+          activeVersionIdRef.current === savedVersionId;
+        if (!isCurrentSave()) {
+          return { ok: false };
+        }
         if (res.data.revision) {
           map3DRevisionRef.current = res.data.revision;
         }
         setMap3DConflictMessage(null);
-        if (seq === saveSeqRef.current) {
+        {
           const savedPayload: Map3DOverridesPayload = {
             overrides: res.data.overrides || {},
             custom_parts: res.data.custom_parts || [],
@@ -2802,16 +2867,19 @@ export default function AdminMapPage() {
             const cacheBust = Date.now();
             const [nodesRes, edgesRes] = await Promise.all([
               api.get<MapNode[]>("/api/admin/nodes", {
-                params: activeVersionId
-                  ? { version_id: activeVersionId, _ts: cacheBust }
+                params: savedVersionId
+                  ? { version_id: savedVersionId, _ts: cacheBust }
                   : { _ts: cacheBust },
               }),
               api.get<MapEdge[]>("/api/admin/edges", {
-                params: activeVersionId
-                  ? { version_id: activeVersionId, _ts: cacheBust }
+                params: savedVersionId
+                  ? { version_id: savedVersionId, _ts: cacheBust }
                   : { _ts: cacheBust },
               }),
             ]);
+            if (!isCurrentSave()) {
+              return { ok: false };
+            }
             setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
             setEdges(Array.isArray(edgesRes.data) ? edgesRes.data : []);
             if (!suppressSuccessToast) {
@@ -2821,6 +2889,9 @@ export default function AdminMapPage() {
               );
             }
           } catch (refreshErr) {
+            if (!isCurrentSave()) {
+              return { ok: false };
+            }
             if (!suppressErrorToast) {
               showToast(
                 "error",
@@ -2870,7 +2941,11 @@ export default function AdminMapPage() {
         const status = (err as { response?: { status?: number } })?.response
           ?.status;
         const message = extractApiError(err, "ไม่สามารถบันทึกโมเดล 3D ได้");
-        if (status === 409) {
+        if (
+          status === 409 &&
+          seq === saveSeqRef.current &&
+          activeVersionIdRef.current === savedVersionId
+        ) {
           setMap3DConflictMessage(message);
         }
         if (!suppressErrorToast) {
@@ -6314,7 +6389,7 @@ export default function AdminMapPage() {
             hasAnyPendingSave={hasAnyPendingSave}
             isSavingAnyPending={isSavingAnyPending}
             onSwitchVersion={(id) => void handleSwitchVersion(id)}
-            onOpenCloneModal={handleOpenCloneModal}
+            onOpenCloneModal={() => void handleOpenCloneModal()}
             onOpenEditVersionModal={() => {
               if (!activeVersion) return;
               setEditVersionModal({
@@ -7181,6 +7256,11 @@ export default function AdminMapPage() {
                             referenceLat={selectedGroupBounds?.centerLat}
                             referenceLng={selectedGroupBounds?.centerLng}
                             placeholder="เลือกอาคารในฐานข้อมูล (ไม่บังคับ)"
+                            canSyncFromLive={Boolean(
+                              activeVersion && !activeVersion.is_live
+                            )}
+                            isSyncingFromLive={isSyncingBuildings}
+                            onSyncFromLive={handleManualSyncBuildingsFromLive}
                             onChange={(bId) => {
                               if (!bId) {
                                 handleUpdateSelectedGroup(

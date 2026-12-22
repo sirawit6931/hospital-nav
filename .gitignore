@@ -25,9 +25,10 @@ backend/uploads/*
 backend/uploads.zip
 backend/data/
 
-# Database dumps
+# Database dumps & local backups
 *.sql
 !backend/schema.sql
+backups/
 
 # OS & Editor
 .DS_Store

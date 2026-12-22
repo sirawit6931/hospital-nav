@@ -1371,6 +1371,19 @@ func SaveMap3DOverrides(c *gin.Context) {
 				mirroredToDrafts = true
 			}
 		}
+		for i, after := range changedNodes {
+			if !after.IsBuilding {
+				continue
+			}
+			before := changedNodesBefore[i]
+			if before.Name != after.Name {
+				if updatedDrafts, mirrorErr := syncUpdatedLiveBuildingToDrafts(config.DB, before, after); mirrorErr != nil {
+					log.Printf("[Map3D] Warning: failed to mirror renamed LIVE building #%d to drafts: %v", after.ID, mirrorErr)
+				} else if updatedDrafts > 0 {
+					mirroredToDrafts = true
+				}
+			}
+		}
 	}
 
 	if mirroredToDrafts {

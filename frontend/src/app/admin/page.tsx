@@ -4,8 +4,12 @@ import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
-import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
+  useUnsavedChanges,
+  useUnsavedGuard,
+} from "@/components/providers/UnsavedChangesProvider";
+import {
+  AlertTriangle,
   ArrowLeft,
   Box,
   Building2,
@@ -15,6 +19,7 @@ import {
   ChevronRight,
   Eye,
   FolderCog,
+  Globe,
   Headphones,
   Image as ImageIcon,
   LayoutGrid,
@@ -44,15 +49,21 @@ import {
   type Department,
   type MapLegendItem,
   type MapNode,
+  type MapVersion,
   type QuickMenuButton,
   type ServicePoint,
 } from "@/lib/api";
+import {
+  filterBuildingNodes,
+  summarizeBuildingCounts,
+} from "@/utils/adminHelpers";
 import QuickMenuManager from "@/components/admin/QuickMenuManager";
 import MapLegendManager from "@/components/admin/MapLegendManager";
 import {
   BUILDING_STATUS_COLOR_SWATCHES,
   BUILDING_STATUS_PRESETS,
   HOSPITAL_CENTER,
+  normalizeServiceStatusForApi,
   normalizeStatusHexColor,
   resolveBuildingStatus,
 } from "@/lib/hospital";
@@ -459,6 +470,7 @@ interface ServicePointForm {
 
 export default function AdminBuildingsWorkspacePage() {
   const confirm = useConfirm();
+  const { confirmLeaveIfDirty } = useUnsavedChanges();
   const [mode, setMode] = useState<WorkspaceMode>("buildings");
   const [nodes, setNodes] = useState<MapNode[]>([]);
   const [categories, setCategories] = useState<Category[]>([]);
@@ -466,6 +478,7 @@ export default function AdminBuildingsWorkspacePage() {
   const [servicePoints, setServicePoints] = useState<ServicePoint[]>([]);
   const [quickMenus, setQuickMenus] = useState<QuickMenuButton[]>([]);
   const [mapLegendItems, setMapLegendItems] = useState<MapLegendItem[]>([]);
+  const [mapVersions, setMapVersions] = useState<MapVersion[]>([]);
   const [dataset3D, setDataset3D] = useState<SakonHospital3DDataset | null>(
     null
   );
@@ -510,7 +523,7 @@ export default function AdminBuildingsWorkspacePage() {
     badge_label: "",
     floor_range: "",
     category_id: null,
-    service_status: "เปิดบริการปกติ",
+    service_status: BUILDING_STATUS_PRESETS[0].label,
     status_color: "#10b981",
     keywords: "",
     indoor_guide: "",
@@ -579,7 +592,7 @@ export default function AdminBuildingsWorkspacePage() {
   const loadAll = useCallback(async () => {
     setIsLoading(true);
     try {
-      const [nodesRes, catsRes, deptsRes, spRes, qmRes, legendRes] =
+      const [nodesRes, catsRes, deptsRes, spRes, qmRes, legendRes, versionsRes] =
         await Promise.all([
           api.get<MapNode[]>("/api/admin/nodes"),
           api.get<Category[]>("/api/admin/categories"),
@@ -587,6 +600,9 @@ export default function AdminBuildingsWorkspacePage() {
           api.get<ServicePoint[]>("/api/admin/service-points"),
           api.get<QuickMenuButton[]>("/api/admin/quick-menus"),
           api.get<MapLegendItem[]>("/api/map-legend"),
+          api
+            .get<MapVersion[]>("/api/admin/map-versions")
+            .catch(() => ({ data: [] as MapVersion[] })),
         ]);
       const nodeList = Array.isArray(nodesRes.data) ? nodesRes.data : [];
       setNodes(nodeList);
@@ -595,6 +611,7 @@ export default function AdminBuildingsWorkspacePage() {
       setServicePoints(Array.isArray(spRes.data) ? spRes.data : []);
       setQuickMenus(Array.isArray(qmRes.data) ? qmRes.data : []);
       setMapLegendItems(Array.isArray(legendRes.data) ? legendRes.data : []);
+      setMapVersions(Array.isArray(versionsRes.data) ? versionsRes.data : []);
 
       // Load 3D GeoJSON + overrides in background to compute "วางบนแผนที่ 3D แล้ว" status badges
       Promise.allSettled([
@@ -611,7 +628,7 @@ export default function AdminBuildingsWorkspacePage() {
         }
       });
 
-      const bldgs = nodeList.filter((n) => n.is_building);
+      const bldgs = filterBuildingNodes(nodeList);
       setSelectedBuildingId((prev) => {
         if (prev && bldgs.some((b) => b.id === prev)) return prev;
         return bldgs.length > 0 ? bldgs[0].id : null;
@@ -627,9 +644,18 @@ export default function AdminBuildingsWorkspacePage() {
     loadAll();
   }, [loadAll]);
 
-  const buildings = useMemo(
-    () => nodes.filter((n) => n.is_building),
-    [nodes]
+  const buildings = useMemo(() => filterBuildingNodes(nodes), [nodes]);
+  const buildingCounts = useMemo(() => summarizeBuildingCounts(nodes), [nodes]);
+  const liveMapVersion = useMemo(
+    () => mapVersions.find((v) => v.is_live) ?? mapVersions[0] ?? null,
+    [mapVersions]
+  );
+  const divergedDraftVersions = useMemo(
+    () =>
+      mapVersions.filter(
+        (v) => !v.is_live && v.building_count !== buildingCounts.total
+      ),
+    [mapVersions, buildingCounts.total]
   );
 
   const placed3DNodeIds = useMemo(
@@ -668,7 +694,7 @@ export default function AdminBuildingsWorkspacePage() {
             selectedCatId !== "all"
               ? selectedCatId
               : categories[0]?.id ?? null,
-          service_status: "เปิดบริการปกติ",
+          service_status: BUILDING_STATUS_PRESETS[0].label,
           status_color: "#10b981",
           keywords: "",
           indoor_guide: "",
@@ -741,7 +767,7 @@ export default function AdminBuildingsWorkspacePage() {
           node_type: "building",
           badge_label: editorDraft.badge_label.trim(),
           floor_range: editorDraft.floor_range.trim(),
-          service_status: editorDraft.service_status.trim() || "open",
+          service_status: normalizeServiceStatusForApi(editorDraft.service_status),
           status_color: normalizeStatusHexColor(editorDraft.status_color),
           category_id: editorDraft.category_id,
           keywords: editorDraft.keywords.trim(),
@@ -766,9 +792,10 @@ export default function AdminBuildingsWorkspacePage() {
             is_building: true,
             badge_label: editorDraft.badge_label.trim(),
             floor_range: editorDraft.floor_range.trim(),
-            service_status: editorDraft.service_status.trim() || "open",
+            service_status: normalizeServiceStatusForApi(editorDraft.service_status),
             status_color: normalizeStatusHexColor(editorDraft.status_color),
             category_id: editorDraft.category_id,
+            clear_category: editorDraft.category_id === null,
             keywords: editorDraft.keywords.trim(),
             indoor_guide: editorDraft.indoor_guide.trim(),
             image_url: imgs[0] || "",
@@ -1228,7 +1255,7 @@ export default function AdminBuildingsWorkspacePage() {
         name: "",
         badge_label: "",
         floor_range: "",
-        service_status: "เปิดบริการปกติ",
+        service_status: BUILDING_STATUS_PRESETS[0].label,
         status_color: "#10b981",
         category_id:
           selectedCatId !== "all" ? selectedCatId : categories[0]?.id ?? null,
@@ -1265,7 +1292,9 @@ export default function AdminBuildingsWorkspacePage() {
         is_building: true,
         badge_label: buildingModal.badge_label.trim(),
         floor_range: buildingModal.floor_range.trim(),
-        service_status: buildingModal.service_status.trim() || "open",
+        service_status: normalizeServiceStatusForApi(
+          buildingModal.service_status
+        ),
         status_color: normalizeStatusHexColor(buildingModal.status_color),
         category_id: buildingModal.category_id,
         clear_category: buildingModal.category_id === null,
@@ -1416,14 +1445,16 @@ export default function AdminBuildingsWorkspacePage() {
     building: MapNode,
     nextStatus: string
   ) => {
-    if ((building.service_status || "open") === nextStatus) return;
+    const normalizedNext = normalizeServiceStatusForApi(nextStatus);
+    if (normalizeServiceStatusForApi(building.service_status) === normalizedNext)
+      return;
     setUpdatingStatusId(building.id);
     try {
       const imgs = getBuildingImages(building);
       await api.put(`/api/admin/nodes/${building.id}`, {
         name: building.name,
         is_building: true,
-        service_status: nextStatus,
+        service_status: normalizedNext,
         keywords: building.keywords || "",
         indoor_guide: building.indoor_guide || "",
         image_url: imgs[0] || "",
@@ -1433,12 +1464,12 @@ export default function AdminBuildingsWorkspacePage() {
       });
       setNodes((prev) =>
         prev.map((n) =>
-          n.id === building.id ? { ...n, service_status: nextStatus } : n
+          n.id === building.id ? { ...n, service_status: normalizedNext } : n
         )
       );
       showToast(
         "success",
-        `เปลี่ยนสถานะเป็น "${getServiceStatusMeta(nextStatus).label}" แล้ว`
+        `เปลี่ยนสถานะเป็น "${getServiceStatusMeta(normalizedNext).label}" แล้ว`
       );
     } catch (err) {
       showToast("error", extractApiError(err, "ไม่สามารถเปลี่ยนสถานะบริการได้"));
@@ -1643,6 +1674,20 @@ export default function AdminBuildingsWorkspacePage() {
     cancelLabel: "อยู่ต่อเพื่อบันทึก",
   });
 
+  const handleSwitchWorkspaceMode = useCallback(
+    async (nextMode: WorkspaceMode) => {
+      if (nextMode === mode) {
+        setEditorOpen(false);
+        return;
+      }
+      const canLeave = await confirmLeaveIfDirty();
+      if (!canLeave) return;
+      setMode(nextMode);
+      setEditorOpen(false);
+    },
+    [mode, confirmLeaveIfDirty]
+  );
+
   const handleCloseBuildingModal = async () => {
     if (isBuildingModalDirty) {
       const ok = await confirm({
@@ -1759,11 +1804,44 @@ export default function AdminBuildingsWorkspacePage() {
         {/* Clean Enterprise Page Header & Underline Tabs (hidden while inside Full-Page Building Editor) */}
         {!(mode === "buildings" && editorOpen) && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between gap-3">
-              <div className="min-w-0">
+            <div className="flex items-start justify-between gap-3 flex-wrap">
+              <div className="min-w-0 space-y-1">
                 <h1 className="font-heading text-xl font-semibold tracking-tight text-slate-900 truncate">
                   ข้อมูลตึก & แผนก
                 </h1>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  {liveMapVersion && (
+                    <span
+                      title={`กำลังจัดการข้อมูลอาคารบนเวอร์ชันใช้งานจริง #${liveMapVersion.id}`}
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 font-medium max-w-full"
+                    >
+                      <Globe className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
+                      <span className="truncate max-w-[260px] sm:max-w-[360px]">
+                        LIVE: {liveMapVersion.name}
+                      </span>
+                    </span>
+                  )}
+                  {buildingCounts.inactive > 0 && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 font-medium tabular-nums">
+                      <Power className="w-3 h-3 shrink-0" />
+                      <span>
+                        เปิดใช้งาน {buildingCounts.active} · ปิดชั่วคราว{" "}
+                        {buildingCounts.inactive}
+                      </span>
+                    </span>
+                  )}
+                  {divergedDraftVersions.length > 0 && (
+                    <Link
+                      href="/admin/map"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-100 hover:bg-slate-200/80 border border-slate-200 text-slate-700 font-medium transition-colors"
+                    >
+                      <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
+                      <span>
+                        มี {divergedDraftVersions.length} ฉบับร่างที่จำนวนตึกยังไม่ซิงค์ (เปิดใน 3D Studio เพื่อซิงค์)
+                      </span>
+                    </Link>
+                  )}
+                </div>
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
@@ -1804,10 +1882,7 @@ export default function AdminBuildingsWorkspacePage() {
                   type="button"
                   role="tab"
                   aria-selected={mode === "buildings"}
-                  onClick={() => {
-                    setMode("buildings");
-                    setEditorOpen(false);
-                  }}
+                  onClick={() => void handleSwitchWorkspaceMode("buildings")}
                   className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "buildings"
                     ? "border-teal-700 text-slate-900 font-semibold"
                     : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
@@ -1824,10 +1899,9 @@ export default function AdminBuildingsWorkspacePage() {
                   type="button"
                   role="tab"
                   aria-selected={mode === "service_points"}
-                  onClick={() => {
-                    setMode("service_points");
-                    setEditorOpen(false);
-                  }}
+                  onClick={() =>
+                    void handleSwitchWorkspaceMode("service_points")
+                  }
                   className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "service_points"
                     ? "border-teal-700 text-slate-900 font-semibold"
                     : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
@@ -1844,10 +1918,7 @@ export default function AdminBuildingsWorkspacePage() {
                   type="button"
                   role="tab"
                   aria-selected={mode === "quick_menus"}
-                  onClick={() => {
-                    setMode("quick_menus");
-                    setEditorOpen(false);
-                  }}
+                  onClick={() => void handleSwitchWorkspaceMode("quick_menus")}
                   className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "quick_menus"
                     ? "border-teal-700 text-slate-900 font-semibold"
                     : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
@@ -1864,10 +1935,7 @@ export default function AdminBuildingsWorkspacePage() {
                   type="button"
                   role="tab"
                   aria-selected={mode === "map_legend"}
-                  onClick={() => {
-                    setMode("map_legend");
-                    setEditorOpen(false);
-                  }}
+                  onClick={() => void handleSwitchWorkspaceMode("map_legend")}
                   className={`shrink-0 whitespace-nowrap py-2.5 text-sm inline-flex items-center gap-2 border-b-2 transition-colors cursor-pointer ${mode === "map_legend"
                     ? "border-teal-700 text-slate-900 font-semibold"
                     : "border-transparent text-slate-500 hover:text-slate-800 font-medium"
@@ -2756,19 +2824,20 @@ export default function AdminBuildingsWorkspacePage() {
                       const activeColor =
                         normalizeStatusHexColor(editorDraft.status_color) ||
                         "#10b981";
+                      const resolvedDraftStatus = resolveBuildingStatus(
+                        trimmedStatus || BUILDING_STATUS_PRESETS[0].label,
+                        activeColor
+                      );
                       const matchedPreset = BUILDING_STATUS_PRESETS.find(
                         (p) =>
-                          (p.label === trimmedStatus || p.key === trimmedStatus) &&
+                          resolvedDraftStatus.presetKey === p.key &&
                           p.colorHex === activeColor
                       );
                       const isCustomActive = !matchedPreset;
                       const isSwatchColor = BUILDING_STATUS_COLOR_SWATCHES.some(
                         (s) => s.hex === activeColor
                       );
-                      const livePreview = resolveBuildingStatus(
-                        trimmedStatus || "เปิดบริการปกติ",
-                        activeColor
-                      );
+                      const livePreview = resolvedDraftStatus;
 
                       return (
                         <>
@@ -3635,6 +3704,7 @@ export default function AdminBuildingsWorkspacePage() {
         {mode === "quick_menus" && (
           <QuickMenuManager
             buildings={buildings}
+            isLoadingBuildings={isLoading}
             quickMenus={quickMenus}
             onQuickMenusChange={setQuickMenus}
             onReload={loadAll}

@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
+import { useUnsavedChanges } from "@/components/providers/UnsavedChangesProvider";
 import {
   AlertTriangle,
   Box,
@@ -55,6 +57,8 @@ export default function BuildingPicker3D({
   onBuildingCreated,
   showToast,
 }: BuildingPicker3DProps) {
+  const router = useRouter();
+  const { confirmLeaveIfDirty } = useUnsavedChanges();
   const [open, setOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [createOpen, setCreateOpen] = useState(false);
@@ -293,6 +297,12 @@ export default function BuildingPicker3D({
         {linkedBuilding && (
           <Link
             href="/admin"
+            onClick={async (e) => {
+              e.preventDefault();
+              const canLeave = await confirmLeaveIfDirty();
+              if (!canLeave) return;
+              router.push("/admin");
+            }}
             className="text-[11px] font-semibold text-sky-700 hover:underline inline-flex items-center gap-1"
           >
             <span>แก้รายละเอียดตึก</span>
@@ -403,6 +413,11 @@ export default function BuildingPicker3D({
                         <span className="text-xs font-bold text-slate-800 truncate">
                           {b.name}
                         </span>
+                        {b.is_active === false && (
+                          <span className="px-1.5 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[9.5px] font-bold shrink-0">
+                            ปิดชั่วคราว
+                          </span>
+                        )}
                       </div>
                       <div className="flex items-center gap-1.5 text-[10.5px] text-slate-500 pl-3.5">
                         {b.floor_range && <span>ชั้น {b.floor_range}</span>}

@@ -144,14 +144,21 @@ func isMapVersionLive(versionID uint) (bool, error) {
 }
 
 // rejectIfVersionLive writes HTTP 403 Forbidden and returns true when attempting to mutate a LIVE map version
-// unless the admin explicitly opted into live editing via X-Allow-Live-Edit: true (after UI confirmation).
+// unless the admin explicitly opted into live editing via the X-Allow-Live-Edit: true header.
+// Fails closed (HTTP 500) if the version's live status cannot be verified in the database.
 func rejectIfVersionLive(c *gin.Context, versionID uint) bool {
-	if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Allow-Live-Edit")), "true") ||
-		strings.EqualFold(strings.TrimSpace(c.Query("allow_live_edit")), "true") {
+	if strings.EqualFold(strings.TrimSpace(c.GetHeader("X-Allow-Live-Edit")), "true") {
 		return false
 	}
 	isLive, err := isMapVersionLive(versionID)
-	if err == nil && isLive {
+	if err != nil {
+		log.Printf("[Versions] Failed to verify live status for version #%d: %v", versionID, err)
+		c.JSON(http.StatusInternalServerError, gin.H{
+			"error": "ไม่สามารถตรวจสอบสถานะเวอร์ชันแผนที่ได้ จึงระงับการแก้ไขชั่วคราว",
+		})
+		return true
+	}
+	if isLive {
 		c.JSON(http.StatusForbidden, gin.H{
 			"error": liveVersionReadOnlyErrMsg,
 		})
@@ -609,6 +616,8 @@ func PublishMapVersion(c *gin.Context) {
 		newNodes    []models.MapNode
 		oldEdges    []models.MapEdge
 		newEdges    []models.MapEdge
+		oldDepts    []models.Department
+		newDepts    []models.Department
 	)
 
 	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
@@ -644,6 +653,13 @@ func PublishMapVersion(c *gin.Context) {
 			}
 			if err := tx.Where("version_id = ?", target.ID).Order("id ASC").Find(&newEdges).Error; err != nil {
 				return err
+			}
+			var deptErr error
+			if oldDepts, deptErr = loadDepartmentsForNodesTx(tx, oldNodes); deptErr != nil {
+				return deptErr
+			}
+			if newDepts, deptErr = loadDepartmentsForNodesTx(tx, newNodes); deptErr != nil {
+				return deptErr
 			}
 		}
 
@@ -691,7 +707,7 @@ func PublishMapVersion(c *gin.Context) {
 				SummaryText: fmt.Sprintf("เผยแพร่เวอร์ชัน #%d (%s) เป็นแผนที่ใช้งานจริง", target.ID, target.Name),
 			}
 		} else {
-			diff = compareMapVersionSnapshots(oldNodes, newNodes, oldEdges, newEdges, old3D, new3D)
+			diff = compareMapVersionSnapshotsWithDepartments(oldNodes, newNodes, oldEdges, newEdges, oldDepts, newDepts, old3D, new3D)
 		}
 	} else if !hasPrevLive {
 		diff = MapVersionDiffResult{
@@ -891,6 +907,398 @@ func normalizeBuildingMatchKey(name, nameEn string) string {
 	return strings.ToLower(strings.Join(strings.Fields(raw), " "))
 }
 
+func normalizeNodeImageURLsJSON(raw models.JSONB) string {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return "[]"
+	}
+	var urls []string
+	if err := json.Unmarshal(raw, &urls); err != nil {
+		return trimmed
+	}
+	if len(urls) == 0 {
+		return "[]"
+	}
+	b, err := json.Marshal(urls)
+	if err != nil {
+		return trimmed
+	}
+	return string(b)
+}
+
+func uintPtrEqual(a, b *uint) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func buildingMetadataDiffers(live, draft models.MapNode) bool {
+	if strings.TrimSpace(live.Name) != strings.TrimSpace(draft.Name) {
+		return true
+	}
+	if strings.TrimSpace(live.NameEn) != strings.TrimSpace(draft.NameEn) {
+		return true
+	}
+	if live.IsActive != draft.IsActive {
+		return true
+	}
+	if strings.TrimSpace(draft.NodeType) != "building" {
+		return true
+	}
+	if strings.TrimSpace(live.BadgeLabel) != strings.TrimSpace(draft.BadgeLabel) {
+		return true
+	}
+	if strings.TrimSpace(live.FloorRange) != strings.TrimSpace(draft.FloorRange) {
+		return true
+	}
+	if strings.TrimSpace(live.ServiceStatus) != strings.TrimSpace(draft.ServiceStatus) {
+		return true
+	}
+	if strings.TrimSpace(live.StatusColor) != strings.TrimSpace(draft.StatusColor) {
+		return true
+	}
+	if !uintPtrEqual(live.CategoryID, draft.CategoryID) {
+		return true
+	}
+	if strings.TrimSpace(live.Keywords) != strings.TrimSpace(draft.Keywords) {
+		return true
+	}
+	if strings.TrimSpace(live.IndoorGuide) != strings.TrimSpace(draft.IndoorGuide) {
+		return true
+	}
+	if strings.TrimSpace(live.ImageURL) != strings.TrimSpace(draft.ImageURL) {
+		return true
+	}
+	if normalizeNodeImageURLsJSON(live.ImageURLs) != normalizeNodeImageURLsJSON(draft.ImageURLs) {
+		return true
+	}
+	return false
+}
+
+func buildMergedLineageMap(baseLineage map[uint]uint, nodeSlices ...[]models.MapNode) map[uint]uint {
+	total := len(baseLineage)
+	for _, s := range nodeSlices {
+		total += len(s)
+	}
+	merged := make(map[uint]uint, total)
+	for k, v := range baseLineage {
+		if k > 0 && v > 0 {
+			merged[k] = v
+		}
+	}
+	for _, s := range nodeSlices {
+		for _, n := range s {
+			if n.ID > 0 && n.SourceNodeID != nil && *n.SourceNodeID > 0 {
+				merged[n.ID] = *n.SourceNodeID
+			}
+		}
+	}
+	return merged
+}
+
+func matchDraftBuildingByLineage(
+	liveNode models.MapNode,
+	sortedDrafts []models.MapNode,
+	mergedLineage map[uint]uint,
+	usedDraftIDs map[uint]bool,
+) (models.MapNode, bool) {
+	// Tier 1a: direct forward lineage (draft.SourceNodeID == liveNode.ID)
+	for _, d := range sortedDrafts {
+		if usedDraftIDs[d.ID] || d.ID == liveNode.ID {
+			continue
+		}
+		if d.SourceNodeID != nil && *d.SourceNodeID == liveNode.ID {
+			return d, true
+		}
+	}
+
+	// Tier 1b: direct reverse lineage (liveNode.SourceNodeID == draft.ID)
+	if liveNode.SourceNodeID != nil && *liveNode.SourceNodeID > 0 {
+		for _, d := range sortedDrafts {
+			if usedDraftIDs[d.ID] || d.ID == liveNode.ID {
+				continue
+			}
+			if d.ID == *liveNode.SourceNodeID {
+				return d, true
+			}
+		}
+	}
+
+	// Tier 1c: shared ancestor lineage (e.g., multi-hop clones or sibling drafts)
+	liveRoot := resolveLineageRoot(liveNode.ID, mergedLineage, maxNodeLineageDepth)
+	if liveRoot == 0 {
+		return models.MapNode{}, false
+	}
+	var best models.MapNode
+	bestFound := false
+	bestDist := math.Inf(1)
+	for _, d := range sortedDrafts {
+		if usedDraftIDs[d.ID] || d.ID == liveNode.ID {
+			continue
+		}
+		dHasParent := d.SourceNodeID != nil && *d.SourceNodeID > 0
+		liveHasParent := liveNode.SourceNodeID != nil && *liveNode.SourceNodeID > 0
+		if !dHasParent && !liveHasParent {
+			continue
+		}
+		dRoot := resolveLineageRoot(d.ID, mergedLineage, maxNodeLineageDepth)
+		if dRoot != liveRoot {
+			continue
+		}
+		dist := versionNodeDistanceM(liveNode.Lat, liveNode.Lng, d.Lat, d.Lng)
+		if !bestFound || dist < bestDist || (dist == bestDist && d.ID < best.ID) {
+			best = d
+			bestDist = dist
+			bestFound = true
+		}
+	}
+	return best, bestFound
+}
+
+// matchDraftBuildingByNameAndProximity selects AT MOST ONE closest unused draft building
+// with the exact same normalized name within maxBuildingNameMatchDistanceM (tie-break: lowest ID).
+func matchDraftBuildingByNameAndProximity(
+	refLat, refLng float64,
+	nameKey string,
+	sortedDrafts []models.MapNode,
+	usedDraftIDs map[uint]bool,
+) (models.MapNode, bool) {
+	if nameKey == "" {
+		return models.MapNode{}, false
+	}
+	var best models.MapNode
+	bestFound := false
+	bestDist := math.Inf(1)
+	for _, d := range sortedDrafts {
+		if usedDraftIDs[d.ID] {
+			continue
+		}
+		if normalizeBuildingMatchKey(d.Name, d.NameEn) != nameKey {
+			continue
+		}
+		dist := versionNodeDistanceM(refLat, refLng, d.Lat, d.Lng)
+		if dist > maxBuildingNameMatchDistanceM {
+			continue
+		}
+		if !bestFound || dist < bestDist || (dist == bestDist && d.ID < best.ID) {
+			best = d
+			bestDist = dist
+			bestFound = true
+		}
+	}
+	return best, bestFound
+}
+
+// matchSingleDraftBuildingForLiveNode resolves strictly 1-to-1 target building inside a single DRAFT version.
+// It prioritizes source_node_id lineage, and only falls back to normalized name + closest proximity
+// (selecting at most 1 row) so duplicate-name buildings are never bulk-updated or bulk-deleted.
+func matchSingleDraftBuildingForLiveNode(
+	liveNode models.MapNode,
+	fallbackRef *models.MapNode,
+	draftBuildings []models.MapNode,
+	lineageMap map[uint]uint,
+) (models.MapNode, bool) {
+	if len(draftBuildings) == 0 {
+		return models.MapNode{}, false
+	}
+	sortedDrafts := make([]models.MapNode, len(draftBuildings))
+	copy(sortedDrafts, draftBuildings)
+	sort.Slice(sortedDrafts, func(i, j int) bool { return sortedDrafts[i].ID < sortedDrafts[j].ID })
+
+	mergedLineage := buildMergedLineageMap(lineageMap, []models.MapNode{liveNode}, sortedDrafts)
+	used := map[uint]bool{}
+	if matched, ok := matchDraftBuildingByLineage(liveNode, sortedDrafts, mergedLineage, used); ok {
+		return matched, true
+	}
+
+	if fallbackRef != nil {
+		if refKey := normalizeBuildingMatchKey(fallbackRef.Name, fallbackRef.NameEn); refKey != "" {
+			if matched, ok := matchDraftBuildingByNameAndProximity(fallbackRef.Lat, fallbackRef.Lng, refKey, sortedDrafts, used); ok {
+				return matched, true
+			}
+		}
+	}
+
+	liveKey := normalizeBuildingMatchKey(liveNode.Name, liveNode.NameEn)
+	return matchDraftBuildingByNameAndProximity(liveNode.Lat, liveNode.Lng, liveKey, sortedDrafts, used)
+}
+
+type draftBuildingUpdatePair struct {
+	Live  models.MapNode
+	Draft models.MapNode
+}
+
+type draftBuildingSyncPlan struct {
+	MissingLive  []models.MapNode
+	MatchedPairs []draftBuildingUpdatePair
+	StaleDrafts  []models.MapNode
+}
+
+// planDraftBuildingSync computes a deterministic 1-to-1 sync plan between LIVE buildings and a DRAFT version:
+//   - Pass 1: pair LIVE <-> DRAFT strictly 1-to-1 via source_node_id lineage (prevents duplicate inserts on rename).
+//   - Pass 2: pair remaining unmatched LIVE buildings by normalized name + closest proximity (1-to-1).
+//   - MissingLive: remaining LIVE buildings not present in DRAFT.
+//   - StaleDrafts: remaining unmatched DRAFT buildings that originated from a clone/sync (SourceNodeID != nil).
+//     Draft-only buildings created directly in DRAFT (SourceNodeID == nil) are never marked stale.
+func planDraftBuildingSync(
+	liveBuildings, draftBuildings []models.MapNode,
+	lineageMap map[uint]uint,
+) draftBuildingSyncPlan {
+	plan := draftBuildingSyncPlan{
+		MissingLive:  make([]models.MapNode, 0),
+		MatchedPairs: make([]draftBuildingUpdatePair, 0),
+		StaleDrafts:  make([]models.MapNode, 0),
+	}
+
+	sortedLive := make([]models.MapNode, len(liveBuildings))
+	copy(sortedLive, liveBuildings)
+	sort.Slice(sortedLive, func(i, j int) bool { return sortedLive[i].ID < sortedLive[j].ID })
+
+	sortedDrafts := make([]models.MapNode, len(draftBuildings))
+	copy(sortedDrafts, draftBuildings)
+	sort.Slice(sortedDrafts, func(i, j int) bool { return sortedDrafts[i].ID < sortedDrafts[j].ID })
+
+	mergedLineage := buildMergedLineageMap(lineageMap, sortedLive, sortedDrafts)
+	matchedLiveIDs := make(map[uint]bool, len(sortedLive))
+	usedDraftIDs := make(map[uint]bool, len(sortedDrafts))
+
+	// Pass 1: lineage matching first across all LIVE buildings
+	for _, live := range sortedLive {
+		if matched, ok := matchDraftBuildingByLineage(live, sortedDrafts, mergedLineage, usedDraftIDs); ok {
+			matchedLiveIDs[live.ID] = true
+			usedDraftIDs[matched.ID] = true
+			plan.MatchedPairs = append(plan.MatchedPairs, draftBuildingUpdatePair{
+				Live:  live,
+				Draft: matched,
+			})
+		}
+	}
+
+	// Pass 2: name + closest proximity fallback (strictly 1-to-1)
+	for _, live := range sortedLive {
+		if matchedLiveIDs[live.ID] {
+			continue
+		}
+		liveKey := normalizeBuildingMatchKey(live.Name, live.NameEn)
+		if liveKey == "" {
+			continue
+		}
+		if matched, ok := matchDraftBuildingByNameAndProximity(live.Lat, live.Lng, liveKey, sortedDrafts, usedDraftIDs); ok {
+			matchedLiveIDs[live.ID] = true
+			usedDraftIDs[matched.ID] = true
+			plan.MatchedPairs = append(plan.MatchedPairs, draftBuildingUpdatePair{
+				Live:  live,
+				Draft: matched,
+			})
+		} else {
+			plan.MissingLive = append(plan.MissingLive, live)
+		}
+	}
+
+	// Remaining unmatched DRAFT buildings with SourceNodeID != nil originated from LIVE/clone lineage
+	// and no longer exist in LIVE; draft-only buildings (SourceNodeID == nil) are preserved untouched.
+	for _, d := range sortedDrafts {
+		if usedDraftIDs[d.ID] {
+			continue
+		}
+		if d.SourceNodeID != nil && *d.SourceNodeID > 0 {
+			plan.StaleDrafts = append(plan.StaleDrafts, d)
+		}
+	}
+
+	return plan
+}
+
+func buildDraftSyncMessage(syncedCount, updatedCount, prunedCount int) string {
+	if syncedCount == 0 && updatedCount == 0 && prunedCount == 0 {
+		return "ข้อมูลอาคารในฉบับร่างนี้ครบตรงกับ LIVE แล้ว"
+	}
+	parts := make([]string, 0, 3)
+	if syncedCount > 0 {
+		parts = append(parts, fmt.Sprintf("เพิ่มใหม่ %d อาคาร", syncedCount))
+	}
+	if updatedCount > 0 {
+		parts = append(parts, fmt.Sprintf("อัปเดต %d อาคาร", updatedCount))
+	}
+	if prunedCount > 0 {
+		parts = append(parts, fmt.Sprintf("นำตึกที่ถูกลบใน LIVE ออก %d อาคาร", prunedCount))
+	}
+	return "ซิงค์ข้อมูลอาคารจาก LIVE แล้ว: " + strings.Join(parts, ", ")
+}
+
+func loadAllNodeLineageTx(tx *gorm.DB) (map[uint]uint, error) {
+	type lineageRow struct {
+		ID           uint
+		SourceNodeID *uint
+	}
+	var rows []lineageRow
+	if err := tx.Model(&models.MapNode{}).
+		Select("id, source_node_id").
+		Where("source_node_id IS NOT NULL").
+		Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	lineageMap := make(map[uint]uint, len(rows))
+	for _, r := range rows {
+		if r.SourceNodeID != nil && *r.SourceNodeID > 0 {
+			lineageMap[r.ID] = *r.SourceNodeID
+		}
+	}
+	return lineageMap, nil
+}
+
+func applyLiveMetadataToDraftBuildingTx(tx *gorm.DB, live, draft models.MapNode) error {
+	imgJSON := normalizeNodeImageURLsJSON(live.ImageURLs)
+	if err := tx.Exec(`
+		UPDATE map_nodes
+		SET name = ?,
+		    name_en = ?,
+		    is_active = ?,
+		    node_type = 'building',
+		    badge_label = ?,
+		    floor_range = ?,
+		    service_status = ?,
+		    status_color = ?,
+		    category_id = ?,
+		    keywords = ?,
+		    indoor_guide = ?,
+		    image_url = ?,
+		    image_urls = ?::jsonb
+		WHERE id = ? AND version_id = ? AND is_building = true
+	`,
+		strings.TrimSpace(live.Name),
+		strings.TrimSpace(live.NameEn),
+		live.IsActive,
+		strings.TrimSpace(live.BadgeLabel),
+		strings.TrimSpace(live.FloorRange),
+		strings.TrimSpace(live.ServiceStatus),
+		strings.TrimSpace(live.StatusColor),
+		live.CategoryID,
+		strings.TrimSpace(live.Keywords),
+		strings.TrimSpace(live.IndoorGuide),
+		strings.TrimSpace(live.ImageURL),
+		imgJSON,
+		draft.ID,
+		draft.VersionID,
+	).Error; err != nil {
+		return err
+	}
+
+	// Cascade building is_active changes to linked Orange building_entrance nodes in this DRAFT
+	if draft.IsActive != live.IsActive {
+		if err := tx.Model(&models.MapNode{}).
+			Where("version_id = ? AND is_building = ? AND node_type = ? AND building_node_id = ?", draft.VersionID, false, "building_entrance", draft.ID).
+			Update("is_active", live.IsActive).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // findMissingLiveBuildings returns buildings present in LIVE that do not yet exist in the target DRAFT,
 // matching by normalized building name so existing draft buildings and 3D overrides remain untouched.
 func findMissingLiveBuildings(liveBuildings, draftBuildings []models.MapNode) []models.MapNode {
@@ -921,14 +1329,23 @@ func findMissingLiveBuildings(liveBuildings, draftBuildings []models.MapNode) []
 	return missing
 }
 
-// SyncBuildingsFromLive safely copies any building present in the active LIVE version
-// that does not yet exist in the target DRAFT version (along with its departments),
-// leaving all existing draft buildings, edits, paths, and 3D overrides untouched.
+// SyncBuildingsFromLive safely reconciles buildings in a DRAFT version against the active LIVE version:
+//   - Inserts buildings present in LIVE that do not yet exist in DRAFT (with their departments)
+//   - Updates directory metadata and is_active for 1-to-1 matched buildings while preserving DRAFT coordinates & 3D geometry
+//   - Removes stale cloned/synced buildings (SourceNodeID != nil) deleted from LIVE unless ?prune_deleted=false,
+//     strictly unlinking only linked_node_id in the DRAFT 3D JSON (never deleting 3D blocks).
 func SyncBuildingsFromLive(c *gin.Context) {
 	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil || id == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "รหัสเวอร์ชันไม่ถูกต้อง"})
 		return
+	}
+
+	pruneDeleted := true
+	if rawPrune := strings.TrimSpace(c.Query("prune_deleted")); rawPrune != "" {
+		if strings.EqualFold(rawPrune, "false") || rawPrune == "0" {
+			pruneDeleted = false
+		}
 	}
 
 	var target models.MapVersion
@@ -953,15 +1370,18 @@ func SyncBuildingsFromLive(c *gin.Context) {
 	if liveVersionID == target.ID {
 		c.JSON(http.StatusOK, gin.H{
 			"synced_count":     0,
+			"updated_count":    0,
+			"pruned_count":     0,
 			"synced_buildings": []models.MapNode{},
 			"version":          buildVersionSummary(target),
-			"message":          "ข้อมูลอาคารในฉบับร่างนี้ครบตรงกับ LIVE แล้ว",
+			"message":          buildDraftSyncMessage(0, 0, 0),
 		})
 		return
 	}
 
 	syncedBuildings := make([]models.MapNode, 0)
-	syncedNames := make([]string, 0)
+	updatedCount := 0
+	prunedNodes := make([]models.MapNode, 0)
 
 	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
 		var liveBuildings []models.MapNode
@@ -973,77 +1393,102 @@ func SyncBuildingsFromLive(c *gin.Context) {
 
 		var draftBuildings []models.MapNode
 		if err := tx.Where("version_id = ? AND is_building = ?", target.ID, true).
+			Order("id ASC").
 			Find(&draftBuildings).Error; err != nil {
 			return err
 		}
 
-		missing := findMissingLiveBuildings(liveBuildings, draftBuildings)
-		if len(missing) == 0 {
-			return nil
+		lineageMap, err := loadAllNodeLineageTx(tx)
+		if err != nil {
+			return err
 		}
 
-		oldToNewNodeID := make(map[uint]uint, len(missing))
-		srcNodeIDs := make([]uint, 0, len(missing))
+		plan := planDraftBuildingSync(liveBuildings, draftBuildings, lineageMap)
 
-		for _, n := range missing {
-			imgJSON := string(n.ImageURLs)
-			if strings.TrimSpace(imgJSON) == "" || strings.TrimSpace(imgJSON) == "null" {
-				imgJSON = "[]"
+		// 1. Insert missing LIVE buildings into DRAFT
+		if len(plan.MissingLive) > 0 {
+			oldToNewNodeID := make(map[uint]uint, len(plan.MissingLive))
+			srcNodeIDs := make([]uint, 0, len(plan.MissingLive))
+
+			for _, n := range plan.MissingLive {
+				imgJSON := normalizeNodeImageURLsJSON(n.ImageURLs)
+				var created models.MapNode
+				if err := tx.Raw(`
+					INSERT INTO map_nodes (version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, source_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+					VALUES (?, ?, ?, ?, ?, 'building', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+					RETURNING id, version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, source_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
+				`,
+					target.ID,
+					n.Name,
+					n.NameEn,
+					true,
+					n.IsActive,
+					n.Floor,
+					n.ID,
+					n.BadgeLabel,
+					n.FloorRange,
+					n.ServiceStatus,
+					n.StatusColor,
+					n.CategoryID,
+					n.Keywords,
+					n.IndoorGuide,
+					n.ImageURL,
+					imgJSON,
+					n.Lat,
+					n.Lng,
+					n.Lng,
+					n.Lat,
+				).Scan(&created).Error; err != nil {
+					return err
+				}
+				oldToNewNodeID[n.ID] = created.ID
+				srcNodeIDs = append(srcNodeIDs, n.ID)
+				syncedBuildings = append(syncedBuildings, created)
 			}
-			var created models.MapNode
-			if err := tx.Raw(`
-				INSERT INTO map_nodes (version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, source_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-				VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
-				RETURNING id, version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, source_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, created_at
-			`,
-				target.ID,
-				n.Name,
-				n.NameEn,
-				true,
-				n.IsActive,
-				n.NodeType,
-				n.Floor,
-				n.ID,
-				n.BadgeLabel,
-				n.FloorRange,
-				n.ServiceStatus,
-				n.StatusColor,
-				n.CategoryID,
-				n.Keywords,
-				n.IndoorGuide,
-				n.ImageURL,
-				imgJSON,
-				n.Lat,
-				n.Lng,
-				n.Lng,
-				n.Lat,
-			).Scan(&created).Error; err != nil {
-				return err
+
+			// Clone departments attached to the newly synced buildings
+			if len(srcNodeIDs) > 0 {
+				var srcDepts []models.Department
+				if err := tx.Where("node_id IN ?", srcNodeIDs).Order("id ASC").Find(&srcDepts).Error; err != nil {
+					return err
+				}
+				if len(srcDepts) > 0 {
+					clonedDepts := make([]models.Department, 0, len(srcDepts))
+					for _, d := range srcDepts {
+						if mappedNodeID, ok := oldToNewNodeID[d.NodeID]; ok {
+							clonedDepts = append(clonedDepts, cloneDepartmentForNode(d, mappedNodeID))
+						}
+					}
+					if len(clonedDepts) > 0 {
+						if err := tx.Create(&clonedDepts).Error; err != nil {
+							return err
+						}
+					}
+				}
 			}
-			oldToNewNodeID[n.ID] = created.ID
-			srcNodeIDs = append(srcNodeIDs, n.ID)
-			syncedBuildings = append(syncedBuildings, created)
-			syncedNames = append(syncedNames, created.Name)
 		}
 
-		// Clone departments attached to the newly synced buildings
-		if len(srcNodeIDs) > 0 {
-			var srcDepts []models.Department
-			if err := tx.Where("node_id IN ?", srcNodeIDs).Order("id ASC").Find(&srcDepts).Error; err != nil {
+		// 2. Sync directory metadata & is_active for matched pairs (preserving DRAFT coordinates)
+		for _, pair := range plan.MatchedPairs {
+			if !buildingMetadataDiffers(pair.Live, pair.Draft) {
+				continue
+			}
+			if err := applyLiveMetadataToDraftBuildingTx(tx, pair.Live, pair.Draft); err != nil {
 				return err
 			}
-			if len(srcDepts) > 0 {
-				clonedDepts := make([]models.Department, 0, len(srcDepts))
-				for _, d := range srcDepts {
-					if mappedNodeID, ok := oldToNewNodeID[d.NodeID]; ok {
-						clonedDepts = append(clonedDepts, cloneDepartmentForNode(d, mappedNodeID))
-					}
+			updatedCount++
+		}
+
+		// 3. Prune stale cloned/synced DRAFT buildings that were deleted from LIVE
+		if pruneDeleted && len(plan.StaleDrafts) > 0 {
+			for _, stale := range plan.StaleDrafts {
+				if err := cleanupNodeReferencesTx(tx, stale.ID); err != nil {
+					return err
 				}
-				if len(clonedDepts) > 0 {
-					if err := tx.Create(&clonedDepts).Error; err != nil {
-						return err
-					}
+				if err := tx.Delete(&models.MapNode{}, stale.ID).Error; err != nil {
+					return err
 				}
+				prunedNodes = append(prunedNodes, stale)
 			}
 		}
 
@@ -1051,21 +1496,26 @@ func SyncBuildingsFromLive(c *gin.Context) {
 	})
 	if txErr != nil {
 		log.Printf("[Versions] Failed to sync buildings from LIVE #%d into DRAFT #%d: %v", liveVersionID, target.ID, txErr)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงข้อมูลตึกใหม่จาก LIVE ได้"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถซิงค์ข้อมูลอาคารจาก LIVE ได้"})
 		return
 	}
 
+	// Strictly unlink only linked_node_id in 3D JSON AFTER transaction commit (never deleting 3D blocks)
+	for _, pruned := range prunedNodes {
+		unlinkNodeFromMap3DVersion(pruned.VersionID, pruned.ID)
+	}
+
 	syncedCount := len(syncedBuildings)
-	if syncedCount > 0 {
+	prunedCount := len(prunedNodes)
+	if syncedCount > 0 || updatedCount > 0 || prunedCount > 0 {
 		InvalidateRouteGraphCache(target.ID)
 	}
-	message := "ข้อมูลอาคารในฉบับร่างนี้ครบตรงกับ LIVE แล้ว"
-	if syncedCount > 0 {
-		message = fmt.Sprintf("ดึงตึกใหม่จาก LIVE เข้าสู่ฉบับร่างแล้ว %d อาคาร", syncedCount)
-	}
+	message := buildDraftSyncMessage(syncedCount, updatedCount, prunedCount)
 
 	c.JSON(http.StatusOK, gin.H{
 		"synced_count":     syncedCount,
+		"updated_count":    updatedCount,
+		"pruned_count":     prunedCount,
 		"synced_buildings": syncedBuildings,
 		"version":          buildVersionSummary(target),
 		"message":          message,
@@ -1073,8 +1523,7 @@ func SyncBuildingsFromLive(c *gin.Context) {
 }
 
 // syncNewLiveBuildingToDrafts mirrors a newly created building from the active LIVE version
-// into all existing non-live DRAFT versions that do not yet contain a building with the same
-// normalized name. Edits and deletes are never propagated so draft version isolation stays intact.
+// into all existing non-live DRAFT versions that do not yet contain a matching building.
 func syncNewLiveBuildingToDrafts(db *gorm.DB, created models.MapNode) error {
 	if db == nil || !created.IsBuilding {
 		return nil
@@ -1094,22 +1543,21 @@ func syncNewLiveBuildingToDrafts(db *gorm.DB, created models.MapNode) error {
 		return nil
 	}
 
-	imgJSON := string(created.ImageURLs)
-	if strings.TrimSpace(imgJSON) == "" || strings.TrimSpace(imgJSON) == "null" {
-		imgJSON = "[]"
-	}
+	imgJSON := normalizeNodeImageURLsJSON(created.ImageURLs)
 
 	return db.Transaction(func(tx *gorm.DB) error {
 		for _, draft := range draftVersions {
 			var draftBuildings []models.MapNode
-			if err := tx.Select("id, name, name_en").
+			if err := tx.Select("id, name, name_en, source_node_id, lat, lng").
 				Where("version_id = ? AND is_building = ?", draft.ID, true).
+				Order("id ASC").
 				Find(&draftBuildings).Error; err != nil {
 				return err
 			}
 			exists := false
 			for _, b := range draftBuildings {
-				if normalizeBuildingMatchKey(b.Name, b.NameEn) == targetKey {
+				if (b.SourceNodeID != nil && *b.SourceNodeID == created.ID) ||
+					normalizeBuildingMatchKey(b.Name, b.NameEn) == targetKey {
 					exists = true
 					break
 				}
@@ -1120,14 +1568,13 @@ func syncNewLiveBuildingToDrafts(db *gorm.DB, created models.MapNode) error {
 
 			if err := tx.Exec(`
 				INSERT INTO map_nodes (version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, source_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-				VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+				VALUES (?, ?, ?, ?, ?, 'building', ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 			`,
 				draft.ID,
 				created.Name,
 				created.NameEn,
 				true,
 				created.IsActive,
-				created.NodeType,
 				created.Floor,
 				created.ID,
 				created.BadgeLabel,
@@ -1149,6 +1596,115 @@ func syncNewLiveBuildingToDrafts(db *gorm.DB, created models.MapNode) error {
 		}
 		return nil
 	})
+}
+
+// syncUpdatedLiveBuildingToDrafts mirrors building directory metadata and is_active updates
+// from the active LIVE version into existing non-live DRAFT versions (strictly 1-to-1 per DRAFT),
+// preserving each DRAFT's building coordinates (lat/lng/geom) and 3D model geometry.
+func syncUpdatedLiveBuildingToDrafts(db *gorm.DB, before, updated models.MapNode) (int, error) {
+	if db == nil || !updated.IsBuilding {
+		return 0, nil
+	}
+
+	var draftVersions []models.MapVersion
+	if err := db.Where("is_live = ? AND id <> ?", false, updated.VersionID).
+		Order("id ASC").
+		Find(&draftVersions).Error; err != nil {
+		return 0, err
+	}
+	if len(draftVersions) == 0 {
+		return 0, nil
+	}
+
+	updatedCount := 0
+	txErr := db.Transaction(func(tx *gorm.DB) error {
+		lineageMap, err := loadAllNodeLineageTx(tx)
+		if err != nil {
+			return err
+		}
+		for _, draft := range draftVersions {
+			var draftBuildings []models.MapNode
+			if err := tx.Where("version_id = ? AND is_building = ?", draft.ID, true).
+				Order("id ASC").
+				Find(&draftBuildings).Error; err != nil {
+				return err
+			}
+			target, ok := matchSingleDraftBuildingForLiveNode(updated, &before, draftBuildings, lineageMap)
+			if !ok {
+				continue
+			}
+			if !buildingMetadataDiffers(updated, target) {
+				continue
+			}
+			if err := applyLiveMetadataToDraftBuildingTx(tx, updated, target); err != nil {
+				return err
+			}
+			updatedCount++
+		}
+		return nil
+	})
+	return updatedCount, txErr
+}
+
+// syncDeletedLiveBuildingToDrafts mirrors a LIVE building deletion into existing non-live DRAFT versions
+// strictly 1-to-1 per DRAFT (prioritizing source_node_id lineage, falling back to at most 1 closest same-name row).
+// After the transaction commits, it unlinks only linked_node_id in each DRAFT's 3D JSON without deleting 3D geometry.
+func syncDeletedLiveBuildingToDrafts(db *gorm.DB, deleted models.MapNode) ([]models.MapNode, error) {
+	if db == nil || !deleted.IsBuilding {
+		return nil, nil
+	}
+
+	var draftVersions []models.MapVersion
+	if err := db.Where("is_live = ? AND id <> ?", false, deleted.VersionID).
+		Order("id ASC").
+		Find(&draftVersions).Error; err != nil {
+		return nil, err
+	}
+	if len(draftVersions) == 0 {
+		return nil, nil
+	}
+
+	deletedDraftNodes := make([]models.MapNode, 0, len(draftVersions))
+	txErr := db.Transaction(func(tx *gorm.DB) error {
+		lineageMap, err := loadAllNodeLineageTx(tx)
+		if err != nil {
+			return err
+		}
+		// Include the already-deleted LIVE node's own parent link so multi-hop lineage stays intact.
+		if deleted.ID > 0 && deleted.SourceNodeID != nil && *deleted.SourceNodeID > 0 {
+			lineageMap[deleted.ID] = *deleted.SourceNodeID
+		}
+
+		for _, draft := range draftVersions {
+			var draftBuildings []models.MapNode
+			if err := tx.Where("version_id = ? AND is_building = ?", draft.ID, true).
+				Order("id ASC").
+				Find(&draftBuildings).Error; err != nil {
+				return err
+			}
+			target, ok := matchSingleDraftBuildingForLiveNode(deleted, nil, draftBuildings, lineageMap)
+			if !ok {
+				continue
+			}
+			if err := cleanupNodeReferencesTx(tx, target.ID); err != nil {
+				return err
+			}
+			if err := tx.Delete(&models.MapNode{}, target.ID).Error; err != nil {
+				return err
+			}
+			deletedDraftNodes = append(deletedDraftNodes, target)
+		}
+		return nil
+	})
+	if txErr != nil {
+		return nil, txErr
+	}
+
+	// Strictly unlink only linked_node_id in 3D JSON AFTER DB commit (never deleting 3D blocks)
+	for _, node := range deletedDraftNodes {
+		unlinkNodeFromMap3DVersion(node.VersionID, node.ID)
+	}
+	return deletedDraftNodes, nil
 }
 
 func versionNodeDistanceM(lat1, lng1, lat2, lng2 float64) float64 {

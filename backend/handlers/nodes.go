@@ -41,11 +41,11 @@ type nodeRequest struct {
 }
 
 func normalizeNodeType(raw string, isBuilding bool) (string, error) {
+	if isBuilding {
+		return "building", nil
+	}
 	nodeType := strings.TrimSpace(raw)
 	if nodeType == "" {
-		if isBuilding {
-			return "building", nil
-		}
 		return "junction", nil
 	}
 	switch nodeType {
@@ -658,7 +658,21 @@ func UpdateNode(c *gin.Context) {
 		return
 	}
 
-	InvalidateRouteGraphCache(updated.VersionID)
+	mirroredToDrafts := false
+	if updated.IsBuilding {
+		if isLive, liveErr := isMapVersionLive(updated.VersionID); liveErr == nil && isLive {
+			if updatedDrafts, mirrorErr := syncUpdatedLiveBuildingToDrafts(config.DB, before, updated); mirrorErr != nil {
+				fmt.Printf("[Nodes] Warning: failed to mirror updated LIVE building #%d to drafts: %v\n", updated.ID, mirrorErr)
+			} else if updatedDrafts > 0 {
+				mirroredToDrafts = true
+			}
+		}
+	}
+	if mirroredToDrafts {
+		InvalidateAllRouteGraphCache()
+	} else {
+		InvalidateRouteGraphCache(updated.VersionID)
+	}
 
 	// Clean up any replaced/removed building images no longer referenced anywhere in DB
 	var removedImageCandidates []string
@@ -777,6 +791,14 @@ func ToggleNodeActive(c *gin.Context) {
 		return
 	}
 
+	// Allow toggling buildings active/inactive directly from Admin Directory on LIVE;
+	// keep walkway/routing graph nodes protected by Draft mode (matching CreateNode & DeleteNode).
+	if !before.IsBuilding {
+		if rejectIfVersionLive(c, before.VersionID) {
+			return
+		}
+	}
+
 	var updated models.MapNode
 	affectedArrivalIDs := make([]uint, 0)
 
@@ -815,7 +837,21 @@ func ToggleNodeActive(c *gin.Context) {
 		return
 	}
 
-	InvalidateRouteGraphCache(updated.VersionID)
+	mirroredActiveToDrafts := false
+	if updated.IsBuilding {
+		if isLive, liveErr := isMapVersionLive(updated.VersionID); liveErr == nil && isLive {
+			if updatedDrafts, mirrorErr := syncUpdatedLiveBuildingToDrafts(config.DB, before, updated); mirrorErr != nil {
+				fmt.Printf("[Nodes] Warning: failed to mirror active toggle for LIVE building #%d to drafts: %v\n", updated.ID, mirrorErr)
+			} else if updatedDrafts > 0 {
+				mirroredActiveToDrafts = true
+			}
+		}
+	}
+	if mirroredActiveToDrafts {
+		InvalidateAllRouteGraphCache()
+	} else {
+		InvalidateRouteGraphCache(updated.VersionID)
+	}
 
 	nodeLabel := strings.TrimSpace(updated.Name)
 	if nodeLabel == "" {
@@ -971,7 +1007,21 @@ func DeleteNode(c *gin.Context) {
 		return
 	}
 
-	InvalidateRouteGraphCache(before.VersionID)
+	mirroredDeleteToDrafts := false
+	if before.IsBuilding {
+		if isLive, liveErr := isMapVersionLive(before.VersionID); liveErr == nil && isLive {
+			if deletedDrafts, mirrorErr := syncDeletedLiveBuildingToDrafts(config.DB, before); mirrorErr != nil {
+				fmt.Printf("[Nodes] Warning: failed to mirror deleted LIVE building #%d to drafts: %v\n", before.ID, mirrorErr)
+			} else if len(deletedDrafts) > 0 {
+				mirroredDeleteToDrafts = true
+			}
+		}
+	}
+	if mirroredDeleteToDrafts {
+		InvalidateAllRouteGraphCache()
+	} else {
+		InvalidateRouteGraphCache(before.VersionID)
+	}
 	cleanupNodePostDelete(before)
 
 	title := before.Name
