@@ -54,6 +54,13 @@ import type {
   AdminEditorMode,
   DraftPathPoint,
 } from "@/components/maps/AdminMapEditor";
+import {
+  getObstacleXRayPaintConfig,
+  getRouteOnlyEdgeHitRadiusPx,
+  getSelectClickTargetPolicy,
+  getSelectHoverQueryLayers,
+  isRouteNodeInteractive,
+} from "@/utils/adminMapHitTest";
 
 export type PlacementGhostTool = "block3d" | CustomMapElementKind;
 
@@ -84,6 +91,7 @@ interface Admin3DMapEditorProps {
   mapViewMode: MapViewMode;
   onChangeMapViewMode: (mode: MapViewMode) => void;
   mode: AdminEditorMode;
+  routeOnlyMode?: boolean;
   nodes: MapNode[];
   edges: MapEdge[];
   surveys: SurveyTrack[];
@@ -480,6 +488,7 @@ export default function Admin3DMapEditor({
   mapViewMode,
   onChangeMapViewMode,
   mode,
+  routeOnlyMode = false,
   nodes,
   edges,
   surveys,
@@ -667,6 +676,9 @@ export default function Admin3DMapEditor({
   }, []);
 
   const modeRef = useRef(mode);
+  const routeOnlyModeRef = useRef(routeOnlyMode);
+  const showSatelliteUnderlayRef = useRef(showSatelliteUnderlay);
+  const buildingOpacityRef = useRef(buildingOpacity);
   const onMapClickRef = useRef(onMapClick);
   const onNodeClickRef = useRef(onNodeClick);
   const onEdgeClickRef = useRef(onEdgeClick);
@@ -687,6 +699,9 @@ export default function Admin3DMapEditor({
 
   // Sync placement- & interaction-critical refs immediately so MapLibre mousemove/click/drag never see stale state after save
   modeRef.current = mode;
+  routeOnlyModeRef.current = routeOnlyMode;
+  showSatelliteUnderlayRef.current = showSatelliteUnderlay;
+  buildingOpacityRef.current = buildingOpacity;
   onMapClickRef.current = onMapClick;
   onSplitEdgeClickRef.current = onSplitEdgeClick;
   onPlaceNodeEmptyClickRef.current = onPlaceNodeEmptyClick;
@@ -1640,12 +1655,86 @@ export default function Admin3DMapEditor({
       );
     };
 
+    const applyDynamicPaintProperties = () => {
+      const paint = getObstacleXRayPaintConfig(routeOnlyModeRef.current, {
+        showSatelliteUnderlay: showSatelliteUnderlayRef.current,
+        mode: modeRef.current,
+        buildingOpacity: buildingOpacityRef.current,
+      });
+
+      const setPaintSafe = (
+        layerId: string,
+        prop: Parameters<maplibregl.Map["setPaintProperty"]>[1],
+        value: unknown
+      ) => {
+        if (map.getLayer(layerId)) {
+          map.setPaintProperty(
+            layerId,
+            prop,
+            value as Parameters<maplibregl.Map["setPaintProperty"]>[2]
+          );
+        }
+      };
+
+      setPaintSafe("satellite-underlay", "raster-opacity", paint.satelliteUnderlayOpacity);
+      setPaintSafe("campus-ground", "fill-opacity", paint.campusGroundOpacity);
+      setPaintSafe("greens-fill", "fill-opacity", paint.greensFillOpacity);
+      setPaintSafe("greens-outline", "line-opacity", paint.greensOutlineOpacity);
+      setPaintSafe("water-fill", "fill-opacity", paint.waterFillOpacity);
+      setPaintSafe("water-outline", "line-opacity", paint.waterOutlineOpacity);
+      setPaintSafe("parking-fill", "fill-opacity", paint.parkingFillOpacity);
+      setPaintSafe("parking-outline", "line-opacity", paint.parkingOutlineOpacity);
+      setPaintSafe("walkways-fill", "fill-opacity", paint.walkwaysFillOpacity);
+      setPaintSafe("covered-walkway-guide", "line-opacity", paint.coveredWalkwayGuideOpacity);
+      setPaintSafe("roads-internal", "line-opacity", paint.roadsInternalOpacity);
+      setPaintSafe("buildings-outline", "line-opacity", paint.buildingsOutlineOpacity);
+
+      setPaintSafe("buildings-3d-solid", "fill-extrusion-opacity", paint.buildingsSolidOpacity);
+      setPaintSafe("buildings-3d-solid", "fill-extrusion-height", paint.buildingsHeight);
+      setPaintSafe("buildings-3d-solid", "fill-extrusion-base", paint.buildingsBase);
+
+      for (const bucket of BUILDING_OPACITY_BUCKETS) {
+        const layerId = `buildings-3d-op-${bucket}`;
+        setPaintSafe(layerId, "fill-extrusion-opacity", paint.buildingsBucketOpacity(bucket));
+        setPaintSafe(layerId, "fill-extrusion-height", paint.buildingsHeight);
+        setPaintSafe(layerId, "fill-extrusion-base", paint.buildingsBase);
+      }
+
+      setPaintSafe(
+        "buildings-3d-translucent",
+        "fill-extrusion-opacity",
+        paint.buildingsTranslucentOpacity
+      );
+      setPaintSafe("buildings-3d-translucent", "fill-extrusion-height", paint.buildingsHeight);
+      setPaintSafe("buildings-3d-translucent", "fill-extrusion-base", paint.buildingsBase);
+
+      setPaintSafe("walkways-3d", "fill-extrusion-opacity", paint.walkways3DOpacity);
+      setPaintSafe("walkways-3d", "fill-extrusion-height", paint.walkways3DHeight);
+      setPaintSafe("walkways-3d", "fill-extrusion-base", paint.walkways3DBase);
+
+      setPaintSafe("trees-3d", "fill-extrusion-opacity", paint.trees3DOpacity);
+      setPaintSafe("trees-3d", "fill-extrusion-height", paint.trees3DHeight);
+      setPaintSafe("trees-3d", "fill-extrusion-base", paint.trees3DBase);
+
+      setPaintSafe("admin-edges-active", "line-width", paint.edgeActiveWidth);
+      setPaintSafe("admin-edges-active", "line-opacity", paint.edgeActiveOpacity);
+      setPaintSafe("admin-edges-inactive", "line-width", paint.edgeInactiveWidth);
+      setPaintSafe("admin-edges-inactive", "line-opacity", paint.edgeInactiveOpacity);
+      setPaintSafe("admin-edges-auto-closed", "line-width", paint.edgeAutoClosedWidth);
+      setPaintSafe("admin-edges-auto-closed", "line-opacity", paint.edgeAutoClosedOpacity);
+      setPaintSafe("admin-edges-hitbox", "line-width", paint.edgeHitboxWidth);
+    };
+
     syncZoomScaleVars();
     map.on("zoom", syncZoomScaleVars);
-    map.on("style.load", syncZoomScaleVars);
+    map.on("style.load", () => {
+      syncZoomScaleVars();
+      applyDynamicPaintProperties();
+    });
 
     map.on("load", () => {
       syncZoomScaleVars();
+      applyDynamicPaintProperties();
       setMapReady(true);
       const c = map.getCenter();
       onMapCenterChangeRef.current?.(c.lat, c.lng);
@@ -1663,6 +1752,8 @@ export default function Admin3DMapEditor({
       setBearingDeg(b);
     });
 
+    let handledEdgeClickOriginalEvent: Event | null = null;
+
     map.on("mouseenter", "admin-edges-hitbox", () => {
       if (modeRef.current === "toggle_edge" || modeRef.current === "delete") {
         map.getCanvas().style.cursor = "pointer";
@@ -1670,6 +1761,7 @@ export default function Admin3DMapEditor({
     });
 
     map.on("mouseenter", "covered-walkway-hitbox", () => {
+      if (routeOnlyModeRef.current) return;
       if (
         !isDrawingWalkwayRef.current &&
         !isPlacingBlock3DRef.current &&
@@ -1682,6 +1774,7 @@ export default function Admin3DMapEditor({
     });
 
     map.on("mouseleave", "covered-walkway-hitbox", () => {
+      if (routeOnlyModeRef.current) return;
       if (isDrawingWalkwayRef.current || modeRef.current === "add_node" || modeRef.current === "draw_path") {
         map.getCanvas().style.cursor = "crosshair";
       } else {
@@ -1691,6 +1784,7 @@ export default function Admin3DMapEditor({
 
     map.on("click", "covered-walkway-hitbox", (e) => {
       if (
+        routeOnlyModeRef.current ||
         modeRef.current === "select" ||
         isDrawingWalkwayRef.current ||
         isPlacingBlock3DRef.current ||
@@ -1734,6 +1828,7 @@ export default function Admin3DMapEditor({
       const edgeId = Number(feat?.properties?.id);
       const edge = edgesByIdRef.current.get(edgeId);
       if (edge) {
+        handledEdgeClickOriginalEvent = e.originalEvent;
         onEdgeClickRef.current(edge);
       }
     });
@@ -1742,6 +1837,7 @@ export default function Admin3DMapEditor({
     // (Clicks are handled centrally in map.on("click") via queryRenderedFeatures so overlapping opacity layers never double-fire)
     for (const bLayer of ADMIN_ALL_BUILDING_LAYER_IDS) {
       map.on("mouseenter", bLayer, () => {
+        if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
             ? "crosshair"
@@ -1749,6 +1845,7 @@ export default function Admin3DMapEditor({
         }
       });
       map.on("mouseleave", bLayer, () => {
+        if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
             ? "crosshair"
@@ -1759,6 +1856,7 @@ export default function Admin3DMapEditor({
 
     for (const layerId of Object.keys(EDITABLE_MAP_ELEMENT_LAYERS)) {
       map.on("mouseenter", layerId, () => {
+        if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
             ? "crosshair"
@@ -1766,6 +1864,7 @@ export default function Admin3DMapEditor({
         }
       });
       map.on("mouseleave", layerId, () => {
+        if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
             ? "crosshair"
@@ -1869,7 +1968,10 @@ export default function Admin3DMapEditor({
         | undefined;
       if (!hoverSrc) return;
 
-      const hit = findNearestEdgeAtScreenPoint(pendingSplitScreenPt, 14);
+      const hit = findNearestEdgeAtScreenPoint(
+        pendingSplitScreenPt,
+        getRouteOnlyEdgeHitRadiusPx(routeOnlyModeRef.current)
+      );
       if (!hit) {
         hoverSrc.setData(EMPTY_FC);
         map.getCanvas().style.cursor = "crosshair";
@@ -1959,20 +2061,38 @@ export default function Admin3DMapEditor({
         const now = performance.now();
         if (now - lastSelectHoverAt >= 60) {
           lastSelectHoverAt = now;
+          const hoverLayers = getSelectHoverQueryLayers(
+            routeOnlyModeRef.current,
+            ADMIN_ALL_BUILDING_LAYER_IDS
+          );
           const anyHit = map.queryRenderedFeatures(e.point, {
-            layers: [
-              "trees-3d",
-              "admin-entrances-labels",
-              "covered-walkway-hitbox",
-              "admin-edges-hitbox",
-              ...ADMIN_ALL_BUILDING_LAYER_IDS,
-              "walkways-3d",
-              "parking-fill",
-              "greens-fill",
-              "water-fill",
-            ],
+            layers: hoverLayers,
           });
-          map.getCanvas().style.cursor = anyHit.length > 0 ? "pointer" : "";
+          const hasRouteOnlyEdgeFallback =
+            routeOnlyModeRef.current &&
+            anyHit.length === 0 &&
+            findNearestEdgeAtScreenPoint(
+              { x: e.point.x, y: e.point.y },
+              getRouteOnlyEdgeHitRadiusPx(true)
+            ) !== null;
+          map.getCanvas().style.cursor =
+            anyHit.length > 0 || hasRouteOnlyEdgeFallback ? "pointer" : "";
+        }
+        return;
+      }
+
+      if (
+        routeOnlyModeRef.current &&
+        (modeRef.current === "delete" || modeRef.current === "toggle_edge")
+      ) {
+        const now = performance.now();
+        if (now - lastSelectHoverAt >= 60) {
+          lastSelectHoverAt = now;
+          const nearEdge = findNearestEdgeAtScreenPoint(
+            { x: e.point.x, y: e.point.y },
+            getRouteOnlyEdgeHitRadiusPx(true)
+          );
+          map.getCanvas().style.cursor = nearEdge ? "pointer" : "";
         }
         return;
       }
@@ -1989,8 +2109,9 @@ export default function Admin3DMapEditor({
     };
     canvasEl.addEventListener("mouseleave", handleCanvasMouseLeave);
 
-    // Right-click cancels Placement Mode immediately
+    // Right-click cancels Placement Mode immediately (ignored in Route-Only mode)
     map.on("contextmenu", (e) => {
+      if (routeOnlyModeRef.current) return;
       if (
         (modeRef.current === "customize_3d" || modeRef.current === "select") &&
         isPlacingBlock3DRef.current
@@ -2030,7 +2151,7 @@ export default function Admin3DMapEditor({
       if (modeRef.current === "place_node" && !readOnlyRef.current) {
         const edgeHit = findNearestEdgeAtScreenPoint(
           { x: e.point.x, y: e.point.y },
-          14
+          getRouteOnlyEdgeHitRadiusPx(routeOnlyModeRef.current)
         );
         if (edgeHit) {
           clearSplitEdgeHover();
@@ -2049,10 +2170,48 @@ export default function Admin3DMapEditor({
         return;
       }
 
+      // === ROUTE-ONLY BOOSTED HIT-RADIUS FALLBACK FOR DELETE / TOGGLE_EDGE ===
+      if (
+        routeOnlyModeRef.current &&
+        (modeRef.current === "delete" || modeRef.current === "toggle_edge")
+      ) {
+        if (e.originalEvent === handledEdgeClickOriginalEvent) return;
+        const nearEdge = findNearestEdgeAtScreenPoint(
+          { x: e.point.x, y: e.point.y },
+          getRouteOnlyEdgeHitRadiusPx(true)
+        );
+        if (nearEdge) {
+          onEdgeClickRef.current(nearEdge.edge);
+        }
+        return;
+      }
+
       // === UNIVERSAL SELECT / EDIT MODE (Strict 6-Level Hit-Testing Priority) ===
       // (Priority 1: Vertex/Transform Handles & Priority 2: Map Nodes are HTML Markers above canvas)
       if (modeRef.current === "select") {
         if (performance.now() < suppressEmptyClickUntilRef.current) return;
+        const clickPolicy = getSelectClickTargetPolicy(routeOnlyModeRef.current);
+        if (!clickPolicy.allow3DBuildings) {
+          const edgeHits = map.queryRenderedFeatures(e.point, {
+            layers: ["admin-edges-hitbox"],
+          });
+          if (edgeHits.length > 0) {
+            const edgeId = Number(edgeHits[0].properties?.id);
+            const edge = edgesByIdRef.current.get(edgeId);
+            if (edge) {
+              onEdgeClickRef.current(edge);
+              return;
+            }
+          }
+          const nearEdge = findNearestEdgeAtScreenPoint(
+            { x: e.point.x, y: e.point.y },
+            getRouteOnlyEdgeHitRadiusPx(true)
+          );
+          if (nearEdge) {
+            onEdgeClickRef.current(nearEdge.edge);
+          }
+          return;
+        }
         const extractElementFromFeature = (
           feat: maplibregl.MapGeoJSONFeature,
           kind: CustomMapElement["kind"]
@@ -2267,8 +2426,9 @@ export default function Admin3DMapEditor({
         return;
       }
 
-      // If user clicked an orange walkway hitbox in non-select mode, let the hitbox handler own it
+      // If user clicked an orange walkway hitbox in non-select mode, let the hitbox handler own it (unless Route-Only Mode is active)
       if (
+        !routeOnlyModeRef.current &&
         !isPlacingBlock3DRef.current &&
         modeRef.current !== "connect_edge" &&
         modeRef.current !== "delete" &&
@@ -2391,6 +2551,9 @@ export default function Admin3DMapEditor({
     // Double-click grouped 3D block -> enter Child Drill-Down; double-click area element -> Polygon Vertex Edit
     map.on("dblclick", (e) => {
       if (readOnlyRef.current) return;
+      if (!getSelectClickTargetPolicy(routeOnlyModeRef.current).allowDoubleClick3D) {
+        return;
+      }
       const m = modeRef.current;
       if (m !== "select" && m !== "customize_3d") return;
       if (isDrawingWalkwayRef.current || isPlacingBlock3DRef.current) return;
@@ -2453,52 +2616,79 @@ export default function Admin3DMapEditor({
     };
   }, [dataset]);
 
-  // Sync Satellite Underlay & Live 3D Building Opacity (works in Select & 3D Studio modes)
+  // Sync Satellite Underlay, Live 3D Building Opacity & View-Only Route-Only X-Ray Paint
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
 
-    const satOn = showSatelliteUnderlay;
-    if (map.getLayer("satellite-underlay")) {
-      map.setPaintProperty("satellite-underlay", "raster-opacity", satOn ? 1 : 0);
-    }
-    if (map.getLayer("campus-ground")) {
-      map.setPaintProperty("campus-ground", "fill-opacity", satOn ? 0 : 1);
-    }
-    if (map.getLayer("greens-fill")) {
-      map.setPaintProperty("greens-fill", "fill-opacity", satOn ? 0.42 : 0.8);
-    }
-    if (map.getLayer("water-fill")) {
-      map.setPaintProperty("water-fill", "fill-opacity", satOn ? 0.52 : 0.92);
-    }
-    if (map.getLayer("parking-fill")) {
-      map.setPaintProperty("parking-fill", "fill-opacity", satOn ? 0.48 : 0.9);
-    }
-    if (map.getLayer("roads-internal")) {
-      map.setPaintProperty("roads-internal", "line-opacity", satOn ? 0.25 : 1);
-    }
-    const targetOpacity =
-      mode === "customize_3d" || mode === "select"
-        ? Math.max(0.2, Math.min(1, buildingOpacity))
-        : 0.92;
-    if (map.getLayer("buildings-3d-solid")) {
-      map.setPaintProperty(
-        "buildings-3d-solid",
-        "fill-extrusion-opacity",
-        targetOpacity
-      );
-    }
-    for (const bucket of BUILDING_OPACITY_BUCKETS) {
-      const layerId = `buildings-3d-op-${bucket}`;
+    const paint = getObstacleXRayPaintConfig(routeOnlyMode, {
+      showSatelliteUnderlay,
+      mode,
+      buildingOpacity,
+    });
+
+    const setPaintSafe = (
+      layerId: string,
+      prop: Parameters<maplibregl.Map["setPaintProperty"]>[1],
+      value: unknown
+    ) => {
       if (map.getLayer(layerId)) {
         map.setPaintProperty(
           layerId,
-          "fill-extrusion-opacity",
-          Math.min(bucket / 10, targetOpacity)
+          prop,
+          value as Parameters<maplibregl.Map["setPaintProperty"]>[2]
         );
       }
+    };
+
+    setPaintSafe("satellite-underlay", "raster-opacity", paint.satelliteUnderlayOpacity);
+    setPaintSafe("campus-ground", "fill-opacity", paint.campusGroundOpacity);
+    setPaintSafe("greens-fill", "fill-opacity", paint.greensFillOpacity);
+    setPaintSafe("greens-outline", "line-opacity", paint.greensOutlineOpacity);
+    setPaintSafe("water-fill", "fill-opacity", paint.waterFillOpacity);
+    setPaintSafe("water-outline", "line-opacity", paint.waterOutlineOpacity);
+    setPaintSafe("parking-fill", "fill-opacity", paint.parkingFillOpacity);
+    setPaintSafe("parking-outline", "line-opacity", paint.parkingOutlineOpacity);
+    setPaintSafe("walkways-fill", "fill-opacity", paint.walkwaysFillOpacity);
+    setPaintSafe("covered-walkway-guide", "line-opacity", paint.coveredWalkwayGuideOpacity);
+    setPaintSafe("roads-internal", "line-opacity", paint.roadsInternalOpacity);
+    setPaintSafe("buildings-outline", "line-opacity", paint.buildingsOutlineOpacity);
+
+    setPaintSafe("buildings-3d-solid", "fill-extrusion-opacity", paint.buildingsSolidOpacity);
+    setPaintSafe("buildings-3d-solid", "fill-extrusion-height", paint.buildingsHeight);
+    setPaintSafe("buildings-3d-solid", "fill-extrusion-base", paint.buildingsBase);
+
+    for (const bucket of BUILDING_OPACITY_BUCKETS) {
+      const layerId = `buildings-3d-op-${bucket}`;
+      setPaintSafe(layerId, "fill-extrusion-opacity", paint.buildingsBucketOpacity(bucket));
+      setPaintSafe(layerId, "fill-extrusion-height", paint.buildingsHeight);
+      setPaintSafe(layerId, "fill-extrusion-base", paint.buildingsBase);
     }
-  }, [mode, showSatelliteUnderlay, buildingOpacity, mapReady]);
+
+    setPaintSafe(
+      "buildings-3d-translucent",
+      "fill-extrusion-opacity",
+      paint.buildingsTranslucentOpacity
+    );
+    setPaintSafe("buildings-3d-translucent", "fill-extrusion-height", paint.buildingsHeight);
+    setPaintSafe("buildings-3d-translucent", "fill-extrusion-base", paint.buildingsBase);
+
+    setPaintSafe("walkways-3d", "fill-extrusion-opacity", paint.walkways3DOpacity);
+    setPaintSafe("walkways-3d", "fill-extrusion-height", paint.walkways3DHeight);
+    setPaintSafe("walkways-3d", "fill-extrusion-base", paint.walkways3DBase);
+
+    setPaintSafe("trees-3d", "fill-extrusion-opacity", paint.trees3DOpacity);
+    setPaintSafe("trees-3d", "fill-extrusion-height", paint.trees3DHeight);
+    setPaintSafe("trees-3d", "fill-extrusion-base", paint.trees3DBase);
+
+    setPaintSafe("admin-edges-active", "line-width", paint.edgeActiveWidth);
+    setPaintSafe("admin-edges-active", "line-opacity", paint.edgeActiveOpacity);
+    setPaintSafe("admin-edges-inactive", "line-width", paint.edgeInactiveWidth);
+    setPaintSafe("admin-edges-inactive", "line-opacity", paint.edgeInactiveOpacity);
+    setPaintSafe("admin-edges-auto-closed", "line-width", paint.edgeAutoClosedWidth);
+    setPaintSafe("admin-edges-auto-closed", "line-opacity", paint.edgeAutoClosedOpacity);
+    setPaintSafe("admin-edges-hitbox", "line-width", paint.edgeHitboxWidth);
+  }, [mode, showSatelliteUnderlay, buildingOpacity, routeOnlyMode, mapReady]);
 
   // Desktop 360° Orbit Mode (Left-click drag when orbitMode is ON, or Middle-click / Shift+Left drag anytime) + Q/E keys
   useEffect(() => {
@@ -2778,8 +2968,11 @@ export default function Admin3DMapEditor({
     selectedGroupId && !editingGroupChildId
   );
   const isMultiSelecting = (multiSelectedIds?.size ?? 0) >= 2;
+  const allow3DHandlesAndMarquee =
+    getSelectClickTargetPolicy(routeOnlyMode).allow3DHandlesAndMarquee;
   const selectedIdForHandles =
     !readOnly &&
+      allow3DHandlesAndMarquee &&
       (mode === "customize_3d" || mode === "select") &&
       !isPlacingBlock3D &&
       !editVertices3D &&
@@ -3452,6 +3645,7 @@ export default function Admin3DMapEditor({
 
     if (
       readOnly ||
+      !allow3DHandlesAndMarquee ||
       !map ||
       !mapReady ||
       (mode !== "customize_3d" && mode !== "select") ||
@@ -3733,12 +3927,13 @@ export default function Admin3DMapEditor({
       for (const m of vertexMarkersRef.current) m.remove();
       vertexMarkersRef.current = [];
     };
-  }, [mapReady, mode, editVertices3D, activeVertexRing, readOnly]);
+  }, [mapReady, mode, editVertices3D, activeVertexRing, readOnly, allow3DHandlesAndMarquee]);
 
   // Free Transform Box Handles (4 Corners + 4 Edges + Rotate + Move) for Selected Campus Element
   // Zero-lag: pointermove updates MapLibre GeoJSON & handle markers purely via requestAnimationFrame; commits ONCE on pointerup.
   const selectedElementId =
     !readOnly &&
+      allow3DHandlesAndMarquee &&
       (mode === "customize_3d" || mode === "select") &&
       !editVertices3D &&
       !isUnifiedGroupSelected &&
@@ -4368,6 +4563,11 @@ export default function Admin3DMapEditor({
 
     if (!map || !mapReady) return;
 
+    if (!allow3DHandlesAndMarquee) {
+      guideSrc?.setData(EMPTY_FC);
+      return;
+    }
+
     // Case A: Multi-select bounding box guide (when >= 2 items selected, before grouping)
     if (
       isMultiSelecting &&
@@ -4918,6 +5118,7 @@ export default function Admin3DMapEditor({
     readOnly,
     isPlacingBlock3D,
     editVertices3D,
+    allow3DHandlesAndMarquee,
     mapReady,
   ]);
 
@@ -5053,6 +5254,7 @@ export default function Admin3DMapEditor({
     placingArrivalBuilding,
     isPlacingBlock3D,
     editVertices3D,
+    allow3DHandlesAndMarquee,
     mapReady,
   ]);
 
@@ -5188,7 +5390,14 @@ export default function Admin3DMapEditor({
     for (const m of walkwayVertexMarkersRef.current) m.remove();
     walkwayVertexMarkersRef.current = [];
 
-    if (readOnly || !map || !mapReady || !selectedWalkway || selectedWalkway.coordinates.length < 2) {
+    if (
+      readOnly ||
+      !allow3DHandlesAndMarquee ||
+      !map ||
+      !mapReady ||
+      !selectedWalkway ||
+      selectedWalkway.coordinates.length < 2
+    ) {
       return;
     }
 
@@ -5285,7 +5494,7 @@ export default function Admin3DMapEditor({
       for (const m of walkwayVertexMarkersRef.current) m.remove();
       walkwayVertexMarkersRef.current = [];
     };
-  }, [selectedWalkway, mapReady, readOnly]);
+  }, [selectedWalkway, mapReady, readOnly, allow3DHandlesAndMarquee]);
 
   // Sync Interactive Admin Node Markers (clickable + smooth Drag & Drop in add_node mode!)
   useEffect(() => {
@@ -5332,6 +5541,7 @@ export default function Admin3DMapEditor({
       const isNodeDisabled =
         node.is_active === false ||
         (isArrivalPoint && linkedBuilding?.is_active === false);
+      const isInteractiveNode = isRouteNodeInteractive(node, routeOnlyMode);
       const size = node.is_building
         ? 22
         : isArrivalPoint
@@ -5339,7 +5549,10 @@ export default function Admin3DMapEditor({
           : isIndoorNode
             ? 15
             : 12;
-      const hitSize = Math.max(20, size);
+      const hitSize =
+        routeOnlyMode && isInteractiveNode
+          ? Math.max(24, size + 4)
+          : Math.max(20, size);
       const typeColor: Record<string, string> = {
         building_entrance: "#F97316",
         indoor_walkway: "#7C3AED",
@@ -5370,7 +5583,7 @@ export default function Admin3DMapEditor({
         stairs: "บันได",
       };
       // Green building center dots are strictly locked to their 3D building centroid (no direct pointer dragging)
-      const canDragThisNode = canDragNodes && !node.is_building;
+      const canDragThisNode = canDragNodes && !node.is_building && isInteractiveNode;
       const baseTitle = isArrivalPoint
         ? isNodeDisabled
           ? `ปิดใช้งานชั่วคราว (ตึกปิด): ${linkedBuilding?.name || node.name || `อาคาร #${node.building_node_id ?? node.id}`}`
@@ -5393,6 +5606,16 @@ export default function Admin3DMapEditor({
         }`;
       el.style.width = `${hitSize}px`;
       el.style.height = `${hitSize}px`;
+      if (!isInteractiveNode) {
+        // In Route-Only Mode, keep green building-center pins visible as dimmed landmarks
+        // without intercepting clicks/drags on through-building route nodes/edges underneath.
+        el.style.pointerEvents = "none";
+        el.style.opacity = "0.35";
+        el.tabIndex = -1;
+        el.setAttribute("aria-hidden", "true");
+      } else if (routeOnlyMode) {
+        el.style.zIndex = "35";
+      }
       if (isSelectedSource) {
         el.dataset.selected = "true";
       }
@@ -5404,7 +5627,9 @@ export default function Admin3DMapEditor({
       const dotShadow =
         isArrivalPoint && !isNodeDisabled
           ? "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 0 0 calc(var(--admin-node-ring, 2px) + 2.5px) rgba(249,115,22,0.32),0 2px 6px rgba(15,23,42,0.38)"
-          : "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 2px 6px rgba(15,23,42,0.38)";
+          : routeOnlyMode && isInteractiveNode
+            ? "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 0 0 calc(var(--admin-node-ring, 2px) + 2px) rgba(14,165,233,0.4),0 2px 8px rgba(15,23,42,0.45)"
+            : "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 2px 6px rgba(15,23,42,0.38)";
       el.innerHTML = `
         <span class="admin-node-scale-wrap">
           ${isSelectedSource ? `<span class="admin-node-selected-ring"></span>` : ""}
@@ -5551,16 +5776,18 @@ export default function Admin3DMapEditor({
         });
       }
 
-      el.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        if (draggedRecently) return;
-        onNodeClickRef.current(node);
-      });
+      if (isInteractiveNode) {
+        el.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (draggedRecently) return;
+          onNodeClickRef.current(node);
+        });
+      }
 
       nodeMarkersRef.current.push(marker);
       nodeMarkerByIdRef.current.set(node.id, marker);
     }
-  }, [nodes, nodeById, linkedBuildingNodeIds, selectedSourceNodeId, mode, isDrawingWalkway, isPlacingBlock3D, placingArrivalBuilding, editVertices3D, mapReady, readOnly]);
+  }, [nodes, nodeById, linkedBuildingNodeIds, selectedSourceNodeId, mode, routeOnlyMode, isDrawingWalkway, isPlacingBlock3D, placingArrivalBuilding, editVertices3D, mapReady, readOnly]);
 
   const handleToggleTilt = useCallback(() => {
     const map = mapRef.current;

@@ -146,6 +146,11 @@ import {
 import { calculateDistanceMeters } from "@/lib/hospital";
 import { filterBuildingNodes } from "@/utils/adminHelpers";
 import {
+  getSelectClickTargetPolicy,
+  resolveRouteOnlyNextState,
+  shouldAutoDisableRouteOnlyMode,
+} from "@/utils/adminMapHitTest";
+import {
   DEFAULT_RECENT_COLOR_SLOTS,
   RECENT_COLORS_STORAGE_KEY,
   hydrateRecentColors,
@@ -329,6 +334,9 @@ export default function AdminMapPage() {
   };
 
   const [mode, setMode] = useState<AdminEditorMode>("select");
+  const [routeOnlyMode, setRouteOnlyMode] = useState(false);
+  const routeOnlyModeRef = useRef(routeOnlyMode);
+  routeOnlyModeRef.current = routeOnlyMode;
   const [showSurveys, setShowSurveys] = useState(false);
 
   const [nodes, setNodes] = useState<MapNode[]>([]);
@@ -1587,12 +1595,59 @@ export default function AdminMapPage() {
     setSplitTrackId(null);
   }, []);
 
+  const handleToggleRouteOnlyMode = useCallback(() => {
+    const next = !routeOnlyModeRef.current;
+    if (next) {
+      // Clear 3D selections/handles/placement tools only — preserve active routing sub-tool,
+      // draftPathPoints, and selectedSourceNodeId so pressing R mid-draw never loses work.
+      selected3DRef.current = null;
+      setSelected3D(null);
+      setSelectedElementId(null);
+      setSelectedGroupId(null);
+      setEditingGroupChildId(null);
+      commitMultiSelectedIds(new Set());
+      setSelectedWalkway(null);
+      setEditVertices3D(false);
+      clearAllPlacementTools();
+      setIsDrawingWalkway(false);
+      setDraftWalkwayPoints([]);
+      setPanel3DForcedOpen(false);
+      setMode((currMode) => (currMode === "customize_3d" ? "select" : currMode));
+    }
+    routeOnlyModeRef.current = next;
+    setRouteOnlyMode(next);
+  }, [clearAllPlacementTools, commitMultiSelectedIds]);
+
+  // Safety net: auto-disable Route-Only Mode whenever any 3D building/model/walkway tool activates
+  useEffect(() => {
+    if (
+      routeOnlyMode &&
+      shouldAutoDisableRouteOnlyMode({
+        nextMode: mode,
+        activatingPlaceDBBuilding: isPlacingDBBuilding,
+        activating3DPlacement: clickToPlace3D || placingElementKind !== null,
+        activatingDrawWalkway: isDrawingWalkway,
+      })
+    ) {
+      routeOnlyModeRef.current = false;
+      setRouteOnlyMode(false);
+    }
+  }, [
+    routeOnlyMode,
+    mode,
+    isPlacingDBBuilding,
+    clickToPlace3D,
+    placingElementKind,
+    isDrawingWalkway,
+  ]);
+
   const handleModeChange = (nextMode: AdminEditorMode) => {
     setSelectedSourceNodeId(null);
     setSplitTrackId(null);
     setIsDrawingWalkway(false);
     setDraftWalkwayPoints([]);
     setPlaceNodePopover(null);
+    setRouteOnlyMode((prev) => resolveRouteOnlyNextState(prev, { nextMode }));
     if (nextMode !== "draw_path") {
       setDraftPathPoints([]);
     }
@@ -1637,6 +1692,9 @@ export default function AdminMapPage() {
       }
 
       // Immediately switch to 3D Model mode and clear conflicting graph/path states
+      setRouteOnlyMode((prev) =>
+        resolveRouteOnlyNextState(prev, { activating3DPlacement: true })
+      );
       clearAllGraphTools();
       setMapViewMode("3d");
       setShowSurveys(false);
@@ -1703,6 +1761,9 @@ export default function AdminMapPage() {
       setIsDrawingWalkway(false);
       return;
     }
+    setRouteOnlyMode((prev) =>
+      resolveRouteOnlyNextState(prev, { activatingDrawWalkway: true })
+    );
     clearAllPlacementTools();
     setDraftPathPoints([]);
     setSelectedSourceNodeId(null);
@@ -5101,6 +5162,8 @@ export default function AdminMapPage() {
     lockedIds,
     redoCount: redoStack.length,
     buildingOpacity,
+    routeOnlyMode,
+    handleToggleRouteOnlyMode,
     handleModeChange,
     handleDeselectAll,
     handleDeleteSelected3D,
@@ -5158,6 +5221,8 @@ export default function AdminMapPage() {
     lockedIds,
     redoCount: redoStack.length,
     buildingOpacity,
+    routeOnlyMode,
+    handleToggleRouteOnlyMode,
     handleModeChange,
     handleDeselectAll,
     handleDeleteSelected3D,
@@ -5387,6 +5452,11 @@ export default function AdminMapPage() {
         handleToggleFullscreen();
         return;
       }
+      if (e.code === "KeyR") {
+        e.preventDefault();
+        s.handleToggleRouteOnlyMode();
+        return;
+      }
 
       // Block all remaining editing/creation/delete shortcuts in LIVE Read-Only mode
       if (s.isReadOnly) return;
@@ -5426,6 +5496,9 @@ export default function AdminMapPage() {
       }
       if (e.code === "KeyW") {
         e.preventDefault();
+        setRouteOnlyMode((prev) =>
+          resolveRouteOnlyNextState(prev, { activatingDrawWalkway: true })
+        );
         s.handleModeChange("select");
         setIsDrawingWalkway(true);
         setDraftWalkwayPoints([]);
@@ -5433,6 +5506,9 @@ export default function AdminMapPage() {
       }
       if (e.code === "KeyB") {
         e.preventDefault();
+        setRouteOnlyMode((prev) =>
+          resolveRouteOnlyNextState(prev, { activating3DPlacement: true })
+        );
         setMapViewMode("3d");
         s.handleModeChange("customize_3d");
         setClickToPlace3D(true);
@@ -5445,7 +5521,7 @@ export default function AdminMapPage() {
         return;
       }
       if (e.code === "KeyP") {
-        if (s.selected3D || s.selectedElement) {
+        if (!s.routeOnlyMode && (s.selected3D || s.selectedElement)) {
           e.preventDefault();
           s.handleToggleVertexEdit();
         }
@@ -5587,6 +5663,9 @@ export default function AdminMapPage() {
               modalEdge.distance_m
             )} ม.)`,
           });
+          return;
+        }
+        if (!getSelectClickTargetPolicy(s.routeOnlyMode).allow3DDeleteShortcuts) {
           return;
         }
         if (s.selectedGroupId && !s.editingGroupChildId) {
@@ -6025,6 +6104,7 @@ export default function AdminMapPage() {
               mapViewMode={mapViewMode}
               onChangeMapViewMode={setMapViewMode}
               mode={mode}
+              routeOnlyMode={routeOnlyMode}
               nodes={nodes}
               edges={edges}
               surveys={visibleSurveys}
@@ -6404,6 +6484,8 @@ export default function AdminMapPage() {
             onSaveAllPending={() => void handleSaveAllPending()}
             onRevert3D={handleRevert3DToLastSaved}
             mode={mode}
+            routeOnlyMode={routeOnlyMode}
+            onToggleRouteOnlyMode={handleToggleRouteOnlyMode}
             isDrawingWalkway={isDrawingWalkway}
             isPlacingDBBuilding={isPlacingDBBuilding}
             clickToPlace3D={clickToPlace3D}
@@ -6418,6 +6500,11 @@ export default function AdminMapPage() {
                 setMode("select");
                 return;
               }
+              setRouteOnlyMode((prev) =>
+                resolveRouteOnlyNextState(prev, {
+                  activatingPlaceDBBuilding: true,
+                })
+              );
               clearAllGraphTools();
               clearAllPlacementTools();
               setMapViewMode("3d");
@@ -10197,6 +10284,7 @@ export default function AdminMapPage() {
                   </p>
                   {[
                     ["V", "โหมดเมาส์ (เลือก / แก้ไข)"],
+                    ["R", "เปิด/ปิด โหมดเฉพาะเส้นทาง (ทะลุบล็อก 3D)"],
                     ["N", "เพิ่มหมุดโหนด (+)"],
                     ["L", "เชื่อมเส้นทางเดิน"],
                     ["W", "วาดเส้นทางเดินสีส้ม"],

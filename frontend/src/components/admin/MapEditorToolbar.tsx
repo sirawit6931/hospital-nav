@@ -17,6 +17,7 @@ import {
   Keyboard,
   Layers,
   Loader2,
+  Lock,
   MapPin,
   MapPinPlus,
   Maximize2,
@@ -35,6 +36,7 @@ import {
   Undo2,
   Ungroup,
   UploadCloud,
+  Waypoints,
   X,
 } from "lucide-react";
 import type { MapNode, MapVersion } from "@/lib/api";
@@ -68,6 +70,8 @@ export interface MapEditorToolbarProps {
 
   // Mode & tool states
   mode: AdminEditorMode;
+  routeOnlyMode: boolean;
+  onToggleRouteOnlyMode: () => void;
   isDrawingWalkway: boolean;
   isPlacingDBBuilding: boolean;
   clickToPlace3D: boolean;
@@ -187,6 +191,8 @@ export default function MapEditorToolbar({
   onSaveAllPending,
   onRevert3D,
   mode,
+  routeOnlyMode,
+  onToggleRouteOnlyMode,
   isDrawingWalkway,
   isPlacingDBBuilding,
   clickToPlace3D,
@@ -478,6 +484,31 @@ export default function MapEditorToolbar({
             )}
           </div>
 
+          {/* Route-Only Isolation Mode Toggle (orthogonal click-through X-Ray toggle) */}
+          <button
+            type="button"
+            onClick={onToggleRouteOnlyMode}
+            aria-pressed={routeOnlyMode}
+            title="กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา (คีย์ลัด R)"
+            className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${
+              routeOnlyMode
+                ? "bg-cyan-600 hover:bg-cyan-700 border-cyan-700 text-white shadow-sm ring-2 ring-cyan-500/30"
+                : "border-slate-200 bg-white hover:bg-cyan-50 hover:border-cyan-300 text-slate-700 hover:text-cyan-800"
+            }`}
+          >
+            <Waypoints className="w-3.5 h-3.5 shrink-0" />
+            <span>เฉพาะเส้นทาง</span>
+            <kbd
+              className={`hidden xl:inline-flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
+                routeOnlyMode
+                  ? "bg-white/20 text-white"
+                  : "bg-slate-100 text-slate-500 border border-slate-200/80"
+              }`}
+            >
+              R
+            </kbd>
+          </button>
+
           <div className="h-5 w-px bg-slate-200 shrink-0" />
 
           {/* Center: 3 Unified Main Modes with Always-Visible Labels */}
@@ -562,6 +593,31 @@ export default function MapEditorToolbar({
               </>
             )}
           </div>
+
+          {/* Route-Only Isolation Mode Toggle (orthogonal click-through X-Ray toggle) */}
+          <button
+            type="button"
+            onClick={onToggleRouteOnlyMode}
+            aria-pressed={routeOnlyMode}
+            title="กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา (คีย์ลัด R)"
+            className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${
+              routeOnlyMode
+                ? "bg-cyan-600 hover:bg-cyan-700 border-cyan-700 text-white shadow-sm ring-2 ring-cyan-500/30"
+                : "border-slate-200 bg-white hover:bg-cyan-50 hover:border-cyan-300 text-slate-700 hover:text-cyan-800"
+            }`}
+          >
+            <Waypoints className="w-3.5 h-3.5 shrink-0" />
+            <span>เฉพาะเส้นทาง</span>
+            <kbd
+              className={`hidden xl:inline-flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
+                routeOnlyMode
+                  ? "bg-white/20 text-white"
+                  : "bg-slate-100 text-slate-500 border border-slate-200/80"
+              }`}
+            >
+              R
+            </kbd>
+          </button>
 
           <div className="h-5 w-px bg-slate-200 shrink-0" />
 
@@ -698,6 +754,33 @@ export default function MapEditorToolbar({
         )}
       </div>
 
+      {/* ==================== ACTIVE ROUTE-ONLY INDICATOR PILL ==================== */}
+      {routeOnlyMode && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-auto self-start max-w-full bg-cyan-50/95 backdrop-blur-md border border-cyan-300 shadow-sm rounded-xl px-3 py-1.5 inline-flex flex-wrap items-center gap-2 text-xs text-cyan-950"
+        >
+          <span className="inline-flex items-center gap-1.5 font-bold text-cyan-800">
+            <Waypoints className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
+            <Lock className="w-3 h-3 text-cyan-600 shrink-0" />
+            <span>โหมดเฉพาะเส้นทาง: ล็อกบล็อก 3D</span>
+          </span>
+          <span className="hidden md:inline text-[11px] font-medium text-cyan-800/85">
+            กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา
+          </span>
+          <button
+            type="button"
+            onClick={onToggleRouteOnlyMode}
+            title="ปิดโหมดเฉพาะเส้นทาง (คีย์ลัด R)"
+            className="h-6 px-2 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+          >
+            <X className="w-3 h-3 shrink-0" />
+            <span>ปิดโหมด (R)</span>
+          </button>
+        </div>
+      )}
+
       {/* ==================== CONTEXTUAL SUB-BAR: MODE 2 (ทำเส้นทาง) ==================== */}
       {!isReadOnly && primaryMode === "routing" && (
         <div
@@ -779,6 +862,21 @@ export default function MapEditorToolbar({
                 <span>ลบจุด/เส้น</span>
               </button>
             </div>
+
+            <button
+              type="button"
+              onClick={onToggleRouteOnlyMode}
+              aria-pressed={routeOnlyMode}
+              title="กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา (คีย์ลัด R)"
+              className={`h-7 px-2.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
+                routeOnlyMode
+                  ? "bg-cyan-600 hover:bg-cyan-700 border-cyan-700 text-white shadow-xs"
+                  : "border-cyan-200 bg-cyan-50/70 hover:bg-cyan-100 text-cyan-800"
+              }`}
+            >
+              <Waypoints className="w-3.5 h-3.5 shrink-0" />
+              <span>เฉพาะเส้นทาง</span>
+            </button>
 
             {/* Clear Step-by-Step Guidance */}
             <div className="flex items-center gap-2 text-xs min-w-0">
