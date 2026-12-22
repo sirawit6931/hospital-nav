@@ -19,8 +19,10 @@ import {
   Menu,
   PanelLeftClose,
   PanelLeftOpen,
+  RefreshCw,
   Settings,
   ShieldAlert,
+  WifiOff,
   X,
 } from "lucide-react";
 import {
@@ -110,8 +112,11 @@ export default function AdminLayout({
   const { getUnsavedChangeDetails, confirmLeaveIfDirty } = useUnsavedChanges();
   const isLoginPage = pathname === "/admin/login";
 
-  const [authChecked, setAuthChecked] = useState(isLoginPage);
-  const [adminUsername, setAdminUsername] = useState("admin");
+  const [authStatus, setAuthStatus] = useState<
+    "checking" | "authenticated" | "error"
+  >("checking");
+  const [authErrorMessage, setAuthErrorMessage] = useState<string | null>(null);
+  const [authRetryTick, setAuthRetryTick] = useState(0);
   const [sessionExpiredOpen, setSessionExpiredOpen] = useState(false);
   const [reloginUsername, setReloginUsername] = useState("admin");
   const [reloginPassword, setReloginPassword] = useState("");
@@ -122,8 +127,30 @@ export default function AdminLayout({
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
+  const authStatusRef = useRef<"checking" | "authenticated" | "error">(
+    "checking"
+  );
+  const adminUsernameRef = useRef<string>("admin");
+  const sessionExpiredOpenRef = useRef<boolean>(false);
   const lastActivityRef = useRef<number>(Date.now());
   const isSurveyRecordingRef = useRef<boolean>(false);
+
+  const setAuthStatusSync = useCallback(
+    (next: "checking" | "authenticated" | "error") => {
+      authStatusRef.current = next;
+      setAuthStatus(next);
+    },
+    []
+  );
+
+  const openSessionExpiredModal = useCallback(() => {
+    if (sessionExpiredOpenRef.current) return;
+    sessionExpiredOpenRef.current = true;
+    setReloginUsername((prev) => prev || adminUsernameRef.current || "admin");
+    setReloginPassword("");
+    setReloginError(null);
+    setSessionExpiredOpen(true);
+  }, []);
 
   // Scope 90% desktop rem scaling strictly to /admin/* routes (cleaned up when navigating to public /)
   useEffect(() => {
@@ -144,8 +171,12 @@ export default function AdminLayout({
     } catch {
       // Proceed to login screen even if network fails
     }
+    sessionExpiredOpenRef.current = false;
+    setSessionExpiredOpen(false);
+    setAuthErrorMessage(null);
+    setAuthStatusSync("checking");
     router.replace("/admin/login");
-  }, [router]);
+  }, [router, setAuthStatusSync]);
 
   const handleLogoutClick = useCallback(async () => {
     const unsavedDetails = getUnsavedChangeDetails();
@@ -189,7 +220,10 @@ export default function AdminLayout({
   // Verify HttpOnly session cookie via GET /api/admin/me whenever entering /admin zone
   useEffect(() => {
     if (isLoginPage) {
-      setAuthChecked(true);
+      sessionExpiredOpenRef.current = false;
+      setSessionExpiredOpen(false);
+      setAuthErrorMessage(null);
+      setAuthStatusSync("checking");
       return;
     }
     let cancelled = false;
@@ -199,23 +233,41 @@ export default function AdminLayout({
         if (!cancelled) {
           if (res.data?.admin) {
             const uname = res.data.admin.username || "admin";
-            setAdminUsername(uname);
-            setReloginUsername(uname);
-            setAuthChecked(true);
+            adminUsernameRef.current = uname;
+            setReloginUsername((prev) =>
+              sessionExpiredOpenRef.current ? prev : uname
+            );
+            setAuthErrorMessage(null);
+            setAuthStatusSync("authenticated");
           } else {
+            setAuthStatusSync("checking");
             router.replace("/admin/login");
           }
         }
       })
-      .catch(() => {
-        if (!cancelled) {
+      .catch((err) => {
+        if (cancelled) return;
+        const status = (err as { response?: { status?: number } })?.response
+          ?.status;
+        if (status === 401 || status === 403) {
+          setAuthErrorMessage(null);
+          setAuthStatusSync("checking");
           router.replace("/admin/login");
+          return;
+        }
+        const message = extractApiError(
+          err,
+          "ไม่สามารถเชื่อมต่อเซิร์ฟเวอร์เพื่อตรวจสอบสิทธิ์ได้ชั่วคราว"
+        );
+        setAuthErrorMessage(message);
+        if (authStatusRef.current !== "authenticated") {
+          setAuthStatusSync("error");
         }
       });
     return () => {
       cancelled = true;
     };
-  }, [isLoginPage, pathname, router]);
+  }, [isLoginPage, pathname, router, authRetryTick, setAuthStatusSync]);
 
   // Track active GPS recording state from /admin/survey so Idle Timeout never interrupts field recording
   useEffect(() => {
@@ -237,7 +289,7 @@ export default function AdminLayout({
 
   // 30-Minute Idle Timeout (paused while actively recording GPS on /admin/survey)
   useEffect(() => {
-    if (isLoginPage || !authChecked) return;
+    if (isLoginPage || authStatus !== "authenticated") return;
 
     lastActivityRef.current = Date.now();
     const markActivity = () => {
@@ -278,15 +330,14 @@ export default function AdminLayout({
         .get<AdminMeResponse>("/api/admin/me")
         .then((res) => {
           if (res.data?.admin?.username) {
-            setAdminUsername(res.data.admin.username);
+            adminUsernameRef.current = res.data.admin.username;
           }
+          setAuthErrorMessage(null);
         })
         .catch((err) => {
-          if (err?.response?.status === 401) {
-            setReloginUsername(adminUsername || "admin");
-            setReloginPassword("");
-            setReloginError(null);
-            setSessionExpiredOpen(true);
+          const status = err?.response?.status;
+          if (status === 401 || status === 403) {
+            openSessionExpiredModal();
           }
         });
     }, HEARTBEAT_INTERVAL_MS);
@@ -296,17 +347,14 @@ export default function AdminLayout({
       clearInterval(interval);
       clearInterval(heartbeatInterval);
     };
-  }, [isLoginPage, authChecked, performLogout, adminUsername]);
+  }, [isLoginPage, authStatus, performLogout, openSessionExpiredModal]);
 
   // Zero-Loss 401 interception: open in-place Re-Login Modal instead of wiping unsaved React state
   useEffect(() => {
-    if (isLoginPage || !authChecked) return;
+    if (isLoginPage || authStatus !== "authenticated") return;
     const handleSessionExpired = (ev: Event) => {
       ev.preventDefault();
-      setReloginUsername((prev) => prev || adminUsername || "admin");
-      setReloginPassword("");
-      setReloginError(null);
-      setSessionExpiredOpen(true);
+      openSessionExpiredModal();
     };
     window.addEventListener(ADMIN_SESSION_EXPIRED_EVENT, handleSessionExpired);
     return () => {
@@ -315,7 +363,7 @@ export default function AdminLayout({
         handleSessionExpired
       );
     };
-  }, [isLoginPage, authChecked, adminUsername]);
+  }, [isLoginPage, authStatus, openSessionExpiredModal]);
 
   const handleReloginSubmit = useCallback(
     async (e: React.FormEvent) => {
@@ -332,11 +380,13 @@ export default function AdminLayout({
           password: reloginPassword,
         });
         if (res.data?.admin?.username) {
-          setAdminUsername(res.data.admin.username);
+          adminUsernameRef.current = res.data.admin.username;
         }
         lastActivityRef.current = Date.now();
+        sessionExpiredOpenRef.current = false;
         setReloginPassword("");
         setReloginError(null);
+        setAuthErrorMessage(null);
         setSessionExpiredOpen(false);
       } catch (err) {
         setReloginError(
@@ -390,10 +440,52 @@ export default function AdminLayout({
     return <>{children}</>;
   }
 
-  if (!authChecked) {
+  if (authStatus === "checking") {
     return (
       <div className="h-dvh bg-[#F8FAFC] flex items-center justify-center">
         <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
+      </div>
+    );
+  }
+
+  if (authStatus === "error") {
+    return (
+      <div className="h-dvh bg-[#F8FAFC] flex items-center justify-center p-4">
+        <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 shadow-lg p-6 text-center space-y-4">
+          <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
+            <WifiOff className="w-5 h-5" />
+          </div>
+          <div className="space-y-1">
+            <h1 className="text-sm font-semibold text-slate-900">
+              เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ
+            </h1>
+            <p className="text-xs text-slate-500 leading-relaxed">
+              {authErrorMessage ||
+                "ไม่สามารถตรวจสอบสถานะการเข้าสู่ระบบได้ชั่วคราว กรุณาลองใหม่อีกครั้ง"}
+            </p>
+          </div>
+          <div className="flex items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthErrorMessage(null);
+                setAuthStatusSync("checking");
+                setAuthRetryTick((t) => t + 1);
+              }}
+              className="h-9 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>ลองใหม่</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => router.replace("/admin/login")}
+              className="h-9 px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"
+            >
+              ไปหน้าเข้าสู่ระบบ
+            </button>
+          </div>
+        </div>
       </div>
     );
   }
@@ -615,6 +707,25 @@ export default function AdminLayout({
 
         {/* Main Content Slot */}
         <div className="flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          {authErrorMessage && (
+            <div
+              role="status"
+              className="shrink-0 bg-amber-50 border-b border-amber-200 px-4 py-2 flex items-center justify-between gap-3 text-xs text-amber-900"
+            >
+              <div className="flex items-center gap-2 min-w-0">
+                <WifiOff className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                <span className="truncate">{authErrorMessage}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAuthRetryTick((t) => t + 1)}
+                className="shrink-0 h-7 px-2.5 rounded-md border border-amber-300 bg-white hover:bg-amber-100 text-amber-900 font-semibold inline-flex items-center gap-1 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>ลองใหม่</span>
+              </button>
+            </div>
+          )}
           {children}
         </div>
 
@@ -723,7 +834,9 @@ export default function AdminLayout({
                 <button
                   type="button"
                   onClick={() => {
+                    sessionExpiredOpenRef.current = false;
                     setSessionExpiredOpen(false);
+                    setAuthStatusSync("checking");
                     router.replace("/admin/login");
                   }}
                   className="h-9 px-3 rounded-lg border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50 cursor-pointer"

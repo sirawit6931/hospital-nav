@@ -35,6 +35,7 @@ import {
 import {
   DEFAULT_MAP_LEGEND_ITEMS,
   type Category,
+  type Department,
   type MapLegendItem,
   type MapNode,
   type PublicWalkwayEdge,
@@ -59,6 +60,11 @@ import {
   type MapViewMode,
   type SakonHospital3DDataset,
 } from "@/lib/hospital3d";
+import {
+  classifyBuildingLabelTier,
+  computeBuildingLabelSortKey,
+  formatMapBuildingLabel,
+} from "@/lib/mapLabels";
 import {
   computeCumulativeDistances,
   computePathAlignedHeading,
@@ -188,6 +194,8 @@ interface Public3DMapProps {
   mobileSheetDetent?: "peek" | "half" | "full";
   highlightedBuildingIds?: number[] | null;
   targetBuilding: MapNode | null;
+  selectedTargetDepartment?: Department | null;
+  onOpenArrivalGuide?: () => void;
   routeData: RouteResponse | null;
   isNavigating: boolean;
   isGuidedTourMode?: boolean;
@@ -975,6 +983,8 @@ function Public3DMap({
   mobileSheetDetent = "peek",
   highlightedBuildingIds = null,
   targetBuilding,
+  selectedTargetDepartment = null,
+  onOpenArrivalGuide,
   routeData,
   isNavigating,
   isGuidedTourMode = false,
@@ -2014,7 +2024,6 @@ function Public3DMap({
       const labelLayers = [
         "labels-buildings-primary",
         "labels-buildings-secondary",
-        "labels-buildings-detail",
       ];
       const activeDim = isNavigating || isPreviewingRoute;
       for (const layerId of labelLayers) {
@@ -2024,7 +2033,16 @@ function Public3DMap({
               layerId,
               "text-opacity",
               activeDim
-                ? ["case", ["boolean", ["get", "is_target"], false], 1, 0.55]
+                ? [
+                    "case",
+                    [
+                      "any",
+                      ["boolean", ["get", "is_target"], false],
+                      ["boolean", ["get", "is_selected"], false],
+                    ],
+                    1,
+                    0.55,
+                  ]
                 : 1
             );
           } catch {
@@ -3674,104 +3692,9 @@ function Public3DMap({
               "circle-stroke-color": "#FFFFFF",
             },
           },
-          // === MAPLIBRE SYMBOL LAYERS (Collision-avoided Thai Labels with white halo & minzoom tiers) ===
-          // Tier 1: Primary Hospital Buildings (Always shown cleanly at overview zoom)
-          {
-            id: "labels-buildings-primary",
-            type: "symbol",
-            source: "buildingLabels",
-            minzoom: 15,
-            filter: ["==", ["get", "priority"], 1],
-            layout: {
-              "text-field": ["get", "short_name"],
-              "text-font": ["Noto Sans Bold"],
-              "text-size": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                15.5,
-                11.5,
-                17.5,
-                14,
-              ],
-              "text-max-width": 10,
-              "text-anchor": "center",
-              "text-allow-overlap": false,
-              "text-ignore-placement": false,
-              "text-padding": 6,
-              "symbol-sort-key": ["coalesce", ["get", "sort_key"], 10],
-            },
-            paint: {
-              "text-color": [
-                "case",
-                ["boolean", ["get", "is_target"], false],
-                "#BE123C",
-                ["==", ["get", "category"], "er"],
-                "#BE123C",
-                "#0F172A",
-              ],
-              "text-halo-color": "#FFFFFF",
-              "text-halo-width": 2.4,
-              "text-halo-blur": 0.4,
-            },
-          },
-          // Tier 2: Secondary Clinics & Wards (Shown smoothly on zoom >= 16.8 without overlapping)
-          {
-            id: "labels-buildings-secondary",
-            type: "symbol",
-            source: "buildingLabels",
-            minzoom: 16.8,
-            filter: ["==", ["get", "priority"], 2],
-            layout: {
-              "text-field": ["get", "short_name"],
-              "text-font": ["Noto Sans Regular"],
-              "text-size": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                16.8,
-                10.5,
-                18.5,
-                12.5,
-              ],
-              "text-max-width": 9,
-              "text-anchor": "center",
-              "text-allow-overlap": false,
-              "text-ignore-placement": false,
-              "text-padding": 5,
-              "symbol-sort-key": ["coalesce", ["get", "sort_key"], 25],
-            },
-            paint: {
-              "text-color": "#1E293B",
-              "text-halo-color": "#FFFFFF",
-              "text-halo-width": 2.2,
-              "text-halo-blur": 0.3,
-            },
-          },
-          // Tier 3: Support Buildings / Staff Quarters / Service Facilities (Shown cleanly on zoom >= 17.3)
-          {
-            id: "labels-buildings-detail",
-            type: "symbol",
-            source: "buildingLabels",
-            minzoom: 17.3,
-            filter: ["==", ["get", "priority"], 3],
-            layout: {
-              "text-field": ["get", "short_name"],
-              "text-font": ["Noto Sans Regular"],
-              "text-size": 10.5,
-              "text-max-width": 9,
-              "text-anchor": "center",
-              "text-allow-overlap": false,
-              "text-padding": 5,
-              "symbol-sort-key": 40,
-            },
-            paint: {
-              "text-color": "#475569",
-              "text-halo-color": "#FFFFFF",
-              "text-halo-width": 2,
-            },
-          },
-          // Tier 3: Water & Parking Labels matching official hospital wall maps (zoom >= 16.9)
+          // === MAPLIBRE SYMBOL LAYERS (High-Contrast Thai Labels, 2-Tier Hierarchy & Correct Collision Order) ===
+          // NOTE: MapLibre places symbol layers in REVERSE array order (later layers win collisions).
+          // Order: Entrances/Parking (lowest) -> Tier 2 Secondary -> Tier 1 Primary (highest).
           {
             id: "labels-entrances-parking",
             type: "symbol",
@@ -3780,8 +3703,9 @@ function Public3DMap({
             layout: {
               "text-field": ["get", "name"],
               "text-font": ["Noto Sans Bold"],
-              "text-size": 11,
-              "text-max-width": 10,
+              "text-size": 11.5,
+              "text-line-height": 1.28,
+              "text-max-width": 12,
               "text-anchor": "center",
               "text-allow-overlap": false,
               "text-padding": 5,
@@ -3799,6 +3723,124 @@ function Public3DMap({
               ],
               "text-halo-color": "#FFFFFF",
               "text-halo-width": 2.2,
+              "text-halo-blur": 0.5,
+            },
+          },
+          // Tier 2: Secondary & Support Buildings (never hides Tier 1 labels)
+          {
+            id: "labels-buildings-secondary",
+            type: "symbol",
+            source: "buildingLabels",
+            minzoom: 16.0,
+            filter: [
+              "!=",
+              ["coalesce", ["get", "tier"], ["get", "priority"], 2],
+              1,
+            ],
+            layout: {
+              "text-field": [
+                "coalesce",
+                ["get", "display_label"],
+                ["get", "short_name"],
+                ["get", "name"],
+              ],
+              "text-font": ["Noto Sans Bold"],
+              "text-size": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                16.5,
+                12.5,
+                17.5,
+                14,
+                19,
+                15.5,
+              ],
+              "text-line-height": 1.28,
+              "text-max-width": 14,
+              "text-anchor": "center",
+              "text-allow-overlap": false,
+              "text-ignore-placement": false,
+              "text-padding": 6,
+              "symbol-sort-key": ["coalesce", ["get", "sort_key"], 25],
+            },
+            paint: {
+              "text-color": "#0F172A",
+              "text-halo-color": "#FFFFFF",
+              "text-halo-width": 2.2,
+              "text-halo-blur": 0.5,
+            },
+          },
+          // Tier 1: Primary Landmark & Clinical Buildings (top placement priority; always wins collisions)
+          {
+            id: "labels-buildings-primary",
+            type: "symbol",
+            source: "buildingLabels",
+            minzoom: 15,
+            filter: [
+              "==",
+              ["coalesce", ["get", "tier"], ["get", "priority"], 2],
+              1,
+            ],
+            layout: {
+              "text-field": [
+                "coalesce",
+                ["get", "display_label"],
+                ["get", "short_name"],
+                ["get", "name"],
+              ],
+              "text-font": ["Noto Sans Bold"],
+              "text-size": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                16.5,
+                [
+                  "case",
+                  [
+                    "any",
+                    ["==", ["get", "is_target"], true],
+                    ["==", ["get", "is_selected"], true],
+                  ],
+                  15.5,
+                  14,
+                ],
+                17.5,
+                [
+                  "case",
+                  [
+                    "any",
+                    ["==", ["get", "is_target"], true],
+                    ["==", ["get", "is_selected"], true],
+                  ],
+                  17.5,
+                  16,
+                ],
+                19,
+                [
+                  "case",
+                  [
+                    "any",
+                    ["==", ["get", "is_target"], true],
+                    ["==", ["get", "is_selected"], true],
+                  ],
+                  19.5,
+                  18,
+                ],
+              ],
+              "text-line-height": 1.28,
+              "text-max-width": 14,
+              "text-anchor": "center",
+              "text-allow-overlap": false,
+              "text-ignore-placement": false,
+              "text-padding": 8,
+              "symbol-sort-key": ["coalesce", ["get", "sort_key"], 10],
+            },
+            paint: {
+              "text-color": "#0F172A",
+              "text-halo-color": "#FFFFFF",
+              "text-halo-width": 2.2,
+              "text-halo-blur": 0.5,
             },
           },
           // === TOP-MOST WEBGL USER LOCATION LAYERS (Above all buildings, routes, and labels; zero DOM flicker) ===
@@ -4501,6 +4543,19 @@ function Public3DMap({
       );
     }
 
+    // 3b. Keep uniform crisp #0F172A text across 3D, Satellite, and Street modes with stronger white halo on Satellite imagery
+    for (const labelLayerId of [
+      "labels-buildings-primary",
+      "labels-buildings-secondary",
+    ]) {
+      if (map.getLayer(labelLayerId)) {
+        map.setPaintProperty(labelLayerId, "text-color", "#0F172A");
+        map.setPaintProperty(labelLayerId, "text-halo-color", "#FFFFFF");
+        map.setPaintProperty(labelLayerId, "text-halo-width", isSat ? 2.5 : 2.2);
+        map.setPaintProperty(labelLayerId, "text-halo-blur", 0.5);
+      }
+    }
+
     // 4. Smoothly animate pitch ONLY (preserving current center, zoom, and bearing)
     if (!isNavigating) {
       const targetPitch = is3D ? DEFAULT_3D_PITCH : 0;
@@ -4576,8 +4631,35 @@ function Public3DMap({
     const labelSrc = map.getSource("buildingLabels") as
       | maplibregl.GeoJSONSource
       | undefined;
+    const focusedNodeId = focusedNode?.id ?? null;
     const localizedLabelFeatures = boundBuildings.labelFeatures.map((feat) => {
       const p = feat.properties;
+      const isSelected = Boolean(
+        focusedNodeId != null && p.linked_node_id === focusedNodeId
+      );
+      const effectiveTier =
+        isSelected || p.is_target
+          ? 1
+          : p.tier ??
+            classifyBuildingLabelTier({
+              id: p.id,
+              name: p.name,
+              short_name: p.short_name,
+              category: p.category,
+              priority: p.priority,
+              is_target: p.is_target,
+              is_selected: isSelected,
+              linked_node_id: p.linked_node_id,
+            });
+      const effectiveSortKey = computeBuildingLabelSortKey(
+        {
+          is_target: p.is_target,
+          is_selected: isSelected,
+          linked_node_id: p.linked_node_id,
+        },
+        effectiveTier
+      );
+
       if (lang === "en") {
         const linkedNode =
           boundBuildings.nodeByFeatureId.get(p.id) ||
@@ -4594,26 +4676,52 @@ function Public3DMap({
         const baseFullEn =
           nodeNameEn || translatePlaceName(p.name || p.short_name, "en");
         const closedSuffix = p.is_disabled ? " (Temporarily Closed)" : "";
+        const fullNameEn = baseFullEn.includes("Closed")
+          ? baseFullEn
+          : `${baseFullEn.replace(/\s*\(ปิดใช้งาน\)\s*$/, "")}${closedSuffix}`;
+        const shortNameEn = baseEn.includes("Closed")
+          ? baseEn
+          : `${baseEn.replace(/\s*\(ปิดใช้งาน\)\s*$/, "")}${closedSuffix}`;
+        const displayLabelEn = formatMapBuildingLabel(fullNameEn, {
+          shortName: shortNameEn,
+          mode: "overview",
+          isDisabled: Boolean(p.is_disabled),
+          lang: "en",
+        });
         return {
           ...feat,
           properties: {
             ...p,
-            short_name: baseEn.includes("Closed")
-              ? baseEn
-              : `${baseEn.replace(/\s*\(ปิดใช้งาน\)\s*$/, "")}${closedSuffix}`,
-            name: baseFullEn.includes("Closed")
-              ? baseFullEn
-              : `${baseFullEn.replace(/\s*\(ปิดใช้งาน\)\s*$/, "")}${closedSuffix}`,
+            tier: effectiveTier,
+            priority: effectiveTier,
+            sort_key: effectiveSortKey,
+            is_selected: isSelected,
+            short_name: shortNameEn,
+            name: fullNameEn,
+            display_label: displayLabelEn,
           },
         };
       }
-      // Thai mode: keeps existing Thai labels untouched, translates pure-English admin-added labels to Thai
+      // Thai mode: keeps full official name untouched, formats concise 2-line display_label for the map canvas
+      const shortNameTh = translatePlaceName(p.short_name || p.name, "th");
+      const fullNameTh = translatePlaceName(p.name || p.short_name, "th");
+      const displayLabelTh = formatMapBuildingLabel(fullNameTh, {
+        shortName: shortNameTh,
+        mode: "overview",
+        isDisabled: Boolean(p.is_disabled),
+        lang: "th",
+      });
       return {
         ...feat,
         properties: {
           ...p,
-          short_name: translatePlaceName(p.short_name || p.name, "th"),
-          name: translatePlaceName(p.name || p.short_name, "th"),
+          tier: effectiveTier,
+          priority: effectiveTier,
+          sort_key: effectiveSortKey,
+          is_selected: isSelected,
+          short_name: shortNameTh,
+          name: fullNameTh,
+          display_label: displayLabelTh,
         },
       };
     });
@@ -4622,7 +4730,7 @@ function Public3DMap({
       type: "FeatureCollection",
       features: localizedLabelFeatures,
     } as unknown as GeoJSON.FeatureCollection);
-  }, [boundBuildings, buildingById, lang, mapReady, translationVersion, webglRestoreTick]);
+  }, [boundBuildings, buildingById, focusedNode?.id, lang, mapReady, translationVersion, webglRestoreTick]);
 
   // Geometric Auto X-Ray during Active Navigation / 3D Simulation via map.setFilter (zero setData churn)
   useEffect(() => {
@@ -6269,6 +6377,8 @@ function Public3DMap({
           distanceToTargetMeters={distanceToTargetMeters}
           focusedNode={focusedNode}
           targetBuilding={targetBuilding}
+          selectedTargetDepartment={selectedTargetDepartment}
+          onOpenArrivalGuide={onOpenArrivalGuide}
           routeData={routeData}
           isNavigating={isNavigating}
           navProgress={navProgress}
@@ -6482,6 +6592,8 @@ function Public3DMap({
             routeData?.target_building || targetBuilding,
             lang
           )}
+          selectedTargetDepartment={selectedTargetDepartment}
+          onOpenArrivalGuide={onOpenArrivalGuide}
           navProgress={navProgress}
           nearbyHint={nearbyHint}
           isGuidedTourMode={isGuidedTourMode}

@@ -1,5 +1,11 @@
 import type { MapNode } from "./api";
 import { calculateDistanceMeters, classifyBuilding } from "./hospital";
+import {
+  classifyBuildingLabelTier,
+  computeBuildingLabelSortKey,
+  formatMapBuildingLabel,
+  type BuildingLabelTier,
+} from "./mapLabels";
 
 export type MapViewMode = "3d" | "satellite" | "street";
 
@@ -215,10 +221,13 @@ export interface BuildingLabelProps {
   id: string;
   name: string;
   short_name: string;
+  display_label: string;
   category: string;
   priority: number;
+  tier: BuildingLabelTier;
   height: number;
   is_target: boolean;
+  is_selected?: boolean;
   is_disabled?: boolean;
   linked_node_id: number | null;
   sort_key: number;
@@ -1469,20 +1478,48 @@ export function bindMapNodesTo3DBuildings(
     }
     if (p.is_wing || !p.short_name?.trim()) continue;
     const isTarget = Boolean(p.is_target);
-    const hasCustomBlankLabel = Boolean(p.is_blank && p.short_name?.trim());
+    const isSelected = Boolean(p.is_selected);
+    const tier = classifyBuildingLabelTier({
+      id: p.id,
+      name: p.name,
+      short_name: p.short_name,
+      category: p.category,
+      priority: p.priority,
+      is_target: isTarget,
+      is_selected: isSelected,
+      is_blank: p.is_blank,
+      linked_node_id: p.linked_node_id ?? null,
+    });
+    const sortKey = computeBuildingLabelSortKey(
+      {
+        is_target: isTarget,
+        is_selected: isSelected,
+        linked_node_id: p.linked_node_id ?? null,
+      },
+      tier
+    );
+    const displayLabel = formatMapBuildingLabel(p.name || p.short_name, {
+      shortName: p.short_name,
+      mode: "overview",
+      isDisabled: Boolean(p.is_disabled),
+      lang: "th",
+    });
     labelFeatures.push({
       type: "Feature",
       properties: {
         id: p.id,
         name: p.name,
         short_name: p.is_disabled ? `${p.short_name} (ปิดใช้งาน)` : p.short_name,
+        display_label: displayLabel,
         category: p.category,
-        priority: isTarget || hasCustomBlankLabel ? 1 : p.priority,
+        priority: tier,
+        tier,
         height: p.height,
         is_target: isTarget,
+        is_selected: isSelected,
         is_disabled: Boolean(p.is_disabled),
         linked_node_id: p.linked_node_id ?? null,
-        sort_key: isTarget ? 0 : p.priority === 1 || hasCustomBlankLabel ? 10 : p.linked_node_id ? 20 : 30,
+        sort_key: sortKey,
       },
       geometry: {
         type: "Point",
@@ -1553,6 +1590,29 @@ export function bindMapNodesTo3DBuildings(
 
     const cLat = Number(((minLat + maxLat) * 0.5).toFixed(6));
     const cLng = Number(((minLng + maxLng) * 0.5).toFixed(6));
+    const isSelected = members.some((m) => Boolean(m.properties.is_selected));
+    const groupTier = classifyBuildingLabelTier({
+      id: groupId,
+      name: groupDisplayName,
+      short_name: groupDisplayName,
+      category,
+      is_target: isTarget,
+      is_selected: isSelected,
+      linked_node_id: linkedNodeId,
+    });
+    const groupSortKey = computeBuildingLabelSortKey(
+      {
+        is_target: isTarget,
+        is_selected: isSelected,
+        linked_node_id: linkedNodeId,
+      },
+      groupTier
+    );
+    const groupDisplayLabel = formatMapBuildingLabel(groupDisplayName, {
+      mode: "overview",
+      isDisabled,
+      lang: "th",
+    });
     labelFeatures.push({
       type: "Feature",
       properties: {
@@ -1561,13 +1621,16 @@ export function bindMapNodesTo3DBuildings(
         short_name: isDisabled
           ? `${groupDisplayName} (ปิดใช้งาน)`
           : groupDisplayName,
+        display_label: groupDisplayLabel,
         category,
-        priority: 1,
+        priority: groupTier,
+        tier: groupTier,
         height: maxH,
         is_target: isTarget,
+        is_selected: isSelected,
         is_disabled: isDisabled,
         linked_node_id: linkedNodeId,
-        sort_key: isTarget ? 0 : linkedNodeId ? 10 : 15,
+        sort_key: groupSortKey,
       },
       geometry: {
         type: "Point",

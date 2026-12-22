@@ -14,6 +14,7 @@ import type {
   MapNode,
   ServicePoint,
 } from "./api";
+import { DEFAULT_WALKING_SPEED_M_PER_MIN } from "./hospital";
 
 export type TranslationLang = "th" | "en";
 
@@ -868,7 +869,8 @@ export function translateText(
  */
 export function needsDynamicTranslation(
   text: string | null | undefined,
-  targetLang: TranslationLang = "en"
+  targetLang: TranslationLang = "en",
+  options?: { allowContains?: boolean }
 ): boolean {
   const raw = (text || "").trim();
   if (!raw) return false;
@@ -887,7 +889,7 @@ export function needsDynamicTranslation(
   if (!hasThai(raw)) return false;
   if (dynamicEnCache.has(raw)) return false;
   if (EXACT_PHRASE_MAP.has(normalizeDictKey(raw))) return false;
-  if (findBuildingEntry(raw, false)) return false;
+  if (findBuildingEntry(raw, options?.allowContains ?? false)) return false;
   for (const p of PLACE_PATTERNS) {
     if (p.re.test(raw)) return false;
   }
@@ -1103,13 +1105,16 @@ export function formatMinutes(minutes: number, lang: TranslationLang): string {
   return lang === "en" ? `${n} min` : `${n} นาที`;
 }
 
-/** Distance + walk time using ~80 m/min (same as formatDistanceAndTime in hospital.ts) */
+/** Distance + walk time using 65 m/min (matches Backend route.go & hospital.ts) */
 export function formatDistanceAndTimeLocalized(
   distanceMeters: number,
   lang: TranslationLang
 ): { distanceLabel: string; walkMin: number; timeLabel: string; combinedLabel: string } {
   const roundedMeters = Math.max(0, Math.round(distanceMeters));
-  const walkMin = Math.max(1, Math.round(roundedMeters / 80));
+  const walkMin = Math.max(
+    1,
+    Math.round(roundedMeters / DEFAULT_WALKING_SPEED_M_PER_MIN)
+  );
   const distanceLabel = formatDistance(roundedMeters, lang);
   const timeLabel = formatMinutes(walkMin, lang);
   return { distanceLabel, walkMin, timeLabel, combinedLabel: `${distanceLabel} • ${timeLabel}` };

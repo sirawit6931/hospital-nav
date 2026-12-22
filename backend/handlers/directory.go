@@ -3,7 +3,9 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -158,20 +160,25 @@ func DeleteCategory(c *gin.Context) {
 		return
 	}
 	var affectedBuildingIDs []uint
-	_ = config.DB.Model(&models.MapNode{}).Where("category_id = ? AND is_building = ?", id, true).Pluck("id", &affectedBuildingIDs).Error
-	if err := config.DB.Model(&models.MapNode{}).Where("category_id = ?", id).Update("category_id", nil).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถนำหมวดหมู่ออกจากอาคารได้"})
-		return
-	}
-	if err := config.DB.Model(&models.Department{}).Where("category_id = ?", id).Update("category_id", nil).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถนำหมวดหมู่ออกจากห้อง/แผนกได้"})
-		return
-	}
-	res := config.DB.Delete(&models.Category{}, id)
-	if res.Error != nil {
+	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&models.MapNode{}).Where("category_id = ? AND is_building = ?", id, true).Pluck("id", &affectedBuildingIDs).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.MapNode{}).Where("category_id = ?", id).Update("category_id", nil).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(&models.Department{}).Where("category_id = ?", id).Update("category_id", nil).Error; err != nil {
+			return err
+		}
+		res := tx.Delete(&models.Category{}, id)
+		return res.Error
+	})
+	if txErr != nil {
+		log.Printf("[Directory] Failed to delete category #%d: %v", id, txErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถลบหมวดหมู่ได้"})
 		return
 	}
+	// Sync building keywords AFTER commit to avoid holding/contenting locks inside the delete transaction.
 	for _, bID := range affectedBuildingIDs {
 		_ = keywords.SyncBuildingKeywords(config.DB, bID)
 	}
@@ -204,11 +211,19 @@ type departmentRequest struct {
 
 func GetAdminDepartments(c *gin.Context) {
 	items := make([]models.Department, 0)
-	query := config.DB.Order("node_id ASC, floor ASC, name ASC, id ASC")
+	query := config.DB.Model(&models.Department{}).Order("departments.node_id ASC, departments.floor ASC, departments.name ASC, departments.id ASC")
 	if nodeIDStr := strings.TrimSpace(c.Query("node_id")); nodeIDStr != "" {
 		if nodeID, err := strconv.ParseUint(nodeIDStr, 10, 64); err == nil && nodeID > 0 {
-			query = query.Where("node_id = ?", nodeID)
+			query = query.Where("departments.node_id = ?", nodeID)
 		}
+	}
+	if versionIDStr := strings.TrimSpace(c.Query("version_id")); versionIDStr != "" {
+		versionID, err := strconv.ParseUint(versionIDStr, 10, 64)
+		if err != nil || versionID == 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "รหัสเวอร์ชัน (version_id) ไม่ถูกต้อง"})
+			return
+		}
+		query = query.Where("departments.node_id IN (SELECT id FROM map_nodes WHERE version_id = ?)", uint(versionID))
 	}
 	if err := query.Find(&items).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงข้อมูลแผนกได้"})
@@ -286,6 +301,15 @@ func UpdateDepartment(c *gin.Context) {
 	beforeSnap := item
 
 	oldNodeID := beforeSnap.NodeID
+	if oldNodeID != 0 && oldNodeID != req.NodeID {
+		var oldNode models.MapNode
+		if err := config.DB.Select("id, version_id").First(&oldNode, oldNodeID).Error; err == nil {
+			if oldNode.VersionID != node.VersionID {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "ไม่สามารถย้ายแผนกไปยังอาคารในเวอร์ชันแผนที่อื่นได้"})
+				return
+			}
+		}
+	}
 
 	item.NodeID = req.NodeID
 	if req.ClearCategory {
@@ -791,14 +815,18 @@ func parseOptionalTime(raw *string) (*time.Time, error) {
 		return nil, nil
 	}
 	s := strings.TrimSpace(*raw)
-	layouts := []string{
-		time.RFC3339,
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return &t, nil
+		}
+	}
+	naiveLayouts := []string{
 		"2006-01-02T15:04:05",
 		"2006-01-02T15:04",
 		"2006-01-02",
 	}
-	for _, layout := range layouts {
-		if t, err := time.Parse(layout, s); err == nil {
+	for _, layout := range naiveLayouts {
+		if t, err := time.ParseInLocation(layout, s, bangkokLocation); err == nil {
 			return &t, nil
 		}
 	}
@@ -1013,6 +1041,182 @@ func UpdateAnnouncement(c *gin.Context) {
 		BadgeText:   "ประกาศ",
 		TargetTitle: annTitle,
 		Summary:     fmt.Sprintf("แก้ไขประกาศ \"%s\" (สถานะ: %v, รูปแนบ %d รูป)", annTitle, item.IsActive, len(parseAnnouncementImageList(item.Images))),
+		Before:      gin.H{"id": item.ID, "title": beforeTitle, "level": beforeLevel, "is_active": beforeActive},
+		After:       gin.H{"id": item.ID, "title": item.Title, "level": item.Level, "is_active": item.IsActive, "images_count": len(parseAnnouncementImageList(item.Images))},
+	})
+	c.JSON(http.StatusOK, item)
+}
+
+func applyAnnouncementPatch(item *models.Announcement, fields map[string]json.RawMessage) (imagesProvided bool, err error) {
+	if raw, ok := fields["title"]; ok {
+		if isRawJSONNull(raw) {
+			item.Title = ""
+		} else {
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return false, errors.New("รูปแบบหัวข้อประกาศ (title) ไม่ถูกต้อง")
+			}
+			item.Title = strings.TrimSpace(v)
+		}
+	}
+	if raw, ok := fields["message"]; ok {
+		if isRawJSONNull(raw) {
+			item.Message = ""
+		} else {
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return false, errors.New("รูปแบบข้อความประกาศ (message) ไม่ถูกต้อง")
+			}
+			item.Message = strings.TrimSpace(v)
+		}
+	}
+	if raw, ok := fields["level"]; ok && !isRawJSONNull(raw) {
+		var v string
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return false, errors.New("รูปแบบระดับประกาศ (level) ไม่ถูกต้อง")
+		}
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			item.Level = trimmed
+		}
+	}
+	if raw, ok := fields["is_active"]; ok && !isRawJSONNull(raw) {
+		var v bool
+		if err := json.Unmarshal(raw, &v); err != nil {
+			return false, errors.New("รูปแบบสถานะประกาศ (is_active) ไม่ถูกต้อง")
+		}
+		item.IsActive = v
+	}
+	if raw, ok := fields["images"]; ok {
+		imagesProvided = true
+		if isRawJSONNull(raw) {
+			item.Images = models.JSONB("[]")
+		} else {
+			var v []string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return false, errors.New("รูปแบบรายการรูปภาพ (images) ไม่ถูกต้อง")
+			}
+			item.Images = sanitizeAnnouncementImages(v)
+		}
+	}
+	if raw, ok := fields["target_building_id"]; ok {
+		if isRawJSONNull(raw) {
+			item.TargetBuildingID = ""
+		} else {
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return false, errors.New("รูปแบบรหัสอาคารเป้าหมาย (target_building_id) ไม่ถูกต้อง")
+			}
+			item.TargetBuildingID = normalizeTargetBuildingID(v)
+		}
+	}
+	if raw, ok := fields["starts_at"]; ok {
+		if isRawJSONNull(raw) {
+			item.StartsAt = nil
+		} else {
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return false, errors.New("รูปแบบเวลาเริ่มแสดง (starts_at) ไม่ถูกต้อง")
+			}
+			parsed, parseErr := parseOptionalTime(&v)
+			if parseErr != nil {
+				return false, errors.New("รูปแบบเวลาเริ่มแสดง (starts_at) ไม่ถูกต้อง")
+			}
+			item.StartsAt = parsed
+		}
+	}
+	if raw, ok := fields["expires_at"]; ok {
+		if isRawJSONNull(raw) {
+			item.ExpiresAt = nil
+		} else {
+			var v string
+			if err := json.Unmarshal(raw, &v); err != nil {
+				return false, errors.New("รูปแบบวันหมดอายุ (expires_at) ไม่ถูกต้อง")
+			}
+			parsed, parseErr := parseOptionalTime(&v)
+			if parseErr != nil {
+				return false, errors.New("รูปแบบวันหมดอายุ (expires_at) ไม่ถูกต้อง")
+			}
+			item.ExpiresAt = parsed
+		}
+	}
+
+	if item.StartsAt != nil && item.ExpiresAt != nil && !item.ExpiresAt.After(*item.StartsAt) {
+		return false, errors.New("เวลาหมดอายุต้องอยู่หลังเวลาเริ่มแสดง")
+	}
+	if strings.TrimSpace(item.Title) == "" && strings.TrimSpace(item.Message) == "" && len(parseAnnouncementImageList(item.Images)) == 0 {
+		return false, errors.New("กรุณาใส่หัวข้อ ข้อความ หรือแนบรูปภาพอย่างน้อย 1 อย่าง")
+	}
+	return imagesProvided, nil
+}
+
+// PatchAnnouncement performs a true partial update: omitted JSON fields are preserved unchanged.
+func PatchAnnouncement(c *gin.Context) {
+	id, err := strconv.ParseUint(c.Param("id"), 10, 64)
+	if err != nil || id == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "รหัสประกาศไม่ถูกต้อง"})
+		return
+	}
+	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ไม่สามารถอ่านข้อมูลประกาศได้"})
+		return
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rawBody, &fields); err != nil || fields == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ข้อมูลประกาศไม่ถูกต้อง"})
+		return
+	}
+
+	var item models.Announcement
+	if err := config.DB.First(&item, id).Error; err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบประกาศที่ต้องการแก้ไข"})
+		return
+	}
+	beforeTitle := item.Title
+	beforeActive := item.IsActive
+	beforeLevel := item.Level
+	oldImages := parseAnnouncementImageList(item.Images)
+
+	imagesProvided, patchErr := applyAnnouncementPatch(&item, fields)
+	if patchErr != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": patchErr.Error()})
+		return
+	}
+
+	if err := config.DB.Save(&item).Error; err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถบันทึกประกาศได้"})
+		return
+	}
+
+	if imagesProvided && len(oldImages) > 0 {
+		newSet := make(map[string]struct{})
+		for _, u := range parseAnnouncementImageList(item.Images) {
+			newSet[u] = struct{}{}
+		}
+		removed := make([]string, 0)
+		for _, oldU := range oldImages {
+			if _, kept := newSet[oldU]; !kept {
+				removed = append(removed, oldU)
+			}
+		}
+		if len(removed) > 0 {
+			cleanupUnreferencedAnnouncementImages(removed)
+		}
+	}
+
+	normalizeAnnouncementRecord(&item)
+	annTitle := item.Title
+	if annTitle == "" {
+		annTitle = fmt.Sprintf("ประกาศ #%d", item.ID)
+	}
+	RecordAuditLog(c, AuditEntry{
+		ActionType:  "announcement_update",
+		ActionLabel: "แก้ไขประกาศหน้าเว็บ",
+		EntityType:  "announcement",
+		EntityID:    item.ID,
+		BadgeText:   "ประกาศ",
+		TargetTitle: annTitle,
+		Summary:     fmt.Sprintf("อัปเดตบางส่วนประกาศ \"%s\" (สถานะ: %v, รูปแนบ %d รูป)", annTitle, item.IsActive, len(parseAnnouncementImageList(item.Images))),
 		Before:      gin.H{"id": item.ID, "title": beforeTitle, "level": beforeLevel, "is_active": beforeActive},
 		After:       gin.H{"id": item.ID, "title": item.Title, "level": item.Level, "is_active": item.IsActive, "images_count": len(parseAnnouncementImageList(item.Images))},
 	})

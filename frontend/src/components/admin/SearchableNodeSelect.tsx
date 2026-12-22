@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { MapNode } from "@/lib/api";
+import { getNodeTypeLabel } from "@/utils/adminHelpers";
 
 type NodeTypeFilter = "all" | "building" | "entrance";
 
@@ -31,11 +32,7 @@ function normalizeSearchText(value?: string | null): string {
 function getNodeDisplayName(node: MapNode): string {
   const trimmed = (node.name || "").trim();
   if (trimmed) return trimmed;
-  return node.is_building ? `อาคาร #${node.id}` : "(จุดแยกทางเดิน)";
-}
-
-function getNodeTypeLabel(node: MapNode): string {
-  return node.is_building ? "อาคาร" : "จุดทางเข้า";
+  return node.is_building ? `อาคาร #${node.id}` : `(${getNodeTypeLabel(node)})`;
 }
 
 export default function SearchableNodeSelect({
@@ -96,7 +93,9 @@ export default function SearchableNodeSelect({
             node.keywords_en,
             node.node_type,
             typeLabel,
-            node.is_building ? "building ตึก" : "entrance ทางเข้า จุดแยก",
+            node.is_building
+              ? "building ตึก"
+              : "entrance waypoint junction elevator stairs ทางเข้า จุดแยก ทางแยก ลิฟต์ บันได ทางเดิน",
           ]
             .filter(Boolean)
             .join(" ")
@@ -374,7 +373,7 @@ export default function SearchableNodeSelect({
                       },
                       {
                         id: "entrance",
-                        label: "จุดทางเข้า",
+                        label: "จุดทางเข้า / ทางแยก",
                         count: typeCounts.entrance,
                       },
                     ] as const

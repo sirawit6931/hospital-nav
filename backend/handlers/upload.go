@@ -3,6 +3,7 @@ package handlers
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,8 +16,9 @@ import (
 )
 
 const (
-	uploadDir         = "uploads"
-	maxUploadFileSize = 10 << 20 // 10 MB
+	uploadDir                 = "uploads"
+	maxUploadFileSize         = 10 << 20           // 10 MB
+	maxUploadRequestBodyBytes = maxUploadFileSize + (1 << 20) // +1 MB for multipart headers/boundaries
 )
 
 var allowedImageExtensions = map[string]bool{
@@ -43,12 +45,34 @@ func randomHexSuffix(numBytes int) (string, error) {
 }
 
 // UploadImage receives a building photo, stores it in backend/uploads, and returns its accessible URL.
+// Shared by both POST /api/admin/upload and POST /api/admin/announcements/upload.
 func UploadImage(c *gin.Context) {
+	if c.Request.Body == nil {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "Image file is required (use form field 'file' or 'image')",
+		})
+		return
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxUploadRequestBodyBytes)
+
 	fileHeader, err := c.FormFile("file")
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+				"error": "File size exceeds maximum limit of 10MB",
+			})
+			return
+		}
 		// Fallback to form field "image" for flexibility with clients.
 		fileHeader, err = c.FormFile("image")
 		if err != nil {
+			if errors.As(err, &maxBytesErr) {
+				c.JSON(http.StatusRequestEntityTooLarge, gin.H{
+					"error": "File size exceeds maximum limit of 10MB",
+				})
+				return
+			}
 			c.JSON(http.StatusBadRequest, gin.H{
 				"error": "Image file is required (use form field 'file' or 'image')",
 			})

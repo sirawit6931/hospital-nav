@@ -3,6 +3,8 @@ import type { Category, MapNode, RouteResponse } from "./api";
 // Real Sakon Nakhon Hospital campus center (OSM way/494975554, Charoen Muang Rd.)
 export const HOSPITAL_CENTER: [number, number] = [17.1633, 104.1580];
 export const HOSPITAL_DEFAULT_ZOOM = 16.5;
+/** Standard hospital walking speed (matches Backend route.go Phase 2B). */
+export const DEFAULT_WALKING_SPEED_M_PER_MIN = 65;
 
 export const ESRI_SATELLITE_URL =
   "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}";
@@ -101,6 +103,31 @@ export function normalizeStatusHexColor(raw?: string | null): string {
   return trimmed.toLowerCase();
 }
 
+/**
+ * Normalizes a building `service_status` into the canonical API enum value
+ * (`open`, `open_24h`, `maintenance`) matching backend `normalizeServiceStatus`,
+ * while preserving custom freeform labels trimmed to 120 Unicode code points.
+ */
+export function normalizeServiceStatusForApi(raw?: string | null): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return "open";
+  const lower = trimmed.toLowerCase();
+  if (lower === "open" || lower === "normal" || trimmed === "เปิดบริการปกติ") {
+    return "open";
+  }
+  if (lower === "open_24h" || lower === "24h" || trimmed === "เปิด 24 ชั่วโมง") {
+    return "open_24h";
+  }
+  if (lower === "maintenance" || trimmed === "ปิดปรับปรุง") {
+    return "maintenance";
+  }
+  const chars = Array.from(trimmed);
+  if (chars.length > 120) {
+    return chars.slice(0, 120).join("");
+  }
+  return trimmed;
+}
+
 function buildStatusColorTokens(hex: string): {
   dotStyle: { backgroundColor: string };
   badgeStyle: { backgroundColor: string; borderColor: string; color: string };
@@ -152,7 +179,9 @@ export function resolveBuildingStatus(
   let badgeCls = "text-slate-700 bg-slate-100 border-slate-200";
   let isCustom = true;
 
-  if (!trimmed || trimmed === "open" || trimmed === "normal" || trimmed === "เปิดบริการปกติ") {
+  const lowerTrimmed = trimmed.toLowerCase();
+
+  if (!trimmed || lowerTrimmed === "open" || lowerTrimmed === "normal" || trimmed === "เปิดบริการปกติ") {
     label = "เปิดบริการปกติ";
     labelEn = "Open";
     presetKey = "open";
@@ -161,7 +190,7 @@ export function resolveBuildingStatus(
     dotCls = "bg-emerald-500";
     badgeCls = "text-[#047857] bg-emerald-50 border-emerald-200";
     isCustom = false;
-  } else if (trimmed === "open_24h" || trimmed === "24h" || trimmed === "เปิด 24 ชั่วโมง") {
+  } else if (lowerTrimmed === "open_24h" || lowerTrimmed === "24h" || trimmed === "เปิด 24 ชั่วโมง") {
     label = "เปิด 24 ชั่วโมง";
     labelEn = "Open 24 Hours";
     presetKey = "open_24h";
@@ -170,7 +199,7 @@ export function resolveBuildingStatus(
     dotCls = "bg-rose-500";
     badgeCls = "text-[#BE123C] bg-rose-50 border-rose-200";
     isCustom = false;
-  } else if (trimmed === "maintenance" || trimmed === "ปิดปรับปรุง") {
+  } else if (lowerTrimmed === "maintenance" || trimmed === "ปิดปรับปรุง") {
     label = "ปิดปรับปรุง";
     labelEn = "Under Maintenance";
     presetKey = "maintenance";
@@ -196,7 +225,7 @@ export function resolveBuildingStatus(
     } else if (
       trimmed.includes("24") ||
       trimmed.includes("ฉุกเฉิน") ||
-      lower.includes("er")
+      /\ber\b/i.test(trimmed)
     ) {
       tone = "rose";
       inferredHex = "#e11d48";
@@ -584,7 +613,10 @@ export function formatDistanceAndTime(distanceMeters: number): {
   combinedLabel: string;
 } {
   const roundedMeters = Math.max(0, Math.round(distanceMeters));
-  const walkMin = Math.max(1, Math.round(roundedMeters / 80));
+  const walkMin = Math.max(
+    1,
+    Math.round(roundedMeters / DEFAULT_WALKING_SPEED_M_PER_MIN)
+  );
   const distanceLabel =
     roundedMeters >= 1000
       ? `${(roundedMeters / 1000).toFixed(2)} กม.`

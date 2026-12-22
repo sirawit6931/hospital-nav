@@ -153,6 +153,13 @@ export function LanguageProvider({
 
     const fromLang: AppLanguage = targetLang === "en" ? "th" : "en";
 
+    const requested = requestedSetsRef.current[targetLang];
+    const releaseChunkForRetry = (keys: string[]) => {
+      for (const key of keys) {
+        requested.delete(key);
+      }
+    };
+
     // Send in chunks of 25 to stay safely within /api/translate MAX_BATCH (30)
     for (let i = 0; i < batch.length; i += 25) {
       const chunk = batch.slice(i, i + 25);
@@ -162,18 +169,24 @@ export function LanguageProvider({
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ texts: chunk, from: fromLang, to: targetLang }),
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          releaseChunkForRetry(chunk);
+          continue;
+        }
         const data = (await res.json()) as {
           translations?: Record<string, string>;
         };
-        if (data?.translations) {
+        if (data?.translations && typeof data.translations === "object") {
           const added = setDynamicTranslations(data.translations, targetLang);
           if (added > 0) {
             setTranslationVersion((v) => v + 1);
           }
+        } else {
+          releaseChunkForRetry(chunk);
         }
       } catch {
-        // Ignore network errors gracefully; original/fallback text stays visible
+        // Release failed keys so they can be retried later when connectivity recovers
+        releaseChunkForRetry(chunk);
       }
     }
   }, []);

@@ -21,7 +21,7 @@ import {
   X,
   type LucideIcon,
 } from "lucide-react";
-import type { Category, MapNode, QuickMenuButton } from "@/lib/api";
+import type { Category, Department, MapNode, QuickMenuButton } from "@/lib/api";
 import { useLanguage } from "@/contexts/LanguageContext";
 import { classifyBuilding } from "@/lib/hospital";
 import { getBuildingName, translateText } from "@/lib/hospitalTranslations";
@@ -128,8 +128,15 @@ interface FloatingSearchOverlayProps {
   onSubmit: (query: string) => void;
   onClear: () => void;
   onFocusSearch?: () => void;
-  onSelectSuggestion: (building: MapNode, fillText: string) => void;
-  onRouteSuggestion: (building: MapNode) => void;
+  onSelectSuggestion: (
+    building: MapNode,
+    fillText: string,
+    matchedDepartment?: Department | null
+  ) => void;
+  onRouteSuggestion: (
+    building: MapNode,
+    matchedDepartment?: Department | null
+  ) => void;
   onSelectPoiChip: (chip: QuickPoiChip) => void;
   onBrandClick?: () => void;
   onOpenMenu?: () => void;
@@ -300,8 +307,9 @@ export default function FloatingSearchOverlay({
       e.preventDefault();
       const picked = suggestions[highlightedIndex];
       if (picked) {
-        onSelectSuggestion(picked.building, picked.primaryText);
-        onRouteSuggestion(picked.building);
+        const matchedDept = picked.matchedDepartment ?? undefined;
+        onSelectSuggestion(picked.building, picked.primaryText, matchedDept);
+        onRouteSuggestion(picked.building, matchedDept);
         setDropdownOpen(false);
         setHighlightedIndex(-1);
       }
@@ -491,8 +499,14 @@ export default function FloatingSearchOverlay({
                       <button
                         type="button"
                         onClick={() => {
-                          onSelectSuggestion(item.building, item.primaryText);
-                          onRouteSuggestion(item.building);
+                          const matchedDept =
+                            item.matchedDepartment ?? undefined;
+                          onSelectSuggestion(
+                            item.building,
+                            item.primaryText,
+                            matchedDept
+                          );
+                          onRouteSuggestion(item.building, matchedDept);
                           setDropdownOpen(false);
                           setHighlightedIndex(-1);
                         }}
@@ -539,8 +553,14 @@ export default function FloatingSearchOverlay({
                         disabled={item.building.is_active === false}
                         onClick={() => {
                           if (item.building.is_active === false) return;
-                          onSelectSuggestion(item.building, item.primaryText);
-                          onRouteSuggestion(item.building);
+                          const matchedDept =
+                            item.matchedDepartment ?? undefined;
+                          onSelectSuggestion(
+                            item.building,
+                            item.primaryText,
+                            matchedDept
+                          );
+                          onRouteSuggestion(item.building, matchedDept);
                           setDropdownOpen(false);
                           setHighlightedIndex(-1);
                         }}

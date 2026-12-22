@@ -6,16 +6,13 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  Clock,
   Footprints,
   Image as ImageIcon,
   Info,
   MapPin,
   Maximize2,
   Navigation,
-  Phone,
   Share2,
-  Stethoscope,
   X,
 } from "lucide-react";
 import {
@@ -35,64 +32,35 @@ import {
   formatDistanceAndTimeLocalized,
   formatFloorCount,
   getBuildingName,
-  getDepartmentName,
   translateFloor,
-  translateHours,
   translateMultiline,
   translateText,
-  type TranslationLang,
 } from "@/lib/hospitalTranslations";
 import BuildingPhotoGalleryModal from "./BuildingPhotoGalleryModal";
+import PublicDepartmentFloorList from "./PublicDepartmentFloorList";
 
 interface BuildingDetailViewProps {
   building: MapNode;
   categories?: Category[];
   originCoords: [number, number];
-  onSelectRoute: (building: MapNode) => void;
+  highlightQuery?: string;
+  selectedTargetDepartment?: Department | null;
+  selectedTargetDepartmentId?: number | null;
+  onSelectRoute: (building: MapNode, department?: Department | null) => void;
+  onNavigateToDepartment?: (building: MapNode, department: Department) => void;
   onBack?: () => void;
   onClose: () => void;
-}
-
-function shortFloorKey(raw: string): string {
-  const cleaned = (raw || "").replace(/^ชั้น\s*/i, "").trim();
-  return cleaned ? `ชั้น ${cleaned}` : "ทั่วไป";
-}
-
-function floorSortOrder(label: string): number {
-  const up = label.replace(/^ชั้น\s*/i, "").trim().toUpperCase();
-  if (up.startsWith("B")) return -1;
-  if (up.startsWith("G")) return 0;
-  const m = up.match(/\d+/);
-  return m ? parseInt(m[0], 10) : 999;
-}
-
-function groupDepartmentsByFloor(depts: Department[], lang: TranslationLang) {
-  const map = new Map<string, Department[]>();
-  for (const d of depts) {
-    const key = shortFloorKey(d.floor);
-    const list = map.get(key) ?? [];
-    list.push(d);
-    map.set(key, list);
-  }
-  return Array.from(map.entries())
-    .sort((a, b) => floorSortOrder(a[0]) - floorSortOrder(b[0]))
-    .map(([key, items]) => ({
-      key,
-      floor:
-        lang === "en"
-          ? key === "ทั่วไป"
-            ? "General"
-            : translateFloor(key, lang)
-          : key,
-      items,
-    }));
 }
 
 export default function BuildingDetailView({
   building,
   categories,
   originCoords,
+  highlightQuery = "",
+  selectedTargetDepartment = null,
+  selectedTargetDepartmentId = null,
   onSelectRoute,
+  onNavigateToDepartment,
   onBack,
   onClose,
 }: BuildingDetailViewProps) {
@@ -184,10 +152,6 @@ export default function BuildingDetailView({
   };
 
   const structuredDepts = building.departments ?? [];
-  const floorGroups = useMemo(
-    () => groupDepartmentsByFloor(structuredDepts, lang),
-    [structuredDepts, lang]
-  );
   const fallbackKeywords = useMemo(
     () =>
       structuredDepts.length === 0
@@ -561,79 +525,27 @@ export default function BuildingDetailView({
           </div>
 
           {/* Floor-by-Floor Departments & Rooms List */}
-          {floorGroups.length > 0 ? (
-            <div className="space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-1.5 min-w-0">
-                  <Stethoscope className="w-4 h-4 text-[#0F766E] shrink-0" />
-                  <span className="truncate">
-                    {t("แผนกและห้องตรวจแยกตามชั้น", "Departments & Clinics by Floor")}
-                  </span>
-                </h3>
-                <span className="text-[11px] font-semibold text-slate-400 shrink-0 whitespace-nowrap">
-                  {t(
-                    `${structuredDepts.length} แผนก`,
-                    `${structuredDepts.length} ${structuredDepts.length === 1 ? "dept" : "depts"}`
-                  )}
-                </span>
-              </div>
-
-              <div className="space-y-2">
-                {floorGroups.map((fg) => (
-                  <div
-                    key={`detail-fl-${building.id}-${fg.key}`}
-                    className="rounded-2xl bg-white border border-slate-200/85 overflow-hidden"
-                  >
-                    <div className="px-3.5 py-2 bg-slate-50/90 border-b border-slate-100 flex items-center justify-between gap-2">
-                      <span className="text-xs font-bold text-[#0F766E] truncate">
-                        {fg.floor}
-                      </span>
-                      <span className="text-[11px] font-medium text-slate-400 shrink-0 whitespace-nowrap">
-                        {t(
-                          `${fg.items.length} รายการ`,
-                          `${fg.items.length} ${fg.items.length === 1 ? "item" : "items"}`
-                        )}
-                      </span>
-                    </div>
-                    <ul className="divide-y divide-slate-100">
-                      {fg.items.map((dept) => (
-                        <li
-                          key={`detail-dept-${dept.id}`}
-                          className="px-3.5 py-2.5 space-y-1"
-                        >
-                          <div className="text-[13px] font-semibold text-[#0F172A] leading-snug">
-                            {getDepartmentName(dept, lang)}
-                          </div>
-                          {(dept.operating_hours || dept.phone) && (
-                            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11.5px] text-slate-500">
-                              {dept.operating_hours && (
-                                <span className="inline-flex items-center gap-1">
-                                  <Clock className="w-3 h-3 text-slate-400 shrink-0" />
-                                  <span>{translateHours(dept.operating_hours, lang)}</span>
-                                </span>
-                              )}
-                              {dept.phone && (
-                                <a
-                                  href={`tel:${dept.phone.replace(/[^0-9+*#]/g, "")}`}
-                                  aria-label={t(
-                                    `โทร ${dept.phone}`,
-                                    `Call ${dept.phone}`
-                                  )}
-                                  className="inline-flex items-center gap-1 text-[#0F766E] hover:underline font-medium"
-                                >
-                                  <Phone className="w-3 h-3 shrink-0" />
-                                  <span>{dept.phone}</span>
-                                </a>
-                              )}
-                            </div>
-                          )}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
-              </div>
-            </div>
+          {structuredDepts.length > 0 ? (
+            <PublicDepartmentFloorList
+              departments={structuredDepts}
+              mode="navigate"
+              highlightQuery={highlightQuery}
+              selectedDepartment={selectedTargetDepartment}
+              selectedDepartmentId={
+                selectedTargetDepartment?.id ?? selectedTargetDepartmentId
+              }
+              onNavigateToDepartment={
+                !isBuildingClosed
+                  ? (dept) => {
+                      if (onNavigateToDepartment) {
+                        onNavigateToDepartment(building, dept);
+                      } else {
+                        onSelectRoute(building, dept);
+                      }
+                    }
+                  : undefined
+              }
+            />
           ) : fallbackKeywords.length > 0 ? (
             <div className="space-y-2">
               <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-1.5">

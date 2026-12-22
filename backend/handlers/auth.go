@@ -23,10 +23,31 @@ import (
 )
 
 const (
-	sessionSlidingDuration = 60 * time.Minute
-	maxLoginFailures       = 5
-	loginLockoutDuration   = 15 * time.Minute
+	sessionSlidingDuration  = 60 * time.Minute
+	sessionRememberDuration = 7 * 24 * time.Hour
+	maxLoginFailures        = 5
+	loginLockoutDuration    = 15 * time.Minute
+	maxLoginRateEntries     = 4096
+	maxBcryptPasswordBytes  = 72
 )
+
+var (
+	dummyBcryptOnce sync.Once
+	dummyBcryptHash []byte
+)
+
+func getDummyBcryptHash() []byte {
+	dummyBcryptOnce.Do(func() {
+		h, err := bcrypt.GenerateFromPassword([]byte("hospital-nav-dummy-timing-guard"), bcrypt.DefaultCost)
+		if err == nil {
+			dummyBcryptHash = h
+		} else {
+			// Fallback valid cost-10 bcrypt hash if CSPRNG/bcrypt unexpectedly fails
+			dummyBcryptHash = []byte("$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy")
+		}
+	})
+	return dummyBcryptHash
+}
 
 type loginAttemptRecord struct {
 	failures    int
@@ -74,6 +95,22 @@ func checkLoginRateLimit(ip string) (bool, time.Duration) {
 	return false, 0
 }
 
+func evictOldestLoginAttemptLocked() {
+	var oldestIP string
+	var oldestTime time.Time
+	first := true
+	for ip, rec := range loginRateMap {
+		if first || rec.firstFailed.Before(oldestTime) {
+			oldestIP = ip
+			oldestTime = rec.firstFailed
+			first = false
+		}
+	}
+	if !first {
+		delete(loginRateMap, oldestIP)
+	}
+}
+
 func recordLoginFailure(ip string) (locked bool) {
 	loginRateMu.Lock()
 	defer loginRateMu.Unlock()
@@ -82,6 +119,11 @@ func recordLoginFailure(ip string) (locked bool) {
 	pruneExpiredLoginAttemptsLocked(now)
 	rec, exists := loginRateMap[ip]
 	if !exists || now.Sub(rec.firstFailed) > loginLockoutDuration {
+		if !exists {
+			for len(loginRateMap) >= maxLoginRateEntries {
+				evictOldestLoginAttemptLocked()
+			}
+		}
 		rec = &loginAttemptRecord{
 			failures:    1,
 			firstFailed: now,
@@ -180,6 +222,8 @@ func AdminLogin(c *gin.Context) {
 	var admin models.Admin
 	if err := config.DB.Where("username = ?", req.Username).First(&admin).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// Run dummy bcrypt comparison to mitigate timing-based username enumeration.
+			_ = bcrypt.CompareHashAndPassword(getDummyBcryptHash(), []byte(req.Password))
 			if recordLoginFailure(clientIP) {
 				c.JSON(http.StatusTooManyRequests, gin.H{
 					"error": "กรอกรหัสผ่านผิดเกิน 5 ครั้ง ระบบล็อกชั่วคราว 15 นาที",
@@ -227,12 +271,17 @@ func AdminLogin(c *gin.Context) {
 	}
 
 	now := time.Now()
-	expiresAt := now.Add(sessionSlidingDuration)
+	rememberMe := req.RememberMe
+	sessionDuration := sessionSlidingDuration
+	if rememberMe {
+		sessionDuration = sessionRememberDuration
+	}
+	expiresAt := now.Add(sessionDuration)
 
 	session := models.AdminSession{
 		ID:         sessionID,
 		AdminID:    admin.ID,
-		RememberMe: false,
+		RememberMe: rememberMe,
 		ExpiresAt:  expiresAt,
 		Revoked:    false,
 	}
@@ -243,7 +292,7 @@ func AdminLogin(c *gin.Context) {
 		return
 	}
 
-	signedToken, err := signAdminJWT(secret, sessionID, admin.ID, admin.Username, false, expiresAt)
+	signedToken, err := signAdminJWT(secret, sessionID, admin.ID, admin.Username, rememberMe, expiresAt)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": "ไม่สามารถสร้างโทเคนยืนยันตัวตนได้",
@@ -252,11 +301,11 @@ func AdminLogin(c *gin.Context) {
 	}
 
 	clearLoginFailures(clientIP)
-	setAdminSessionCookie(c, signedToken, false, expiresAt)
+	setAdminSessionCookie(c, signedToken, rememberMe, expiresAt)
 
 	c.JSON(http.StatusOK, gin.H{
 		"expires_at":  expiresAt.Format(time.RFC3339),
-		"remember_me": false,
+		"remember_me": rememberMe,
 		"admin": gin.H{
 			"id":       admin.ID,
 			"username": admin.Username,
@@ -355,6 +404,19 @@ type changePasswordRequest struct {
 	NewPassword     string `json:"new_password" binding:"required"`
 }
 
+func validateNewPassword(newPassword, currentPassword string) error {
+	if len([]rune(newPassword)) < 8 {
+		return errors.New("รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 8 ตัวอักษร")
+	}
+	if len(newPassword) > maxBcryptPasswordBytes {
+		return errors.New("รหัสผ่านใหม่ต้องมีความยาวไม่เกิน 72 ไบต์")
+	}
+	if newPassword == currentPassword {
+		return errors.New("รหัสผ่านใหม่ต้องแตกต่างจากรหัสผ่านเดิม")
+	}
+	return nil
+}
+
 // AdminChangePassword allows the currently authenticated admin to update their password
 // after verifying the current password and enforcing minimum strength.
 func AdminChangePassword(c *gin.Context) {
@@ -375,15 +437,9 @@ func AdminChangePassword(c *gin.Context) {
 		return
 	}
 
-	if len([]rune(req.NewPassword)) < 8 {
+	if err := validateNewPassword(req.NewPassword, req.CurrentPassword); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "รหัสผ่านใหม่ต้องมีความยาวอย่างน้อย 8 ตัวอักษร",
-		})
-		return
-	}
-	if req.NewPassword == req.CurrentPassword {
-		c.JSON(http.StatusBadRequest, gin.H{
-			"error": "รหัสผ่านใหม่ต้องแตกต่างจากรหัสผ่านเดิม",
+			"error": err.Error(),
 		})
 		return
 	}

@@ -24,6 +24,10 @@ const (
 	snapIndoorPenaltyM        = 15.0
 	snapUpperFloorPenaltyM    = 25.0
 	snapFallbackTargetPenalty = 50.0
+	// snapScoreWeight weights off-path snap distance + floor/indoor/fallback penalties above
+	// on-path walking cost so users are not routed diagonally across buildings/lawns to skip
+	// a nearby walkway corner, while a significantly shorter total path still beats a detour.
+	snapScoreWeight = 6.0
 )
 
 func parseBoolQuery(raw string) bool {
@@ -185,6 +189,11 @@ func filterEffectiveActiveEdges(
 	activeDegree := make(map[uint]int)
 	for _, e := range allEdges {
 		if !e.IsActive {
+			continue
+		}
+		// Exclude edges connected to inactive buildings so dead-end Orange arrival points
+		// linked only to a walkway + their closed building get degree 1 and are pruned.
+		if disabledBuildingIDs[e.FromNode] || disabledBuildingIDs[e.ToNode] {
 			continue
 		}
 		activeDegree[e.FromNode]++
@@ -471,6 +480,22 @@ func selectReachableSnapEdge(
 		limit = snapTopKCandidates
 	}
 
+	var bestSelection *snapEdgeSelection
+	bestEffectiveTotal := math.Inf(1)
+	bestDistFromUser := math.Inf(1)
+
+	consider := func(sel snapEdgeSelection, effectiveTotal float64) {
+		if bestSelection == nil ||
+			effectiveTotal < bestEffectiveTotal ||
+			(effectiveTotal == bestEffectiveTotal && sel.DistFromUserM < bestDistFromUser) ||
+			(effectiveTotal == bestEffectiveTotal && sel.DistFromUserM == bestDistFromUser && sel.Edge.ID < bestSelection.Edge.ID) {
+			copied := sel
+			bestSelection = &copied
+			bestEffectiveTotal = effectiveTotal
+			bestDistFromUser = sel.DistFromUserM
+		}
+	}
+
 	for i := 0; i < limit; i++ {
 		cand := candidates[i]
 		pathA, distA, costA, okA := findShortestPathFromGraphNodeToTargetWithOptions(
@@ -484,11 +509,15 @@ func selectReachableSnapEdge(
 		if opts.PreferCovered && cand.Edge.IsCovered {
 			edgeFactor = services.CoveredWalkwayFactor
 		}
-		totalCostA := cand.DistToAM*edgeFactor + costA
-		totalCostB := cand.DistToBM*edgeFactor + costB
+		// cand.Score = DistFromUserM + upper-floor/indoor/fallback penalty. Weighting it by
+		// snapScoreWeight preserves nearest-walkway & ground-outdoor preference (avoiding
+		// corner-cutting via triangle inequality) while letting a much shorter total route win.
+		snapWeighted := cand.Score * snapScoreWeight
+		totalCostA := snapWeighted + cand.DistToAM*edgeFactor + costA
+		totalCostB := snapWeighted + cand.DistToBM*edgeFactor + costB
 
 		if okA && (!okB || totalCostA <= totalCostB) {
-			return &snapEdgeSelection{
+			consider(snapEdgeSelection{
 				StartNode:        nodeMap[cand.Edge.FromNode],
 				Edge:             cand.Edge,
 				SnapLat:          cand.SnapLat,
@@ -497,10 +526,9 @@ func selectReachableSnapEdge(
 				SnapDistToStartM: cand.DistToAM,
 				Path:             pathA,
 				TotalDistanceM:   distA,
-			}, true
-		}
-		if okB {
-			return &snapEdgeSelection{
+			}, totalCostA)
+		} else if okB {
+			consider(snapEdgeSelection{
 				StartNode:        nodeMap[cand.Edge.ToNode],
 				Edge:             cand.Edge,
 				SnapLat:          cand.SnapLat,
@@ -509,10 +537,13 @@ func selectReachableSnapEdge(
 				SnapDistToStartM: cand.DistToBM,
 				Path:             pathB,
 				TotalDistanceM:   distB,
-			}, true
+			}, totalCostB)
 		}
 	}
 
+	if bestSelection != nil {
+		return bestSelection, true
+	}
 	return nil, false
 }
 

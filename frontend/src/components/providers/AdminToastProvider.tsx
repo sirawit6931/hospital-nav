@@ -167,7 +167,7 @@ export function AdminToastProvider({
       {/* Enterprise Bottom-Right (Desktop) / Bottom-Center (Mobile) Toast Stack */}
       <div
         aria-label="การแจ้งเตือนระบบ"
-        className="fixed bottom-4 inset-x-4 md:inset-x-auto md:bottom-5 md:right-5 z-[80] flex flex-col gap-2 items-center md:items-end pointer-events-none"
+        className="fixed bottom-20 inset-x-4 md:inset-x-auto md:bottom-5 md:right-5 z-[1500] flex flex-col gap-2 items-center md:items-end pointer-events-none"
       >
         {toasts.map((toast) => (
           <AdminToastItem

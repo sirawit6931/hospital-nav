@@ -14,7 +14,6 @@ import {
   MapPin,
   Navigation,
   SearchCheck,
-  Stethoscope,
   X,
 } from "lucide-react";
 import {
@@ -29,6 +28,7 @@ import {
   extractDepartmentItems,
   resolveBuildingStatus,
 } from "@/lib/hospital";
+import { groupDepartmentsByFloor } from "@/lib/departmentGrouping";
 import { findMatchingDepartments } from "@/lib/search";
 import { useLanguage } from "@/contexts/LanguageContext";
 import {
@@ -39,8 +39,8 @@ import {
   translateFloor,
   translateMultiline,
   translateText,
-  type TranslationLang,
 } from "@/lib/hospitalTranslations";
+import PublicDepartmentFloorList from "./PublicDepartmentFloorList";
 
 interface BuildingCardProps {
   building: MapNode;
@@ -48,59 +48,12 @@ interface BuildingCardProps {
   originCoords: [number, number];
   isSelected: boolean;
   searchQuery?: string;
-  onSelectRoute: (building: MapNode) => void;
+  onSelectRoute: (building: MapNode, department?: Department | null) => void;
   onFocusOnMap?: (building: MapNode) => void;
   onOpenDetail?: (building: MapNode) => void;
 }
 
 const DEFAULT_VISIBLE_FLOORS = 4;
-
-function shortFloorKey(raw: string): string {
-  const cleaned = (raw || "").replace(/^ชั้น\s*/i, "").trim();
-  return cleaned || "ทั่วไป";
-}
-
-function floorSortOrder(label: string): number {
-  const up = label.toUpperCase();
-  if (up.startsWith("B")) return -1;
-  if (up.startsWith("G")) return 0;
-  const m = up.match(/\d+/);
-  return m ? parseInt(m[0], 10) : 999;
-}
-
-function groupDepartmentsByFloor(depts: Department[], lang: TranslationLang) {
-  const map = new Map<string, Department[]>();
-  for (const d of depts) {
-    const key = shortFloorKey(d.floor);
-    const list = map.get(key) ?? [];
-    list.push(d);
-    map.set(key, list);
-  }
-  return Array.from(map.entries())
-    .sort((a, b) => floorSortOrder(a[0]) - floorSortOrder(b[0]))
-    .map(([floor, items]) => {
-      const isGeneral = floor === "ทั่วไป";
-      const gridLabel =
-        lang === "en"
-          ? isGeneral
-            ? "General"
-            : translateFloor(floor, lang)
-          : floor;
-      const modalLabel =
-        lang === "en"
-          ? isGeneral
-            ? "General"
-            : translateFloor(floor, lang)
-          : `ชั้น ${floor}`;
-      return {
-        floor,
-        gridLabel,
-        modalLabel,
-        items,
-        summary: items.map((d) => getDepartmentName(d, lang)).join(", "),
-      };
-    });
-}
 
 export default function BuildingCard({
   building,
@@ -112,7 +65,7 @@ export default function BuildingCard({
   onFocusOnMap,
   onOpenDetail,
 }: BuildingCardProps) {
-  const { lang, t } = useLanguage();
+  const { lang, t, translationVersion } = useLanguage();
   const [showAllFloors, setShowAllFloors] = useState(false);
   const [detailModalOpen, setDetailModalOpen] = useState(false);
   const [galleryIdx, setGalleryIdx] = useState(0);
@@ -122,10 +75,22 @@ export default function BuildingCard({
   const subtitleText = translateText(badge.subtitle, lang);
   const images = useMemo(() => getBuildingImages(building), [building]);
   const structuredDepts = building.departments ?? [];
-  const floorGroups = useMemo(
-    () => groupDepartmentsByFloor(structuredDepts, lang),
-    [structuredDepts, lang]
-  );
+  const floorGroups = useMemo(() => {
+    void translationVersion;
+    return groupDepartmentsByFloor(structuredDepts).map((group) => ({
+      key: group.key,
+      gridLabel:
+        lang === "en"
+          ? group.isCustom
+            ? translateFloor(group.shortLabelEn, lang) ||
+              translateText(group.shortLabelEn, lang)
+            : group.shortLabelEn
+          : group.shortLabelTh,
+      summary: group.departments
+        .map((d) => getDepartmentName(d, lang))
+        .join(", "),
+    }));
+  }, [structuredDepts, lang, translationVersion]);
   const matchedDepts = useMemo(
     () => (searchQuery.trim() ? findMatchingDepartments(building, searchQuery) : []),
     [building, searchQuery]
@@ -207,17 +172,27 @@ export default function BuildingCard({
                 const deptFloor = d.floor ? translateFloor(d.floor, lang) : "";
                 const deptName = getDepartmentName(d, lang);
                 return (
-                  <span
+                  <button
                     key={`hit-${d.id}`}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border border-teal-200 text-xs font-bold text-[#0F172A] max-w-full min-w-0"
+                    type="button"
+                    disabled={isBuildingClosed}
+                    onClick={() => {
+                      if (!isBuildingClosed) onSelectRoute(building, d);
+                    }}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border border-teal-200 text-xs font-bold text-[#0F172A] max-w-full min-w-0 transition-colors ${
+                      isBuildingClosed
+                        ? "opacity-70 cursor-not-allowed"
+                        : "hover:bg-teal-50 hover:border-teal-400 cursor-pointer"
+                    }`}
                   >
+                    <Navigation className="w-3 h-3 text-[#0F766E] shrink-0" />
                     {deptFloor && (
                       <span className="text-[#0F766E] shrink-0 whitespace-nowrap">
                         {deptFloor} •
                       </span>
                     )}
                     <span className="truncate">{deptName}</span>
-                  </span>
+                  </button>
                 );
               })}
             </div>
@@ -306,11 +281,11 @@ export default function BuildingCard({
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1.5">
               {visibleFloorGroups.map((fg) => (
                 <div
-                  key={`${building.id}-fl-${fg.floor}`}
+                  key={`${building.id}-fl-${fg.key}`}
                   className="text-[12.5px] leading-snug text-slate-700 min-w-0 truncate"
                   title={`${fg.gridLabel}: ${fg.summary}`}
                 >
-                  <span className="font-bold text-[#0F172A] mr-1">
+                  <span className="font-bold text-[#0F172A] mr-1 whitespace-nowrap">
                     {fg.gridLabel}:
                   </span>
                   <span>{fg.summary}</span>
@@ -394,7 +369,12 @@ export default function BuildingCard({
               type="button"
               disabled={isBuildingClosed}
               onClick={() => {
-                if (!isBuildingClosed) onSelectRoute(building);
+                if (!isBuildingClosed) {
+                  onSelectRoute(
+                    building,
+                    matchedDepts.length === 1 ? matchedDepts[0] : undefined
+                  );
+                }
               }}
               className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${isBuildingClosed
                   ? "bg-slate-200 text-slate-500 cursor-not-allowed"
@@ -550,37 +530,19 @@ export default function BuildingCard({
               )}
 
               {/* Floor-by-Floor Rooms & Departments */}
-              {floorGroups.length > 0 && (
-                <div className="space-y-2.5">
-                  <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-1.5">
-                    <Stethoscope className="w-4 h-4 text-[#0F766E]" />
-                    <span>
-                      {t("แผนกและห้องแยกตามชั้น", "Departments & Rooms by Floor")}
-                    </span>
-                  </h3>
-                  <div className="space-y-2">
-                    {floorGroups.map((fg) => (
-                      <div
-                        key={`modal-fl-${fg.floor}`}
-                        className="rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-1.5"
-                      >
-                        <span className="inline-block px-2 py-0.5 rounded-md bg-[#0F766E] text-white text-[11px] font-bold">
-                          {fg.modalLabel}
-                        </span>
-                        <div className="flex flex-wrap gap-1.5">
-                          {fg.items.map((dept) => (
-                            <span
-                              key={`modal-dept-${dept.id}`}
-                              className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-xs font-semibold text-slate-800"
-                            >
-                              {getDepartmentName(dept, lang)}
-                            </span>
-                          ))}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                </div>
+              {structuredDepts.length > 0 && (
+                <PublicDepartmentFloorList
+                  departments={structuredDepts}
+                  highlightQuery={searchQuery}
+                  onNavigateToDepartment={
+                    !isBuildingClosed
+                      ? (dept) => {
+                          setDetailModalOpen(false);
+                          onSelectRoute(building, dept);
+                        }
+                      : undefined
+                  }
+                />
               )}
 
               {/* Indoor Guide */}

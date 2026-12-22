@@ -17,6 +17,8 @@ import {
   X,
 } from "lucide-react";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
+import { partitionQuickMenuBuildingIds } from "@/utils/adminHelpers";
 import {
   api,
   extractApiError,
@@ -42,6 +44,7 @@ interface QuickMenuFormState {
 
 interface QuickMenuManagerProps {
   buildings: MapNode[];
+  isLoadingBuildings?: boolean;
   quickMenus: QuickMenuButton[];
   onQuickMenusChange?: (
     updater: (prev: QuickMenuButton[]) => QuickMenuButton[]
@@ -52,6 +55,7 @@ interface QuickMenuManagerProps {
 
 export default function QuickMenuManager({
   buildings,
+  isLoadingBuildings = false,
   quickMenus,
   onQuickMenusChange,
   onReload,
@@ -59,9 +63,51 @@ export default function QuickMenuManager({
 }: QuickMenuManagerProps) {
   const confirm = useConfirm();
   const [modal, setModal] = useState<QuickMenuFormState | null>(null);
+  const [initialModalSnapshot, setInitialModalSnapshot] = useState<
+    string | null
+  >(null);
+  const [staleBuildingIds, setStaleBuildingIds] = useState<number[]>([]);
   const [buildingSearch, setBuildingSearch] = useState("");
   const [isSaving, setIsSaving] = useState(false);
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  const isModalDirty = useMemo(
+    () =>
+      Boolean(
+        modal &&
+          initialModalSnapshot !== null &&
+          JSON.stringify(modal) !== initialModalSnapshot
+      ),
+    [modal, initialModalSnapshot]
+  );
+
+  useUnsavedGuard("admin-quick-menu-modal", {
+    isDirty: isModalDirty,
+    title: "ยังไม่ได้บันทึกปุ่มเมนูลัด",
+    description: modal
+      ? `ปุ่มเมนูลัด${modal.id !== null ? "ที่กำลังแก้ไข" : "ใหม่"}: ${modal.label.trim() || "ยังไม่ระบุชื่อ"}`
+      : "มีการแก้ไขปุ่มเมนูลัดค้างอยู่ ต้องการออกโดยไม่บันทึกใช่หรือไม่?",
+    confirmLabel: "ออกโดยไม่บันทึก",
+    cancelLabel: "อยู่ต่อเพื่อบันทึก",
+  });
+
+  const handleCloseModal = async () => {
+    if (isSaving) return;
+    if (isModalDirty) {
+      const ok = await confirm({
+        variant: "warning",
+        title: "ยังไม่ได้บันทึกปุ่มเมนูลัด",
+        description:
+          "มีการแก้ไขข้อมูลปุ่มเมนูลัดค้างอยู่ ต้องการปิดหน้าต่างโดยไม่บันทึกใช่หรือไม่?",
+        confirmLabel: "ปิดโดยไม่บันทึก",
+        cancelLabel: "แก้ไขต่อ",
+      });
+      if (!ok) return;
+    }
+    setModal(null);
+    setInitialModalSnapshot(null);
+    setStaleBuildingIds([]);
+  };
 
   const buildingById = useMemo(() => {
     const map = new Map<number, MapNode>();
@@ -96,8 +142,7 @@ export default function QuickMenuManager({
       (max, item) => Math.max(max, item.sort_order || 0),
       0
     );
-    setBuildingSearch("");
-    setModal({
+    const nextModal: QuickMenuFormState = {
       id: null,
       label: "",
       label_en: "",
@@ -106,25 +151,32 @@ export default function QuickMenuManager({
       building_ids: [],
       sort_order: maxOrder + 1,
       is_active: true,
-    });
+    };
+    setBuildingSearch("");
+    setStaleBuildingIds([]);
+    setModal(nextModal);
+    setInitialModalSnapshot(JSON.stringify(nextModal));
   };
 
   const openEditModal = (item: QuickMenuButton) => {
     setBuildingSearch("");
-    setModal({
+    const { validIds, staleIds } = partitionQuickMenuBuildingIds(
+      item.building_ids,
+      buildingById
+    );
+    const nextModal: QuickMenuFormState = {
       id: item.id,
       label: item.label || "",
       label_en: item.label_en || "",
       icon: item.icon || "Building2",
       icon_color: item.icon_color || "#0F766E",
-      building_ids: Array.isArray(item.building_ids)
-        ? item.building_ids.filter(
-            (id) => typeof id === "number" && buildingById.has(id)
-          )
-        : [],
+      building_ids: validIds,
       sort_order: item.sort_order ?? 0,
       is_active: item.is_active !== false,
-    });
+    };
+    setStaleBuildingIds(isLoadingBuildings ? [] : staleIds);
+    setModal(nextModal);
+    setInitialModalSnapshot(JSON.stringify(nextModal));
   };
 
   const toggleBuildingId = (buildingId: number) => {
@@ -183,6 +235,8 @@ export default function QuickMenuManager({
         showToast("success", `บันทึกการแก้ไข "${trimmedLabel}" เรียบร้อยแล้ว`);
       }
       setModal(null);
+      setInitialModalSnapshot(null);
+      setStaleBuildingIds([]);
       await onReload();
     } catch (err) {
       showToast(
@@ -355,12 +409,14 @@ export default function QuickMenuManager({
         <div className="space-y-2.5">
           {sortedMenus.map((item, idx) => {
             const Icon = getQuickMenuIcon(item.icon);
-            const ids = Array.isArray(item.building_ids)
-              ? item.building_ids
-              : [];
-            const boundBuildings = ids
+            const { validIds, staleIds } = partitionQuickMenuBuildingIds(
+              item.building_ids,
+              buildingById
+            );
+            const boundBuildings = validIds
               .map((id) => buildingById.get(id))
               .filter((b): b is MapNode => Boolean(b));
+            const visibleStaleCount = isLoadingBuildings ? 0 : staleIds.length;
             const isBusy = busyId === item.id;
 
             return (
@@ -438,6 +494,16 @@ export default function QuickMenuManager({
                           <span className="px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
                             <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
                             <span>เปิดแสดงอยู่แต่ยังไม่ผูกตึก</span>
+                          </span>
+                        )}
+
+                        {visibleStaleCount > 0 && (
+                          <span
+                            title={`ไม่พบรหัสอาคารในเวอร์ชันปัจจุบัน: ${staleIds.map((id) => `#${id}`).join(", ")}`}
+                            className="px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0"
+                          >
+                            <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
+                            <span>รหัสเก่าไม่พบ {visibleStaleCount} รายการ</span>
                           </span>
                         )}
                       </div>
@@ -591,7 +657,7 @@ export default function QuickMenuManager({
               </div>
               <button
                 type="button"
-                onClick={() => setModal(null)}
+                onClick={() => void handleCloseModal()}
                 className="w-9 h-9 rounded-xl hover:bg-slate-200/70 text-slate-500 flex items-center justify-center shrink-0 cursor-pointer"
                 aria-label="ปิดหน้าต่าง"
               >
@@ -797,6 +863,22 @@ export default function QuickMenuManager({
                     )}
                   </div>
 
+                  {/* Stale Building IDs Warning */}
+                  {!isLoadingBuildings && staleBuildingIds.length > 0 && (
+                    <div
+                      role="status"
+                      className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2.5 text-[11.5px] text-amber-900 leading-relaxed"
+                    >
+                      <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                      <span>
+                        พบรหัสอาคารเก่าที่ไม่พบในเวอร์ชันปัจจุบัน{" "}
+                        <strong>{staleBuildingIds.length} รายการ</strong> (
+                        {staleBuildingIds.map((id) => `#${id}`).join(", ")})
+                        และจะถูกนำออกเมื่อบันทึก
+                      </span>
+                    </div>
+                  )}
+
                   {/* Selected Building Pills or Empty-Selection Notice */}
                   {modal.building_ids.length > 0 ? (
                     <div className="flex flex-wrap gap-1.5 p-2.5 rounded-xl bg-teal-50/70 border border-teal-200/80">
@@ -912,7 +994,7 @@ export default function QuickMenuManager({
               <div className="px-5 pt-3.5 pb-[calc(0.875rem+env(safe-area-inset-bottom))] border-t border-slate-200 bg-slate-50/80 flex items-center justify-end gap-2 shrink-0">
                 <button
                   type="button"
-                  onClick={() => setModal(null)}
+                  onClick={() => void handleCloseModal()}
                   disabled={isSaving}
                   className="h-10 px-4 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
                 >

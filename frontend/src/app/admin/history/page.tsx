@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { api, extractApiError, type AuditLog } from "@/lib/api";
+import { canRollbackAuditLog } from "@/utils/adminHelpers";
 
 interface PaginatedAuditLogsResponse {
   items: AuditLog[];
@@ -22,6 +23,7 @@ interface PaginatedAuditLogsResponse {
 }
 
 const AUDIT_PAGE_SIZE = 50;
+const AUDIT_SCOPED_PAGE_SIZE = 200;
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
 
@@ -118,9 +120,11 @@ export default function AdminHistoryPage() {
         setIsLoading(true);
       }
       try {
+        const pageSize =
+          scopeFilter === "all" ? AUDIT_PAGE_SIZE : AUDIT_SCOPED_PAGE_SIZE;
         const params: Record<string, string> = {
           paginate: "1",
-          limit: String(AUDIT_PAGE_SIZE),
+          limit: String(pageSize),
           offset: String(nextOffset),
         };
         if (searchText.trim()) params.q = searchText.trim();
@@ -155,7 +159,7 @@ export default function AdminHistoryPage() {
         }
       }
     },
-    [searchText, selectedDate, showToast]
+    [searchText, selectedDate, scopeFilter, showToast]
   );
 
   const handleLoadMore = useCallback(() => {
@@ -337,7 +341,11 @@ export default function AdminHistoryPage() {
           )}
 
           <span className="text-xs text-slate-400 tabular-nums ml-auto">
-            {isLoading ? "กำลังโหลด..." : `แสดง ${filteredLogs.length} รายการ`}
+            {isLoading
+              ? "กำลังโหลด..."
+              : scopeFilter !== "all" && hasMore
+                ? `กรองพบ ${filteredLogs.length} รายการ (จากที่โหลดแล้ว ${logs.length} / ${totalLogs})`
+                : `แสดง ${filteredLogs.length} รายการ`}
           </span>
         </div>
 
@@ -361,13 +369,36 @@ export default function AdminHistoryPage() {
               ))}
             </div>
           ) : groupedLogs.length === 0 ? (
-            <div className="py-12 px-4 text-center text-xs text-slate-500 space-y-1">
+            <div className="py-12 px-4 text-center text-xs text-slate-500 space-y-2">
               <p className="font-medium text-slate-700">
-                ไม่พบประวัติการแก้ไขที่ตรงกับเงื่อนไข
+                {scopeFilter !== "all" && hasMore
+                  ? `ยังไม่พบรายการที่ตรงกับตัวกรองใน ${logs.length} รายการล่าสุด`
+                  : "ไม่พบประวัติการแก้ไขที่ตรงกับเงื่อนไข"}
               </p>
               <p className="text-slate-400">
-                รายการแก้ไขข้อมูลตึก แผนก หมวดหมู่ และแผนที่ 3D จะแสดงที่นี่โดยอัตโนมัติ
+                {scopeFilter !== "all" && hasMore
+                  ? `ยังมีประวัติบนเซิร์ฟเวอร์อีก ${totalLogs - logs.length} รายการ กดปุ่มด้านล่างเพื่อโหลดเพิ่มและกรองต่อ`
+                  : "รายการแก้ไขข้อมูลตึก แผนก หมวดหมู่ และแผนที่ 3D จะแสดงที่นี่โดยอัตโนมัติ"}
               </p>
+              {scopeFilter !== "all" && hasMore && (
+                <button
+                  type="button"
+                  onClick={handleLoadMore}
+                  disabled={isLoadingMore}
+                  className="mt-1 h-8 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-60 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  {isLoadingMore ? (
+                    <Loader2 size={13} className="animate-spin text-teal-700" />
+                  ) : (
+                    <ChevronDown size={13} className="text-slate-500" />
+                  )}
+                  <span>
+                    {isLoadingMore
+                      ? "กำลังโหลดเพิ่มเติม..."
+                      : "โหลดเพิ่มเพื่อกรองต่อ"}
+                  </span>
+                </button>
+              )}
             </div>
           ) : (
             groupedLogs.map((group, groupIdx) => (
@@ -385,8 +416,7 @@ export default function AdminHistoryPage() {
 
                 <div>
                   {group.items.map((item) => {
-                    const canRollback =
-                      !item.is_rolled_back && item.action_type !== "rollback";
+                    const canRollback = canRollbackAuditLog(item);
                     return (
                       <article
                         key={item.id}

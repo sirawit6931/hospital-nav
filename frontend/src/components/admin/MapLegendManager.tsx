@@ -20,6 +20,7 @@ import {
   X,
 } from "lucide-react";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
   api,
   DEFAULT_MAP_LEGEND_ITEMS,
@@ -128,6 +129,15 @@ export default function MapLegendManager({
     () => serializeDrafts(drafts) !== baselineSnapshot,
     [drafts, baselineSnapshot]
   );
+
+  useUnsavedGuard("admin-map-legend", {
+    isDirty,
+    title: "ยังไม่ได้บันทึกคำอธิบายสีแผนที่",
+    description:
+      "มีการแก้ไขรายการคำอธิบายสีแผนที่ค้างอยู่ ต้องการออกโดยไม่บันทึกใช่หรือไม่?",
+    confirmLabel: "ออกโดยไม่บันทึก",
+    cancelLabel: "อยู่ต่อเพื่อบันทึก",
+  });
 
   // Quick-pick swatches aggregated from building categories, 3D dataset, and 3D overrides
   // Normalized to uppercase #RRGGBB before deduplicating.

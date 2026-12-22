@@ -250,7 +250,8 @@ func AppendSurveyTrack(c *gin.Context) {
 
 	existingPts, err := parseSurveyPoints(track.PointsJSON)
 	if err != nil {
-		existingPts = [][2]float64{}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ข้อมูลพิกัดเดิมของรอยเดินเสียหาย ไม่สามารถต่อท้ายได้"})
+		return
 	}
 
 	combined := make([][2]float64, 0, len(existingPts)+len(req.PointsJSON))
@@ -416,8 +417,14 @@ func MergeSurveyTracks(c *gin.Context) {
 			return err
 		}
 		if req.DeleteOriginals {
-			if err := tx.Where("id IN ?", req.TrackIDs).Delete(&models.SurveyTrack{}).Error; err != nil {
-				return err
+			mergedSourceIDs := make([]uint, 0, len(segments))
+			for _, seg := range segments {
+				mergedSourceIDs = append(mergedSourceIDs, seg.track.ID)
+			}
+			if len(mergedSourceIDs) > 0 {
+				if err := tx.Where("id IN ?", mergedSourceIDs).Delete(&models.SurveyTrack{}).Error; err != nil {
+					return err
+				}
 			}
 		}
 		return nil

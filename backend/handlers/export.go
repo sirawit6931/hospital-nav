@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,7 +29,46 @@ const (
 	maxBackupRestoreBytes      = 25 << 20 // 25 MB max backup restore JSON size
 )
 
-var validMap3DVersionKeyPattern = regexp.MustCompile(`^v[1-9][0-9]*$`)
+var (
+	validMap3DVersionKeyPattern = regexp.MustCompile(`^v[1-9][0-9]*$`)
+	map3DVersionFilenamePattern = regexp.MustCompile(`^custom_3d_overrides_v([1-9][0-9]*)\.json$`)
+)
+
+// cleanupStaleMap3DVersionFilesUnlocked removes custom_3d_overrides_v*.json files whose version ID
+// is not present in keepVersionIDs. Caller must hold map3DMu.Lock().
+func cleanupStaleMap3DVersionFilesUnlocked(dir string, keepVersionIDs map[uint]bool) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("[BackupRestore] Warning: failed to scan %s for stale 3D files: %v", dir, err)
+		}
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		matches := map3DVersionFilenamePattern.FindStringSubmatch(entry.Name())
+		if len(matches) != 2 {
+			continue
+		}
+		vid64, parseErr := strconv.ParseUint(matches[1], 10, 64)
+		if parseErr != nil || vid64 == 0 {
+			continue
+		}
+		if keepVersionIDs[uint(vid64)] {
+			continue
+		}
+		fullPath := filepath.Join(dir, entry.Name())
+		if rmErr := os.Remove(fullPath); rmErr != nil && !os.IsNotExist(rmErr) {
+			log.Printf("[BackupRestore] Warning: failed to remove stale 3D file %s: %v", fullPath, rmErr)
+			continue
+		}
+		removed++
+	}
+	return removed
+}
 
 // BackupPayload defines the complete JSON backup structure exported by GET /api/admin/export.
 type BackupPayload struct {
@@ -179,49 +220,48 @@ func ExportAllBackup(c *gin.Context) {
 	mapLegendItems := make([]models.MapLegendItem, 0)
 	quickMenus := make([]models.QuickMenuButton, 0)
 
-	if err := config.DB.Order("id ASC").Find(&versions).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล map_versions ได้"})
-		return
-	}
-	if err := config.DB.Order("id ASC").Find(&nodes).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล map_nodes ได้"})
-		return
-	}
-	if err := config.DB.Order("id ASC").Find(&edges).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล map_edges ได้"})
-		return
-	}
-	if err := config.DB.Order("sort_order ASC, id ASC").Find(&categories).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล categories ได้"})
-		return
-	}
-	if err := config.DB.Order("id ASC").Find(&departments).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล departments ได้"})
-		return
-	}
-	if err := config.DB.Order("id ASC").Find(&servicePoints).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล service_points ได้"})
-		return
-	}
-	if err := config.DB.Order("id ASC").Find(&announcements).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล announcements ได้"})
-		return
-	}
-	if err := config.DB.Order("id ASC").Find(&surveyTracks).Error; err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล survey_tracks ได้"})
-		return
-	}
-	if config.DB.Migrator().HasTable(&models.MapLegendItem{}) {
-		if err := config.DB.Order("sort_order ASC, id ASC").Find(&mapLegendItems).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล map_legend_items ได้"})
-			return
+	// Run all 10 table reads inside a single REPEATABLE READ read-only transaction for a consistent snapshot.
+	exportErr := config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Order("id ASC").Find(&versions).Error; err != nil {
+			return fmt.Errorf("map_versions: %w", err)
 		}
-	}
-	if config.DB.Migrator().HasTable(&models.QuickMenuButton{}) {
-		if err := config.DB.Order("sort_order ASC, id ASC").Find(&quickMenus).Error; err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูล quick_menu_buttons ได้"})
-			return
+		if err := tx.Order("id ASC").Find(&nodes).Error; err != nil {
+			return fmt.Errorf("map_nodes: %w", err)
 		}
+		if err := tx.Order("id ASC").Find(&edges).Error; err != nil {
+			return fmt.Errorf("map_edges: %w", err)
+		}
+		if err := tx.Order("sort_order ASC, id ASC").Find(&categories).Error; err != nil {
+			return fmt.Errorf("categories: %w", err)
+		}
+		if err := tx.Order("id ASC").Find(&departments).Error; err != nil {
+			return fmt.Errorf("departments: %w", err)
+		}
+		if err := tx.Order("id ASC").Find(&servicePoints).Error; err != nil {
+			return fmt.Errorf("service_points: %w", err)
+		}
+		if err := tx.Order("id ASC").Find(&announcements).Error; err != nil {
+			return fmt.Errorf("announcements: %w", err)
+		}
+		if err := tx.Order("id ASC").Find(&surveyTracks).Error; err != nil {
+			return fmt.Errorf("survey_tracks: %w", err)
+		}
+		if tx.Migrator().HasTable(&models.MapLegendItem{}) {
+			if err := tx.Order("sort_order ASC, id ASC").Find(&mapLegendItems).Error; err != nil {
+				return fmt.Errorf("map_legend_items: %w", err)
+			}
+		}
+		if tx.Migrator().HasTable(&models.QuickMenuButton{}) {
+			if err := tx.Order("sort_order ASC, id ASC").Find(&quickMenus).Error; err != nil {
+				return fmt.Errorf("quick_menu_buttons: %w", err)
+			}
+		}
+		return nil
+	}, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if exportErr != nil {
+		log.Printf("[BackupExport] Failed to export snapshot: %v", exportErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกข้อมูลสำรองได้"})
+		return
 	}
 
 	map3D := defaultMap3DPayload()
@@ -368,10 +408,44 @@ func parseAndValidateBackupRestorePayload(raw []byte) (*parsedBackupRestore, err
 		return nil, err
 	}
 
-	// Validate coordinates on all map nodes
+	// Enforce exactly 1 live version when map_versions are present (legacy backups omitting map_versions stay allowed)
+	if res.HasMapVersions && len(res.MapVersions) > 0 {
+		liveCount := 0
+		for _, v := range res.MapVersions {
+			if v.IsLive {
+				liveCount++
+			}
+		}
+		if liveCount != 1 {
+			return nil, fmt.Errorf("ไฟล์สำรองต้องมีเวอร์ชันที่เปิดใช้งานจริง (is_live = true) เพียง 1 เวอร์ชันเท่านั้น (พบ %d เวอร์ชัน)", liveCount)
+		}
+	}
+
+	// Validate coordinates on all map nodes and index node versions for edge validation
+	nodeVersionByID := make(map[uint]uint, len(res.MapNodes))
 	for i, n := range res.MapNodes {
 		if err := validateMap3DCoordinates(n.Lat, n.Lng); err != nil {
 			return nil, fmt.Errorf("พิกัดของจุดแผนที่ลำดับที่ %d (ID %d) ไม่ถูกต้อง", i+1, n.ID)
+		}
+		if n.ID > 0 {
+			nodeVersionByID[n.ID] = n.VersionID
+		}
+	}
+
+	// Reject self-loops and cross-version edges in the backup payload
+	for i, e := range res.MapEdges {
+		if e.FromNode == e.ToNode {
+			return nil, fmt.Errorf("เส้นทางลำดับที่ %d (ID %d) เชื่อมจุด #%d เข้าหาตัวเอง (self-loop)", i+1, e.ID, e.FromNode)
+		}
+		fromVer, hasFrom := nodeVersionByID[e.FromNode]
+		toVer, hasTo := nodeVersionByID[e.ToNode]
+		if hasFrom && hasTo {
+			if fromVer != toVer {
+				return nil, fmt.Errorf("เส้นทางลำดับที่ %d (ID %d) เชื่อมข้ามเวอร์ชันแผนที่ (จุด #%d v%d → จุด #%d v%d)", i+1, e.ID, e.FromNode, fromVer, e.ToNode, toVer)
+			}
+			if e.VersionID > 0 && fromVer > 0 && e.VersionID != fromVer {
+				return nil, fmt.Errorf("เส้นทางลำดับที่ %d (ID %d) ระบุ version_id=%d ไม่ตรงกับจุดปลายทาง (v%d)", i+1, e.ID, e.VersionID, fromVer)
+			}
 		}
 	}
 
@@ -438,6 +512,10 @@ func resyncSerialSequenceTx(tx *gorm.DB, tableName string) error {
 // RestoreBackup atomically restores hospital navigation data from a JSON backup inside
 // a single PostgreSQL transaction without touching admin accounts, sessions, or audit logs.
 func RestoreBackup(c *gin.Context) {
+	if c.Request.Body == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ไม่พบไฟล์สำรองข้อมูลในคำขอ"})
+		return
+	}
 	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxBackupRestoreBytes)
 	rawBody, err := io.ReadAll(c.Request.Body)
 	if err != nil {
@@ -470,10 +548,13 @@ func RestoreBackup(c *gin.Context) {
 		"map_3d_versions":    0,
 	}
 	skippedTables := make([]string, 0)
+	var restoredVersionIDs map[uint]bool
+	var restoredLiveVersionID uint
 
 	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
 		hasLegendTable := tx.Migrator().HasTable(&models.MapLegendItem{})
 		hasQuickMenuTable := tx.Migrator().HasTable(&models.QuickMenuButton{})
+		hasNodeAliasTable := tx.Migrator().HasTable(&models.NodeIDAlias{})
 
 		// 1. Delete existing rows in foreign-key-safe order (never touching admins, admin_sessions, audit_logs, system_migrations)
 		if err := tx.Exec("DELETE FROM map_edges").Error; err != nil {
@@ -496,6 +577,11 @@ func RestoreBackup(c *gin.Context) {
 		}
 		if err := tx.Exec("DELETE FROM map_nodes").Error; err != nil {
 			return fmt.Errorf("ล้างข้อมูล map_nodes ไม่สำเร็จ: %w", err)
+		}
+		if hasNodeAliasTable {
+			if err := tx.Exec("DELETE FROM node_id_aliases").Error; err != nil {
+				return fmt.Errorf("ล้างข้อมูล node_id_aliases ไม่สำเร็จ: %w", err)
+			}
 		}
 		if parsed.HasQuickMenus && hasQuickMenuTable {
 			if err := tx.Exec("DELETE FROM quick_menu_buttons").Error; err != nil {
@@ -521,17 +607,7 @@ func RestoreBackup(c *gin.Context) {
 		var fallbackVersionID uint
 
 		if parsed.HasMapVersions && len(parsed.MapVersions) > 0 {
-			hasLive := false
 			for _, v := range parsed.MapVersions {
-				if v.IsLive {
-					hasLive = true
-					break
-				}
-			}
-			for i, v := range parsed.MapVersions {
-				if i == 0 && !hasLive {
-					v.IsLive = true
-				}
 				createdAt := v.CreatedAt
 				if createdAt.IsZero() {
 					createdAt = time.Now()
@@ -595,6 +671,9 @@ func RestoreBackup(c *gin.Context) {
 				}
 			}
 		}
+
+		restoredVersionIDs = validVersionIDs
+		restoredLiveVersionID = fallbackVersionID
 
 		resolveVersionID := func(vid uint) uint {
 			if vid > 0 && validVersionIDs[vid] {
@@ -739,7 +818,7 @@ func RestoreBackup(c *gin.Context) {
 						?, ?, ?, ?, ?, ?,
 						ST_MakeLine(a.geom, b.geom)
 					FROM map_nodes AS a, map_nodes AS b
-					WHERE a.id = ? AND b.id = ?
+					WHERE a.id = ? AND b.id = ? AND a.id <> b.id AND a.version_id = b.version_id
 				`,
 					edge.ID, vid,
 					edge.DistanceM, edge.DistanceM,
@@ -761,7 +840,7 @@ func RestoreBackup(c *gin.Context) {
 						?, ?, ?, ?, ?, ?,
 						ST_MakeLine(a.geom, b.geom)
 					FROM map_nodes AS a, map_nodes AS b
-					WHERE a.id = ? AND b.id = ?
+					WHERE a.id = ? AND b.id = ? AND a.id <> b.id AND a.version_id = b.version_id
 				`,
 					vid,
 					edge.DistanceM, edge.DistanceM,
@@ -1002,15 +1081,21 @@ func RestoreBackup(c *gin.Context) {
 	})
 
 	if txErr != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": fmt.Sprintf("ไม่สามารถกู้คืนข้อมูลได้: %v", txErr)})
+		log.Printf("[BackupRestore] Transaction failed: %v", txErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถกู้คืนข้อมูลจากไฟล์สำรองได้ กรุณาตรวจสอบไฟล์สำรองหรือบันทึกของเซิร์ฟเวอร์"})
 		return
 	}
 
 	InvalidateAllRouteGraphCache()
 
-	// Restore 3D overrides files safely after DB transaction commits (map3d reads directly from disk under map3DMu)
-	if parsed.HasMap3DOverrides || parsed.HasMap3DVersions {
+	// Restore 3D overrides files and prune stale version files safely after DB transaction commits
+	if parsed.HasMap3DOverrides || parsed.HasMap3DVersions || parsed.HasMapVersions {
 		map3DMu.Lock()
+		if len(restoredVersionIDs) > 0 {
+			if removed := cleanupStaleMap3DVersionFilesUnlocked(map3DOverridesDir, restoredVersionIDs); removed > 0 {
+				log.Printf("[BackupRestore] Removed %d stale custom_3d_overrides_v*.json file(s)", removed)
+			}
+		}
 		if parsed.HasMap3DOverrides {
 			if err := writeMap3DPayloadUnlocked(map3DOverridesFile, parsed.Map3DOverrides); err != nil {
 				log.Printf("[BackupRestore] Warning: failed to write %s: %v", map3DOverridesFile, err)
@@ -1024,6 +1109,13 @@ func RestoreBackup(c *gin.Context) {
 					continue
 				}
 				restoredCounts["map_3d_versions"]++
+			}
+		}
+		if parsed.HasMap3DVersions && !parsed.HasMap3DOverrides && restoredLiveVersionID > 0 {
+			if livePayload, readErr := readMap3DPayloadUnlocked(restoredLiveVersionID); readErr == nil {
+				if writeErr := writeMap3DPayloadUnlocked(map3DOverridesFile, livePayload); writeErr != nil {
+					log.Printf("[BackupRestore] Warning: failed to sync legacy 3D file from v%d: %v", restoredLiveVersionID, writeErr)
+				}
 			}
 		}
 		map3DMu.Unlock()

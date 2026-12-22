@@ -12,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 
 	"hospital-nav-backend/config"
 	"hospital-nav-backend/keywords"
@@ -194,6 +195,48 @@ func isNullJSONB(b models.JSONB) bool {
 	return s == "" || s == "null" || s == "{}"
 }
 
+type rollbackClientError struct {
+	status  int
+	message string
+}
+
+func (e rollbackClientError) Error() string {
+	return e.message
+}
+
+func newRollbackErr(status int, message string) error {
+	return rollbackClientError{status: status, message: message}
+}
+
+func parseEdgeSplitRollbackPayload(beforeJSON, afterJSON models.JSONB) (models.MapEdge, splitEdgeResponse, []uint, error) {
+	if isNullJSONB(beforeJSON) || isNullJSONB(afterJSON) {
+		return models.MapEdge{}, splitEdgeResponse{}, nil, newRollbackErr(http.StatusBadRequest, "ข้อมูลการแบ่งเส้นทางไม่ครบถ้วน ไม่สามารถย้อนกลับได้")
+	}
+	var before models.MapEdge
+	if err := json.Unmarshal(beforeJSON, &before); err != nil {
+		return models.MapEdge{}, splitEdgeResponse{}, nil, newRollbackErr(http.StatusBadRequest, "ข้อมูลเส้นทางเดิมก่อนแบ่งไม่ถูกต้อง")
+	}
+	var after splitEdgeResponse
+	if err := json.Unmarshal(afterJSON, &after); err != nil {
+		return models.MapEdge{}, splitEdgeResponse{}, nil, newRollbackErr(http.StatusBadRequest, "ข้อมูลผลลัพธ์การแบ่งเส้นทางไม่ถูกต้อง")
+	}
+	if before.ID == 0 || before.FromNode == 0 || before.ToNode == 0 || after.Node.ID == 0 {
+		return models.MapEdge{}, splitEdgeResponse{}, nil, newRollbackErr(http.StatusBadRequest, "ข้อมูลรหัสจุดหรือเส้นทางของการแบ่งไม่ครบถ้วน")
+	}
+	childEdgeIDs := make([]uint, 0, len(after.Edges))
+	seen := make(map[uint]bool, len(after.Edges))
+	for _, e := range after.Edges {
+		if e.ID > 0 && !seen[e.ID] {
+			seen[e.ID] = true
+			childEdgeIDs = append(childEdgeIDs, e.ID)
+		}
+	}
+	if len(childEdgeIDs) == 0 {
+		return models.MapEdge{}, splitEdgeResponse{}, nil, newRollbackErr(http.StatusBadRequest, "ไม่พบรหัสเส้นทางย่อยที่เกิดจากการแบ่ง")
+	}
+	return before, after, childEdgeIDs, nil
+}
+
 // RollbackAuditLog restores the entity state stored in before_json (or reverses create/delete)
 // and records a new rollback entry in audit_logs.
 func RollbackAuditLog(c *gin.Context) {
@@ -204,30 +247,26 @@ func RollbackAuditLog(c *gin.Context) {
 	}
 
 	var logRow models.AuditLog
-	if err := config.DB.First(&logRow, id).Error; err != nil {
-		if errors.Is(err, gorm.ErrRecordNotFound) {
-			c.JSON(http.StatusNotFound, gin.H{"error": "ไม่พบรายการประวัติที่ต้องการย้อนกลับ"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถดึงข้อมูลประวัติได้"})
-		return
-	}
-
-	if logRow.IsRolledBack {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "รายการนี้ถูกย้อนกลับค่าเดิมไปแล้ว"})
-		return
-	}
-	if logRow.ActionType == "rollback" {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "ไม่สามารถย้อนกลับซ้ำบนรายการย้อนกลับได้"})
-		return
-	}
-
-	isCreate := strings.HasSuffix(logRow.ActionType, "_create")
-	isDelete := strings.HasSuffix(logRow.ActionType, "_delete")
 	var deletedNodeForPostCleanup *models.MapNode
 	var restoredLiveVersionID uint
 
 	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&logRow, id).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return newRollbackErr(http.StatusNotFound, "ไม่พบรายการประวัติที่ต้องการย้อนกลับ")
+			}
+			return err
+		}
+		if logRow.IsRolledBack {
+			return newRollbackErr(http.StatusConflict, "รายการนี้ถูกย้อนกลับค่าเดิมไปแล้ว")
+		}
+		if logRow.ActionType == "rollback" {
+			return newRollbackErr(http.StatusBadRequest, "ไม่สามารถย้อนกลับซ้ำบนรายการย้อนกลับได้")
+		}
+
+		isCreate := strings.HasSuffix(logRow.ActionType, "_create")
+		isDelete := strings.HasSuffix(logRow.ActionType, "_delete")
+
 		switch logRow.EntityType {
 		case "node":
 			if isCreate {
@@ -244,11 +283,11 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 			} else {
 				if isNullJSONB(logRow.BeforeJSON) {
-					return errors.New("ไม่มีข้อมูลก่อนแก้ไขสำหรับย้อนกลับ")
+					return newRollbackErr(http.StatusBadRequest, "ไม่มีข้อมูลก่อนแก้ไขสำหรับย้อนกลับ")
 				}
 				var before models.MapNode
 				if err := json.Unmarshal(logRow.BeforeJSON, &before); err != nil {
-					return fmt.Errorf("ข้อมูลก่อนแก้ไขไม่ถูกต้อง: %w", err)
+					return newRollbackErr(http.StatusBadRequest, "ข้อมูลก่อนแก้ไขไม่ถูกต้อง")
 				}
 				beforeImgJSON := string(before.ImageURLs)
 				if strings.TrimSpace(beforeImgJSON) == "" || strings.TrimSpace(beforeImgJSON) == "null" {
@@ -256,10 +295,12 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 				if isDelete {
 					if err := tx.Exec(`
-						INSERT INTO map_nodes (id, version_id, name, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
-						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
+						INSERT INTO map_nodes (id, version_id, name, name_en, is_building, is_active, node_type, floor, building_node_id, badge_label, floor_range, service_status, status_color, category_id, keywords, indoor_guide, image_url, image_urls, lat, lng, geom)
+						VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ST_SetSRID(ST_MakePoint(?, ?), 4326))
 						ON CONFLICT (id) DO UPDATE SET
+							version_id = EXCLUDED.version_id,
 							name = EXCLUDED.name,
+							name_en = EXCLUDED.name_en,
 							is_building = EXCLUDED.is_building,
 							is_active = EXCLUDED.is_active,
 							node_type = EXCLUDED.node_type,
@@ -278,17 +319,21 @@ func RollbackAuditLog(c *gin.Context) {
 							lng = EXCLUDED.lng,
 							geom = EXCLUDED.geom
 					`,
-						before.ID, before.VersionID, before.Name, before.IsBuilding, before.IsActive,
+						before.ID, before.VersionID, before.Name, before.NameEn, before.IsBuilding, before.IsActive,
 						before.NodeType, before.Floor, before.BuildingNodeID,
 						before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.StatusColor, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
 					).Error; err != nil {
 						return err
 					}
+					if err := resyncSerialSequenceTx(tx, "map_nodes"); err != nil {
+						return err
+					}
 				} else {
 					res := tx.Exec(`
 						UPDATE map_nodes
 						SET name = ?,
+						    name_en = ?,
 						    is_building = ?,
 						    is_active = ?,
 						    node_type = ?,
@@ -308,7 +353,7 @@ func RollbackAuditLog(c *gin.Context) {
 						    geom = ST_SetSRID(ST_MakePoint(?, ?), 4326)
 						WHERE id = ?
 					`,
-						before.Name, before.IsBuilding, before.IsActive, before.NodeType, before.Floor, before.BuildingNodeID,
+						before.Name, before.NameEn, before.IsBuilding, before.IsActive, before.NodeType, before.Floor, before.BuildingNodeID,
 						before.BadgeLabel, before.FloorRange, before.ServiceStatus, before.StatusColor, before.CategoryID,
 						before.Keywords, before.IndoorGuide, before.ImageURL, beforeImgJSON, before.Lat, before.Lng, before.Lng, before.Lat,
 						logRow.EntityID,
@@ -317,7 +362,7 @@ func RollbackAuditLog(c *gin.Context) {
 						return res.Error
 					}
 					if res.RowsAffected == 0 {
-						return errors.New("ไม่พบอาคาร/จุดพิกัดเดิมในฐานข้อมูลแล้ว")
+						return newRollbackErr(http.StatusNotFound, "ไม่พบอาคาร/จุดพิกัดเดิมในฐานข้อมูลแล้ว")
 					}
 					if before.IsBuilding {
 						if err := tx.Model(&models.MapNode{}).
@@ -343,17 +388,66 @@ func RollbackAuditLog(c *gin.Context) {
 			}
 
 		case "edge":
-			if isCreate {
+			if logRow.ActionType == "edge_split" {
+				before, after, childEdgeIDs, parseErr := parseEdgeSplitRollbackPayload(logRow.BeforeJSON, logRow.AfterJSON)
+				if parseErr != nil {
+					return parseErr
+				}
+				// Guard: refuse rollback if extra edges were attached to the split waypoint node later.
+				var extraEdgeCount int64
+				if err := tx.Model(&models.MapEdge{}).
+					Where("(from_node = ? OR to_node = ?) AND id NOT IN ?", after.Node.ID, after.Node.ID, childEdgeIDs).
+					Count(&extraEdgeCount).Error; err != nil {
+					return err
+				}
+				if extraEdgeCount > 0 {
+					return newRollbackErr(http.StatusConflict, "ไม่สามารถย้อนกลับการแบ่งเส้นทางได้ เนื่องจากมีเส้นทางอื่นเชื่อมเพิ่มที่จุดนี้แล้ว")
+				}
+				if err := tx.Where("id IN ?", childEdgeIDs).Delete(&models.MapEdge{}).Error; err != nil {
+					return err
+				}
+				if err := tx.Delete(&models.MapNode{}, after.Node.ID).Error; err != nil {
+					return err
+				}
+				res := tx.Exec(`
+					INSERT INTO map_edges (
+						id, version_id, from_node, to_node, distance_m, instruction,
+						is_wheelchair_friendly, is_active, is_covered, is_indoor_passthrough, closure_reason, geom
+					)
+					SELECT
+						?, a.version_id, a.id, b.id,
+						ST_Distance(a.geom::geography, b.geom::geography),
+						?, ?, ?, ?, ?, ?,
+						ST_MakeLine(a.geom, b.geom)
+					FROM map_nodes AS a, map_nodes AS b
+					WHERE a.id = ? AND b.id = ?
+					ON CONFLICT (id) DO NOTHING
+				`,
+					before.ID,
+					before.Instruction, before.IsWheelchairFriendly, before.IsActive,
+					before.IsCovered, before.IsIndoorPassthrough, before.ClosureReason,
+					before.FromNode, before.ToNode,
+				)
+				if res.Error != nil {
+					return res.Error
+				}
+				if res.RowsAffected == 0 {
+					return newRollbackErr(http.StatusConflict, "ไม่สามารถคืนค่าเส้นทางเดิมได้เนื่องจากจุดต้นทาง/ปลายทางถูกลบหรือมีเส้นทางเดิมอยู่แล้ว")
+				}
+				if err := resyncSerialSequenceTx(tx, "map_edges"); err != nil {
+					return err
+				}
+			} else if isCreate {
 				if err := tx.Delete(&models.MapEdge{}, logRow.EntityID).Error; err != nil {
 					return err
 				}
 			} else {
 				if isNullJSONB(logRow.BeforeJSON) {
-					return errors.New("ไม่มีข้อมูลเส้นทางก่อนแก้ไขสำหรับย้อนกลับ")
+					return newRollbackErr(http.StatusBadRequest, "ไม่มีข้อมูลเส้นทางก่อนแก้ไขสำหรับย้อนกลับ")
 				}
 				var before models.MapEdge
 				if err := json.Unmarshal(logRow.BeforeJSON, &before); err != nil {
-					return fmt.Errorf("ข้อมูลเส้นทางก่อนแก้ไขไม่ถูกต้อง: %w", err)
+					return newRollbackErr(http.StatusBadRequest, "ข้อมูลเส้นทางก่อนแก้ไขไม่ถูกต้อง")
 				}
 				if isDelete {
 					res := tx.Exec(`
@@ -379,7 +473,10 @@ func RollbackAuditLog(c *gin.Context) {
 						return res.Error
 					}
 					if res.RowsAffected == 0 {
-						return errors.New("ไม่สามารถคืนค่าเส้นทางได้เนื่องจากจุดต้นทางหรือปลายทางถูกลบไปแล้ว")
+						return newRollbackErr(http.StatusConflict, "ไม่สามารถคืนค่าเส้นทางได้เนื่องจากจุดต้นทางหรือปลายทางถูกลบไปแล้ว")
+					}
+					if err := resyncSerialSequenceTx(tx, "map_edges"); err != nil {
+						return err
 					}
 				} else {
 					res := tx.Exec(`
@@ -400,7 +497,7 @@ func RollbackAuditLog(c *gin.Context) {
 						return res.Error
 					}
 					if res.RowsAffected == 0 {
-						return errors.New("ไม่พบเส้นทางเดิมในฐานข้อมูลแล้ว")
+						return newRollbackErr(http.StatusNotFound, "ไม่พบเส้นทางเดิมในฐานข้อมูลแล้ว")
 					}
 				}
 			}
@@ -418,22 +515,25 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 			} else {
 				if isNullJSONB(logRow.BeforeJSON) {
-					return errors.New("ไม่มีข้อมูลแผนกก่อนแก้ไขสำหรับย้อนกลับ")
+					return newRollbackErr(http.StatusBadRequest, "ไม่มีข้อมูลแผนกก่อนแก้ไขสำหรับย้อนกลับ")
 				}
 				var before models.Department
 				if err := json.Unmarshal(logRow.BeforeJSON, &before); err != nil {
-					return fmt.Errorf("ข้อมูลแผนกก่อนแก้ไขไม่ถูกต้อง: %w", err)
+					return newRollbackErr(http.StatusBadRequest, "ข้อมูลแผนกก่อนแก้ไขไม่ถูกต้อง")
 				}
 				before.Keywords = keywords.GenerateDepartmentKeywords(before)
 				if isDelete {
 					if err := tx.Create(&before).Error; err != nil {
 						return err
 					}
+					if err := resyncSerialSequenceTx(tx, "departments"); err != nil {
+						return err
+					}
 					_ = keywords.SyncBuildingKeywords(tx, before.NodeID)
 				} else {
 					var current models.Department
 					_ = tx.First(&current, logRow.EntityID).Error
-					if err := tx.Model(&models.Department{}).Where("id = ?", logRow.EntityID).Updates(map[string]any{
+					res := tx.Model(&models.Department{}).Where("id = ?", logRow.EntityID).Updates(map[string]any{
 						"node_id":         before.NodeID,
 						"category_id":     before.CategoryID,
 						"name":            before.Name,
@@ -441,8 +541,12 @@ func RollbackAuditLog(c *gin.Context) {
 						"operating_hours": before.OperatingHours,
 						"phone":           before.Phone,
 						"keywords":        before.Keywords,
-					}).Error; err != nil {
-						return err
+					})
+					if res.Error != nil {
+						return res.Error
+					}
+					if res.RowsAffected == 0 {
+						return newRollbackErr(http.StatusNotFound, "ไม่พบแผนกเดิมในฐานข้อมูลแล้ว")
 					}
 					_ = keywords.SyncBuildingKeywords(tx, before.NodeID)
 					if current.NodeID > 0 && current.NodeID != before.NodeID {
@@ -453,43 +557,67 @@ func RollbackAuditLog(c *gin.Context) {
 
 		case "category":
 			if isCreate {
-				_ = tx.Model(&models.MapNode{}).Where("category_id = ?", logRow.EntityID).Update("category_id", nil).Error
+				var affectedBuildingIDs []uint
+				if err := tx.Model(&models.MapNode{}).
+					Where("category_id = ? AND is_building = ?", logRow.EntityID, true).
+					Pluck("id", &affectedBuildingIDs).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&models.MapNode{}).Where("category_id = ?", logRow.EntityID).Update("category_id", nil).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&models.Department{}).Where("category_id = ?", logRow.EntityID).Update("category_id", nil).Error; err != nil {
+					return err
+				}
 				if err := tx.Delete(&models.Category{}, logRow.EntityID).Error; err != nil {
 					return err
 				}
+				for _, bID := range affectedBuildingIDs {
+					_ = keywords.SyncBuildingKeywords(tx, bID)
+				}
 			} else {
 				if isNullJSONB(logRow.BeforeJSON) {
-					return errors.New("ไม่มีข้อมูลหมวดหมู่ก่อนแก้ไขสำหรับย้อนกลับ")
+					return newRollbackErr(http.StatusBadRequest, "ไม่มีข้อมูลหมวดหมู่ก่อนแก้ไขสำหรับย้อนกลับ")
 				}
 				var before models.Category
 				if err := json.Unmarshal(logRow.BeforeJSON, &before); err != nil {
-					return fmt.Errorf("ข้อมูลหมวดหมู่ก่อนแก้ไขไม่ถูกต้อง: %w", err)
+					return newRollbackErr(http.StatusBadRequest, "ข้อมูลหมวดหมู่ก่อนแก้ไขไม่ถูกต้อง")
 				}
 				if isDelete {
 					if err := tx.Create(&before).Error; err != nil {
 						return err
 					}
+					if err := resyncSerialSequenceTx(tx, "categories"); err != nil {
+						return err
+					}
 				} else {
-					if err := tx.Model(&models.Category{}).Where("id = ?", logRow.EntityID).Updates(map[string]any{
+					res := tx.Model(&models.Category{}).Where("id = ?", logRow.EntityID).Updates(map[string]any{
 						"name":           before.Name,
 						"slug":           before.Slug,
 						"color_hex":      before.ColorHex,
 						"badge_bg":       before.BadgeBg,
 						"sort_order":     before.SortOrder,
 						"show_in_legend": before.ShowInLegend,
-					}).Error; err != nil {
-						return err
+					})
+					if res.Error != nil {
+						return res.Error
+					}
+					if res.RowsAffected == 0 {
+						return newRollbackErr(http.StatusNotFound, "ไม่พบหมวดหมู่เดิมในฐานข้อมูลแล้ว")
 					}
 				}
 			}
 
 		case "map_legend":
+			if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", mapLegendAdvisoryLockKey).Error; err != nil {
+				return err
+			}
 			if isNullJSONB(logRow.BeforeJSON) {
-				return errors.New("ไม่มีข้อมูลคำอธิบายสีแผนที่ก่อนแก้ไขสำหรับย้อนกลับ")
+				return newRollbackErr(http.StatusBadRequest, "ไม่มีข้อมูลคำอธิบายสีแผนที่ก่อนแก้ไขสำหรับย้อนกลับ")
 			}
 			var beforeItems []models.MapLegendItem
 			if err := json.Unmarshal(logRow.BeforeJSON, &beforeItems); err != nil {
-				return fmt.Errorf("ข้อมูลคำอธิบายสีแผนที่ก่อนแก้ไขไม่ถูกต้อง: %w", err)
+				return newRollbackErr(http.StatusBadRequest, "ข้อมูลคำอธิบายสีแผนที่ก่อนแก้ไขไม่ถูกต้อง")
 			}
 			if err := tx.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&models.MapLegendItem{}).Error; err != nil {
 				return err
@@ -506,16 +634,16 @@ func RollbackAuditLog(c *gin.Context) {
 
 		case "map_version":
 			if logRow.ActionType != "version_publish" {
-				return errors.New("รายการเวอร์ชันแผนที่ประเภทนี้ไม่รองรับการย้อนกลับอัตโนมัติ")
+				return newRollbackErr(http.StatusBadRequest, "รายการเวอร์ชันแผนที่ประเภทนี้ไม่รองรับการย้อนกลับอัตโนมัติ")
 			}
 			if isNullJSONB(logRow.BeforeJSON) {
-				return errors.New("ไม่มีข้อมูลเวอร์ชัน LIVE ก่อนหน้าสำหรับย้อนกลับ")
+				return newRollbackErr(http.StatusBadRequest, "ไม่มีข้อมูลเวอร์ชัน LIVE ก่อนหน้าสำหรับย้อนกลับ")
 			}
 			var beforeMeta struct {
 				PreviousLiveVersionID uint `json:"previous_live_version_id"`
 			}
 			if err := json.Unmarshal(logRow.BeforeJSON, &beforeMeta); err != nil || beforeMeta.PreviousLiveVersionID == 0 {
-				return errors.New("ข้อมูลเวอร์ชัน LIVE ก่อนหน้าไม่ถูกต้องหรือไม่ครบถ้วน")
+				return newRollbackErr(http.StatusBadRequest, "ข้อมูลเวอร์ชัน LIVE ก่อนหน้าไม่ถูกต้องหรือไม่ครบถ้วน")
 			}
 			allVersions, lockErr := lockAllMapVersionsTx(tx)
 			if lockErr != nil {
@@ -534,7 +662,7 @@ func RollbackAuditLog(c *gin.Context) {
 				}
 			}
 			if !foundPrev {
-				return errors.New("ไม่พบเวอร์ชัน LIVE เดิมในระบบแล้ว (อาจถูกลบไปแล้ว)")
+				return newRollbackErr(http.StatusNotFound, "ไม่พบเวอร์ชัน LIVE เดิมในระบบแล้ว (อาจถูกลบไปแล้ว)")
 			}
 			if err := tx.Model(&models.MapVersion{}).Where("is_live = ?", true).Update("is_live", false).Error; err != nil {
 				return err
@@ -553,7 +681,7 @@ func RollbackAuditLog(c *gin.Context) {
 			restoredLiveVersionID = prevVer.ID
 
 		default:
-			return errors.New("ประเภทข้อมูลนี้ยังไม่รองรับการย้อนกลับอัตโนมัติ")
+			return newRollbackErr(http.StatusBadRequest, "ประเภทข้อมูลนี้ยังไม่รองรับการย้อนกลับอัตโนมัติ")
 		}
 
 		// Mark original log as rolled back
@@ -582,7 +710,13 @@ func RollbackAuditLog(c *gin.Context) {
 	})
 
 	if txErr != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": txErr.Error()})
+		var clientErr rollbackClientError
+		if errors.As(txErr, &clientErr) {
+			c.JSON(clientErr.status, gin.H{"error": clientErr.message})
+			return
+		}
+		log.Printf("[Audit] Failed to rollback audit_log #%d: %v", id, txErr)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถย้อนกลับค่าเดิมได้ กรุณาลองใหม่อีกครั้ง"})
 		return
 	}
 

@@ -102,9 +102,17 @@ func GetMapLegend(c *gin.Context) {
 	c.JSON(http.StatusOK, items)
 }
 
+// mapLegendAdvisoryLockKey serializes concurrent SaveMapLegend / rollback transactions
+// under PostgreSQL READ COMMITTED so DELETE + INSERT cannot leave duplicate rows.
+const mapLegendAdvisoryLockKey int64 = 742019
+
 // SaveMapLegend atomically replaces the ordered list of map color legend items inside a DB transaction
 // and records an audit log entry.
 func SaveMapLegend(c *gin.Context) {
+	if c.Request.Body == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ไม่สามารถอ่านข้อมูลคำขอได้"})
+		return
+	}
 	rawBody, err := io.ReadAll(io.LimitReader(c.Request.Body, 1<<20))
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "ไม่สามารถอ่านข้อมูลคำขอได้"})
@@ -127,6 +135,9 @@ func SaveMapLegend(c *gin.Context) {
 	var afterItems []models.MapLegendItem
 
 	txErr := config.DB.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec("SELECT pg_advisory_xact_lock(?)", mapLegendAdvisoryLockKey).Error; err != nil {
+			return err
+		}
 		beforeItems = make([]models.MapLegendItem, 0)
 		if err := tx.Order("sort_order ASC, id ASC").Find(&beforeItems).Error; err != nil {
 			return err

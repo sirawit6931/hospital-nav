@@ -2,7 +2,16 @@
 
 import dynamic from "next/dynamic";
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import {
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   Building2,
   Check,
@@ -24,6 +33,7 @@ import {
   fetchPublicWalkways,
   type Announcement,
   type Category,
+  type Department,
   type MapLegendItem,
   type MapNode,
   type PublicWalkwayEdge,
@@ -58,12 +68,25 @@ import {
   buildActiveNavigationSteps,
   computeRouteProgress,
   extractRouteEdgeIntervals,
+  prefetchNavigationSpeech,
   samplePointAtDistance,
+  setNavigationSpeechPlaybackSpeed,
   speakNavigation,
   stopThaiNavigationSpeech,
   unlockSpeechSynthesis,
+  type NavigationStep,
   type RouteEdgeInterval,
 } from "@/lib/navigation";
+import {
+  formatTourSpeechByVerbosity,
+  getNavigationSpeechSpeedProfile,
+  type SpeechVerbosity,
+} from "@/lib/speechText";
+import {
+  doesDepartmentBelongToBuilding,
+  findMatchingDepartment,
+  resolveNextTargetDepartment,
+} from "@/lib/departmentGrouping";
 import { rankBuildingsByQuery } from "@/lib/search";
 import {
   loadNavigationLandmarks,
@@ -76,6 +99,7 @@ import {
   formatMinutes,
   getBuildingName,
   getCategoryName,
+  needsDynamicTranslation,
   translateCategoryLabel,
   translateText,
 } from "@/lib/hospitalTranslations";
@@ -160,16 +184,45 @@ const REROUTE_OFF_PATH_METERS = REROUTE_DISTANCE_M;
 const REROUTE_MIN_MOVE_METERS = 8;
 const ARRIVAL_THRESHOLD_METERS = ARRIVAL_DISTANCE_M;
 
+const DESKTOP_MEDIA_QUERY = "(min-width: 768px)";
+
+function subscribeDesktopViewport(callback: () => void): () => void {
+  if (typeof window === "undefined") return () => {};
+  const mql = window.matchMedia(DESKTOP_MEDIA_QUERY);
+  if (typeof mql.addEventListener === "function") {
+    mql.addEventListener("change", callback);
+    return () => mql.removeEventListener("change", callback);
+  }
+  mql.addListener(callback);
+  return () => mql.removeListener(callback);
+}
+
+function getDesktopViewportSnapshot(): boolean | null {
+  if (typeof window === "undefined") return null;
+  return window.matchMedia(DESKTOP_MEDIA_QUERY).matches;
+}
+
+function getDesktopViewportServerSnapshot(): boolean | null {
+  return null;
+}
+
 export default function HomePage() {
   return (
     <LanguageProvider>
-      <HomePageContent />
+      <Suspense fallback={<MapLoadingFallback />}>
+        <HomePageContent />
+      </Suspense>
     </LanguageProvider>
   );
 }
 
 function HomePageContent() {
-  const { lang, t, requestTranslations } = useLanguage();
+  const { lang, t, translationVersion, requestTranslations } = useLanguage();
+  const isDesktopViewport = useSyncExternalStore(
+    subscribeDesktopViewport,
+    getDesktopViewportSnapshot,
+    getDesktopViewportServerSnapshot
+  );
   const langRef = useRef(lang);
   useEffect(() => {
     langRef.current = lang;
@@ -206,9 +259,20 @@ function HomePageContent() {
   const [qrBannerDismissed, setQrBannerDismissed] = useState(false);
   const [qrFocusTrigger, setQrFocusTrigger] = useState(0);
   const [isAnnouncementBannerVisible, setIsAnnouncementBannerVisible] = useState(false);
-  const [previewVersionId, setPreviewVersionId] = useState<number | null>(null);
+  const searchParams = useSearchParams();
+  const previewParam = searchParams.get("preview_version_id");
+  const previewVersionId = useMemo<number | null>(() => {
+    if (!previewParam) return null;
+    const parsed = Number(previewParam);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+  }, [previewParam]);
   const hasQrStartNodeRef = useRef<boolean>(false);
-  const previewVersionIdRef = useRef<number | null>(null);
+  const previewVersionIdRef = useRef<number | null>(previewVersionId);
+  const prevPreviewVersionIdRef = useRef<number | null>(previewVersionId);
+  const buildingsRequestSeqRef = useRef<number>(0);
+  const buildingsAbortControllerRef = useRef<AbortController | null>(null);
+  const walkwaysRequestSeqRef = useRef<number>(0);
+  const restoredRouteRef = useRef<RouteResponse | null>(null);
 
   const [gpsStatus, setGpsStatus] = useState<
     "idle" | "locating" | "ready" | "fallback"
@@ -275,6 +339,10 @@ function HomePageContent() {
   const [userHeadingDeg, setUserHeadingDeg] = useState<number>(0);
   const [followUser, setFollowUser] = useState<boolean>(false);
   const [headingUpMode, setHeadingUpMode] = useState<boolean>(false);
+  const headingUpModeRef = useRef<boolean>(false);
+  useEffect(() => {
+    headingUpModeRef.current = headingUpMode;
+  }, [headingUpMode]);
   const [locateTrigger, setLocateTrigger] = useState<number>(0);
   const [compassPermissionVersion, setCompassPermissionVersion] = useState<number>(0);
   const [compassPermissionState, setCompassPermissionState] = useState<
@@ -359,6 +427,8 @@ function HomePageContent() {
   const [originMode, setOriginMode] = useState<"gps" | "building">("gps");
   const [originBuildingId, setOriginBuildingId] = useState<number | null>(null);
   const [targetBuilding, setTargetBuilding] = useState<MapNode | null>(null);
+  const [selectedTargetDepartment, setSelectedTargetDepartment] =
+    useState<Department | null>(null);
   const [focusedNode, setFocusedNode] = useState<MapNode | null>(null);
 
   const [routeData, setRouteData] = useState<RouteResponse | null>(null);
@@ -371,6 +441,10 @@ function HomePageContent() {
   const [mockGpsEnabled, setMockGpsEnabled] = useState(false);
   const [isMockWalking, setIsMockWalking] = useState(false);
   const [mockWalkProgress, setMockWalkProgress] = useState(0);
+  const mockWalkProgressRef = useRef<number>(0);
+  useEffect(() => {
+    mockWalkProgressRef.current = mockWalkProgress;
+  }, [mockWalkProgress]);
 
   // Active Turn-by-Turn Navigation Mode (Google Maps style) + Separate Guided 3D Tour Mode
   const [isNavigating, setIsNavigating] = useState(false);
@@ -399,15 +473,23 @@ function HomePageContent() {
     tourSpeedRef.current = tourSpeed;
   }, [tourSpeed]);
 
+  const mapBuildings = useMemo(
+    () => (allBuildings.length > 0 ? allBuildings : buildings),
+    [allBuildings, buildings]
+  );
+
   useEffect(() => {
     let active = true;
-    loadNavigationLandmarks().then((list) => {
+    loadNavigationLandmarks({
+      previewVersionId,
+      buildings: mapBuildings,
+    }).then((list) => {
       if (active) setLandmarks(list);
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [previewVersionId, mapBuildings]);
 
   const effectiveIsPreviewingRoute =
     isPreviewingRoute &&
@@ -434,6 +516,7 @@ function HomePageContent() {
   }, [nearbyWalkwaySegments]);
   const targetBuildingRef = useRef<MapNode | null>(null);
   const originModeRef = useRef<"gps" | "building">("gps");
+  const originBuildingIdRef = useRef<number | null>(null);
   const mockGpsEnabledRef = useRef<boolean>(false);
   const isMockWalkingRef = useRef<boolean>(false);
   const mapViewModeRef = useRef<MapViewMode>("3d");
@@ -461,6 +544,10 @@ function HomePageContent() {
   }, [originMode]);
 
   useEffect(() => {
+    originBuildingIdRef.current = originBuildingId;
+  }, [originBuildingId]);
+
+  useEffect(() => {
     mockGpsEnabledRef.current = mockGpsEnabled;
   }, [mockGpsEnabled]);
 
@@ -483,6 +570,14 @@ function HomePageContent() {
   useEffect(() => {
     activeRoutePathRef.current = routeData?.path ?? null;
     routeEdgeIntervalsRef.current = extractRouteEdgeIntervals(routeData);
+
+    // Preserve restored active navigation lock state across React 19 StrictMode double-effects
+    // until a genuinely new route reference replaces it or navigation ends.
+    if (routeData && restoredRouteRef.current === routeData) {
+      return;
+    }
+    restoredRouteRef.current = null;
+
     gpsFilterRef.current?.notifyRouteChanged();
     mapControllerRef.current?.resetLiveGlide();
 
@@ -571,7 +666,6 @@ function HomePageContent() {
     setIsSimulatingWalk(false);
     const targetId = targetBuildingRef.current?.id;
     if (
-      !isGuidedTourModeRef.current &&
       targetId !== undefined &&
       dismissedArrivalKeyRef.current !== `${targetId}`
     ) {
@@ -714,7 +808,9 @@ function HomePageContent() {
           : undefined,
         landmarks
       ),
-    [routeData, lang, landmarks]
+    // translationVersion triggers recalculation as soon as /api/translate fills dynamic cache
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [routeData, lang, landmarks, translationVersion]
   );
 
   const navStepsRef = useRef(navSteps);
@@ -858,37 +954,81 @@ function HomePageContent() {
     return gpsStatus === "ready"
       ? t("ตำแหน่งปัจจุบัน (GPS)", "Current Location (GPS)")
       : t("จุดเริ่มต้น รพ.สกลนคร", "Sakon Nakhon Hospital Entrance");
-  }, [mockGpsEnabled, originMode, originBuilding, gpsStatus, lang, t]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [mockGpsEnabled, originMode, originBuilding, gpsStatus, lang, t, translationVersion]);
 
-  const fetchBuildings = useCallback(async (queryText: string) => {
-    setIsLoadingBuildings(true);
-    setBuildingsError(null);
-    try {
-      const params: Record<string, string | number> = {};
-      if (queryText) params.q = queryText;
-      if (previewVersionIdRef.current) {
-        params.preview_version_id = previewVersionIdRef.current;
+  const fetchBuildings = useCallback(
+    async (queryText: string, versionOverride?: number | null) => {
+      const reqSeq = ++buildingsRequestSeqRef.current;
+      buildingsAbortControllerRef.current?.abort();
+      const controller = new AbortController();
+      buildingsAbortControllerRef.current = controller;
+
+      setIsLoadingBuildings(true);
+      setBuildingsError(null);
+      try {
+        const params: Record<string, string | number> = {};
+        if (queryText) params.q = queryText;
+        const effectivePreviewId =
+          versionOverride !== undefined
+            ? versionOverride
+            : previewVersionIdRef.current;
+        if (effectivePreviewId) {
+          params.preview_version_id = effectivePreviewId;
+        }
+        const res = await api.get<MapNode[]>("/api/buildings", {
+          params: Object.keys(params).length > 0 ? params : undefined,
+          signal: controller.signal,
+        });
+        if (
+          controller.signal.aborted ||
+          reqSeq !== buildingsRequestSeqRef.current
+        ) {
+          return;
+        }
+        const list = Array.isArray(res.data) ? res.data : [];
+        setBuildings(list);
+        if (!queryText) {
+          setAllBuildings(list);
+        }
+      } catch (err: unknown) {
+        const maybeErr = err as { code?: string; name?: string };
+        if (
+          controller.signal.aborted ||
+          reqSeq !== buildingsRequestSeqRef.current ||
+          maybeErr?.code === "ERR_CANCELED" ||
+          maybeErr?.name === "CanceledError" ||
+          maybeErr?.name === "AbortError"
+        ) {
+          return;
+        }
+        setBuildingsError(
+          extractApiError(
+            err,
+            langRef.current === "en"
+              ? "Unable to load buildings at this time"
+              : "ไม่สามารถดึงรายชื่ออาคารได้ในขณะนี้"
+          )
+        );
+      } finally {
+        if (reqSeq === buildingsRequestSeqRef.current) {
+          if (buildingsAbortControllerRef.current === controller) {
+            buildingsAbortControllerRef.current = null;
+          }
+          setIsLoadingBuildings(false);
+        }
       }
-      const res = await api.get<MapNode[]>("/api/buildings", {
-        params: Object.keys(params).length > 0 ? params : undefined,
-      });
-      const list = Array.isArray(res.data) ? res.data : [];
-      setBuildings(list);
-      if (!queryText) {
-        setAllBuildings(list);
+    },
+    []
+  );
+
+  const loadWalkways = useCallback((versionId: number | null) => {
+    const reqSeq = ++walkwaysRequestSeqRef.current;
+    void fetchPublicWalkways(versionId).then((edges) => {
+      if (reqSeq === walkwaysRequestSeqRef.current) {
+        setWalkwayEdges(edges);
       }
-    } catch (err) {
-      setBuildingsError(
-        extractApiError(
-          err,
-          langRef.current === "en"
-            ? "Unable to load buildings at this time"
-            : "ไม่สามารถดึงรายชื่ออาคารได้ในขณะนี้"
-        )
-      );
-    } finally {
-      setIsLoadingBuildings(false);
-    }
+    });
   }, []);
 
   const fetchPublicMetadata = useCallback(async () => {
@@ -1600,17 +1740,40 @@ function HomePageContent() {
 
   const handleToggleHeadingUp = useCallback(() => {
     requestSensorPermissions();
-    setHeadingUpMode((prev) => {
-      const next = !prev;
-      if (next) {
-        setFollowUser(true);
-      }
-      return next;
-    });
+    const next = !headingUpModeRef.current;
+    headingUpModeRef.current = next;
+    setHeadingUpMode(next);
+    if (next) {
+      setFollowUser(true);
+    }
   }, [requestSensorPermissions]);
 
+  // React to URL query navigation into/out of Admin Draft Preview (e.g. clicking <Link href="/">)
   useEffect(() => {
-    // Check QR Code deep-link (?start_node=ID or ?from=ID), Share deep-link (?to=ID), & Admin Draft Preview
+    previewVersionIdRef.current = previewVersionId;
+    if (prevPreviewVersionIdRef.current === previewVersionId) {
+      return;
+    }
+    prevPreviewVersionIdRef.current = previewVersionId;
+    routeAbortControllerRef.current?.abort();
+    restoredRouteRef.current = null;
+    setRouteData(null);
+    setTargetBuilding(null);
+    setSelectedTargetDepartment(null);
+    setDetailBuilding(null);
+    setFocusedNode(null);
+    setRouteError(null);
+    setQrOriginNode(null);
+    setClosedQrOriginNotice(null);
+    setAllBuildings([]);
+    setPanelView("none");
+    setSheetDetent("peek");
+    void fetchBuildings("", previewVersionId);
+    loadWalkways(previewVersionId);
+  }, [previewVersionId, fetchBuildings, loadWalkways]);
+
+  useEffect(() => {
+    // Check QR Code deep-link (?start_node=ID or ?from=ID), Share deep-link (?to=ID), & Debug flags
     let qrNodeId: number | null = null;
     let sharedTargetId: number | null = null;
     if (typeof window !== "undefined") {
@@ -1621,14 +1784,6 @@ function HomePageContent() {
       }
       if (params.get("debugFps") === "1") {
         setDebugFpsEnabled(true);
-      }
-      const previewParam = params.get("preview_version_id");
-      if (previewParam) {
-        const parsedPreview = Number(previewParam);
-        if (Number.isInteger(parsedPreview) && parsedPreview > 0) {
-          previewVersionIdRef.current = parsedPreview;
-          setPreviewVersionId(parsedPreview);
-        }
       }
       const startParam = params.get("start_node") || params.get("from");
       if (startParam) {
@@ -1647,11 +1802,10 @@ function HomePageContent() {
       }
     }
 
-    fetchBuildings("");
-    fetchPublicMetadata();
-    fetchPublicWalkways(previewVersionIdRef.current).then((edges) => {
-      setWalkwayEdges(edges);
-    });
+    const initialPreviewId = previewVersionIdRef.current;
+    void fetchBuildings("", initialPreviewId);
+    void fetchPublicMetadata();
+    loadWalkways(initialPreviewId);
     acquireGpsLocation(false);
 
     if (
@@ -1680,8 +1834,12 @@ function HomePageContent() {
       (qrNodeId === null || restoredSession?.qrOriginNode?.id === qrNodeId);
 
     if (canRestoreSession && restoredSession) {
+      restoredRouteRef.current = restoredSession.routeData;
       skipNextOriginRouteFetchRef.current = true;
       setTargetBuilding(restoredSession.targetBuilding);
+      setSelectedTargetDepartment(
+        restoredSession.selectedTargetDepartment ?? null
+      );
       setRouteData(restoredSession.routeData);
       setOriginMode(restoredSession.originMode);
       setOriginBuildingId(restoredSession.originBuildingId);
@@ -1708,20 +1866,30 @@ function HomePageContent() {
         routeLockStateRef.current = seeded?.routeLockState ?? "OFF_PATH";
         setRouteLockState(routeLockStateRef.current);
         setLiveLockedDisplayS(seeded?.lockedProgressS ?? null);
-        setLiveOffPathDistanceM(seeded?.distanceFromRouteMeters ?? 0);
+        const seededOffPath =
+          routeLockStateRef.current === "OFF_PATH"
+            ? Math.max(0, Math.round(seeded?.distanceFromRouteMeters ?? 0))
+            : 0;
+        liveOffPathDistanceMRef.current = seededOffPath;
+        setLiveOffPathDistanceM(seededOffPath);
       }
       navStartedAtRef.current = Date.now();
       navResumedAtRef.current = Date.now();
       setPanelView("route");
       setSheetDetent("peek");
       setFollowUser(true);
+      isNavigatingRef.current = true;
       setIsNavigating(true);
       return;
     }
 
+    const previewParams = initialPreviewId
+      ? { preview_version_id: initialPreviewId }
+      : undefined;
+
     if (qrNodeId !== null) {
       api
-        .get<MapNode>(`/api/nodes/${qrNodeId}`)
+        .get<MapNode>(`/api/nodes/${qrNodeId}`, { params: previewParams })
         .then((res) => {
           const node = res.data;
           if (node && node.id) {
@@ -1782,7 +1950,7 @@ function HomePageContent() {
 
     if (sharedTargetId !== null) {
       api
-        .get<MapNode>(`/api/nodes/${sharedTargetId}`)
+        .get<MapNode>(`/api/nodes/${sharedTargetId}`, { params: previewParams })
         .then((res) => {
           const node = res.data;
           if (node && node.id) {
@@ -1796,7 +1964,7 @@ function HomePageContent() {
           // Ignore invalid ?to= link
         });
     }
-  }, [fetchBuildings, fetchPublicMetadata, acquireGpsLocation]);
+  }, [fetchBuildings, fetchPublicMetadata, loadWalkways, acquireGpsLocation]);
 
   // Auto-translate admin-added DB content in both directions (TH -> EN when in EN mode, EN -> TH when in TH mode)
   useEffect(() => {
@@ -1809,7 +1977,12 @@ function HomePageContent() {
 
     const bList = allBuildings.length > 0 ? allBuildings : buildings;
     for (const b of bList) {
-      if (lang === "th" || !b.name_en) toTranslate.push(b.name);
+      if (
+        (lang === "th" || !b.name_en) &&
+        needsDynamicTranslation(b.name, lang, { allowContains: true })
+      ) {
+        toTranslate.push(b.name);
+      }
       if (b.badge_label) toTranslate.push(b.badge_label);
       if (b.indoor_guide) {
         for (const line of b.indoor_guide.split(/\n/)) {
@@ -1818,6 +1991,7 @@ function HomePageContent() {
       }
       for (const d of b.departments || []) {
         if (lang === "th" || !d.name_en) toTranslate.push(d.name);
+        if (d.operating_hours) toTranslate.push(d.operating_hours);
       }
     }
 
@@ -1842,6 +2016,10 @@ function HomePageContent() {
       }
       for (const notice of routeData.closed_notices || []) {
         toTranslate.push(notice.closure_reason);
+      }
+      for (const d of routeData.target_building?.departments || []) {
+        if (lang === "th" || !d.name_en) toTranslate.push(d.name);
+        if (d.operating_hours) toTranslate.push(d.operating_hours);
       }
     }
 
@@ -2201,6 +2379,7 @@ function HomePageContent() {
     saveActiveNavSession({
       isNavigating: true,
       targetBuilding,
+      selectedTargetDepartment,
       routeData,
       originMode,
       originBuildingId,
@@ -2218,6 +2397,7 @@ function HomePageContent() {
     mockGpsEnabled,
     hasArrivedCurrentTarget,
     targetBuilding,
+    selectedTargetDepartment,
     routeData,
     originMode,
     originBuildingId,
@@ -2611,6 +2791,23 @@ function HomePageContent() {
           onlineRetryTimerRef.current = null;
         }
         setRouteData(res.data);
+        const refreshedTarget = res.data?.target_building;
+        if (refreshedTarget) {
+          setSelectedTargetDepartment((prev) => {
+            if (!prev) return null;
+            if (
+              refreshedTarget.departments &&
+              refreshedTarget.departments.length > 0
+            ) {
+              const matched = findMatchingDepartment(
+                refreshedTarget.departments,
+                prev
+              );
+              if (matched) return matched;
+            }
+            return prev;
+          });
+        }
         setRouteError(null);
         setAutoRerouteError(null);
         if (!options?.isAutoReroute && !isNavigatingRef.current) {
@@ -2629,10 +2826,7 @@ function HomePageContent() {
         }
         if (options?.isAutoReroute) {
           spokenKeysRef.current.clear();
-          if (
-            voiceEnabledRef.current &&
-            !(isGuidedTourModeRef.current && tourSpeedRef.current === 3)
-          ) {
+          if (voiceEnabledRef.current) {
             speakNavigation(
               langRef.current === "en"
                 ? "Route recalculated"
@@ -2843,17 +3037,17 @@ function HomePageContent() {
     }
 
     const timer = setInterval(() => {
-      setMockWalkProgress((prev) => {
-        const next = Math.min(100, prev + 4);
-        const nextCoord = interpolateAlongPolyline(routeData.path, next / 100);
-        if (nextCoord) {
-          setUserGpsCoords(nextCoord);
-        }
-        if (next >= 100) {
-          setIsMockWalking(false);
-        }
-        return next;
-      });
+      const next = Math.min(100, mockWalkProgressRef.current + 4);
+      mockWalkProgressRef.current = next;
+      setMockWalkProgress(next);
+      const nextCoord = interpolateAlongPolyline(routeData.path, next / 100);
+      if (nextCoord) {
+        liveCoordsRef.current = nextCoord;
+        setUserGpsCoords(nextCoord);
+      }
+      if (next >= 100) {
+        setIsMockWalking(false);
+      }
     }, 350);
 
     return () => clearInterval(timer);
@@ -3030,6 +3224,7 @@ function HomePageContent() {
       }
 
       if (nextDist >= totalDistM) {
+        latchArrival(0);
         setIsSimulatingWalk(false);
         return;
       }
@@ -3042,21 +3237,22 @@ function HomePageContent() {
       cancelled = true;
       window.cancelAnimationFrame(rafId);
     };
-  }, [isNavigating, isSimulatingWalk, routeData]);
+  }, [isNavigating, isSimulatingWalk, routeData, latchArrival]);
 
-  // Active Navigation / Guided Tour Voice Guidance (auto-suppressed at 3x tour speed & manual step mode; cancels prior speech before speaking)
+  // Active Navigation / Guided Tour Voice Guidance (3-tier speed sync: 1x full, 2x compact, 3x turn_only)
   useEffect(() => {
     if (
       !isNavigating ||
       !voiceEnabled ||
       isManualStepMode ||
-      (isGuidedTourMode && tourSpeed === 3) ||
       !navProgress ||
       !routeData
     ) {
       return;
     }
 
+    const effectiveSpeed = isGuidedTourMode ? tourSpeed : 1;
+    const speedProfile = getNavigationSpeechSpeedProfile(effectiveSpeed);
     const routeKey = `${routeData.target_building.id}-${routeData.path.length}-${Math.round(
       routeData.total_distance_m
     )}-${lang}`;
@@ -3066,13 +3262,15 @@ function HomePageContent() {
       const arriveKey = `${routeKey}-arrive`;
       if (!spokenKeysRef.current.has(arriveKey)) {
         spokenKeysRef.current.add(arriveKey);
-        speakNavigation(
-          lang === "en"
-            ? `You have arrived at ${targetDisplayName}`
-            : `ถึงจุดหมายแล้ว ${targetDisplayName}`,
-          voiceEnabled,
-          lang
-        );
+        const arrivePhrase = formatTourSpeechByVerbosity({
+          kind: "arrive",
+          verbosity: speedProfile.verbosity,
+          lang,
+          targetName: targetDisplayName,
+        });
+        if (arrivePhrase) {
+          speakNavigation(arrivePhrase, voiceEnabled, lang);
+        }
       }
       return;
     }
@@ -3084,49 +3282,56 @@ function HomePageContent() {
       const distM = navProgress.distanceToNextTurnM;
       const nextDir = navProgress.nextStep.direction;
 
-      // Stage 2 (<= 5m): Concise immediate turn cue without repeating the full landmark sentence
-      if (distM <= 5) {
+      // Scale immediate-turn trigger window with tour speed so cues finish cleanly before corners
+      const turnNowThresholdM =
+        speedProfile.verbosity === "turn_only"
+          ? 10
+          : speedProfile.verbosity === "compact"
+            ? 7
+            : 5;
+      // Keep a buffer above turnNowThresholdM at 2x so pre_turn never collides with turn_now
+      const preTurnMinM =
+        speedProfile.verbosity === "compact" ? 11 : turnNowThresholdM + 1;
+      const preTurnMaxM = speedProfile.verbosity === "compact" ? 22 : 18;
+
+      if (distM <= turnNowThresholdM) {
         const nowKey = `${routeKey}-turn-now-${navProgress.nextStep.index}`;
         if (!spokenKeysRef.current.has(nowKey)) {
           spokenKeysRef.current.add(nowKey);
-          const conciseCue =
-            lang === "en"
-              ? nextDir === "left"
-                ? "Turn left now"
-                : nextDir === "right"
-                  ? "Turn right now"
-                  : nextDir === "uturn"
-                    ? "Make a U-turn now"
-                    : "Continue straight"
-              : nextDir === "left"
-                ? "เลี้ยวซ้ายตอนนี้"
-                : nextDir === "right"
-                  ? "เลี้ยวขวาตอนนี้"
-                  : nextDir === "uturn"
-                    ? "กลับหลังหันตอนนี้"
-                    : "เดินตรงต่อไป";
-          speakNavigation(conciseCue, voiceEnabled, lang);
+          const conciseCue = formatTourSpeechByVerbosity({
+            kind: "turn_now",
+            verbosity: speedProfile.verbosity,
+            lang,
+            direction: nextDir,
+          });
+          if (conciseCue) {
+            speakNavigation(conciseCue, voiceEnabled, lang);
+          }
         }
-      } else if (distM <= 18) {
-        // Stage 1 (6m..18m): Pre-alert with distance and landmark context
+      } else if (distM >= preTurnMinM && distM <= preTurnMaxM) {
         const preKey = `${routeKey}-turn-pre-${navProgress.nextStep.index}`;
         if (!spokenKeysRef.current.has(preKey)) {
-          spokenKeysRef.current.add(preKey);
-          const distSpeech =
-            lang === "en" ? `In ${distM} meters, ` : `อีก ${distM} เมตร `;
-          speakNavigation(
-            `${distSpeech}${navProgress.nextStep.instruction}`,
-            voiceEnabled,
-            lang
-          );
+          const prePhrase = formatTourSpeechByVerbosity({
+            kind: "pre_turn",
+            verbosity: speedProfile.verbosity,
+            lang,
+            direction: nextDir,
+            distanceM: distM,
+            instruction: navProgress.nextStep.instruction,
+          });
+          if (prePhrase) {
+            spokenKeysRef.current.add(preKey);
+            speakNavigation(prePhrase, voiceEnabled, lang);
+          }
         }
       }
     }
   }, [isNavigating, isManualStepMode, isGuidedTourMode, tourSpeed, voiceEnabled, navProgress, routeData, lang]);
 
-  // Cleanup voice synthesis, timers, and Wake Lock on unmount
+  // Cleanup voice synthesis, timers, abort controllers, and Wake Lock on unmount
   useEffect(() => {
     return () => {
+      buildingsAbortControllerRef.current?.abort();
       stopThaiNavigationSpeech();
       if (autoRerouteErrorTimerRef.current !== null) {
         window.clearTimeout(autoRerouteErrorTimerRef.current);
@@ -3143,10 +3348,63 @@ function HomePageContent() {
     };
   }, []);
 
+  const prefetchUpcomingTurnSpeech = useCallback(
+    (
+      steps: NavigationStep[],
+      targetDisplayName: string,
+      currentLang: "th" | "en",
+      verbosity: SpeechVerbosity = "full",
+      startStepIndex = 0
+    ) => {
+      if (!voiceEnabledRef.current) return;
+      const phrases: string[] = [];
+      const sliceStart = Math.max(1, startStepIndex + 1);
+      for (const step of steps.slice(sliceStart, sliceStart + 2)) {
+        if (step.direction === "arrive") continue;
+        const turnNowPhrase = formatTourSpeechByVerbosity({
+          kind: "turn_now",
+          verbosity,
+          lang: currentLang,
+          direction: step.direction,
+        });
+        if (turnNowPhrase) {
+          phrases.push(turnNowPhrase);
+        }
+        const prePhrase = formatTourSpeechByVerbosity({
+          kind: "pre_turn",
+          verbosity,
+          lang: currentLang,
+          direction: step.direction,
+          distanceM: 15,
+          instruction: step.instruction,
+        });
+        if (prePhrase) {
+          phrases.push(prePhrase);
+        }
+      }
+      if (steps.length - startStepIndex <= 3 && targetDisplayName) {
+        const arrivePhrase = formatTourSpeechByVerbosity({
+          kind: "arrive",
+          verbosity,
+          lang: currentLang,
+          targetName: targetDisplayName,
+        });
+        if (arrivePhrase) {
+          phrases.push(arrivePhrase);
+        }
+      }
+      if (phrases.length > 0) {
+        prefetchNavigationSpeech(phrases.slice(0, 3), currentLang);
+      }
+    },
+    []
+  );
+
   const beginActiveNavigation = useCallback(() => {
     setIsPreviewingRoute(false);
     setIsGuidedTourMode(false);
     setIsSimulatingWalk(false);
+    setNavigationSpeechPlaybackSpeed(1);
     if (!routeData || !targetBuilding) return;
 
     setFollowUser(true);
@@ -3166,7 +3424,8 @@ function HomePageContent() {
       voiceEnabled,
       lang
     );
-  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t]);
+    prefetchUpcomingTurnSpeech(navSteps, targetDisplayName, lang);
+  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, prefetchUpcomingTurnSpeech]);
 
   // Primary "Start Navigation" — enters Real GPS Navigation immediately (directional arrow, clean HUD)
   const handleStartNavigation = useCallback(() => {
@@ -3178,6 +3437,7 @@ function HomePageContent() {
         originBuildingId === qrOriginNode.id
     );
     requestSensorPermissions();
+    setNavigationSpeechPlaybackSpeed(1);
     if (voiceEnabled) unlockSpeechSynthesis();
     dismissedArrivalKeyRef.current = null;
     hasArrivedRef.current = false;
@@ -3296,6 +3556,7 @@ function HomePageContent() {
       voiceEnabled,
       lang
     );
+    prefetchUpcomingTurnSpeech(navSteps, targetDisplayName, lang);
   }, [
     routeData,
     targetBuilding,
@@ -3307,6 +3568,7 @@ function HomePageContent() {
     lang,
     t,
     requestSensorPermissions,
+    prefetchUpcomingTurnSpeech,
   ]);
 
   // Secondary "3D Guided Tour" — separate walkthrough mode with 3D standing avatar, speed control, and step skipping
@@ -3339,12 +3601,18 @@ function HomePageContent() {
     simDistanceRef.current = 0;
     liveCoordsRef.current = startPt;
     liveHeadingRef.current = initialBearing;
-    setOriginMode("gps");
-    setOriginBuildingId(null);
+    if (originModeRef.current !== "gps" || originBuildingIdRef.current !== null) {
+      // Preserve the currently displayed QR or building-origin route while touring in 3D
+      skipNextOriginRouteFetchRef.current = true;
+      setOriginMode("gps");
+      setOriginBuildingId(null);
+    }
     setUserGpsCoords(startPt);
     setUserHeadingDeg(initialBearing);
 
+    tourSpeedRef.current = 1;
     setTourSpeed(1);
+    setNavigationSpeechPlaybackSpeed(1);
     setIsGuidedTourMode(true);
     setIsSimulatingWalk(true);
     setPanelView("route");
@@ -3373,11 +3641,13 @@ function HomePageContent() {
       voiceEnabled,
       lang
     );
-  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t]);
+    prefetchUpcomingTurnSpeech(navSteps, targetDisplayName, lang);
+  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, prefetchUpcomingTurnSpeech]);
 
   const handleSwitchToRealNavigation = useCallback(() => {
     if (!routeData || !targetBuilding) return;
     requestSensorPermissions();
+    setNavigationSpeechPlaybackSpeed(1);
     if (voiceEnabled) unlockSpeechSynthesis();
     stopThaiNavigationSpeech();
     spokenKeysRef.current.clear();
@@ -3450,14 +3720,39 @@ function HomePageContent() {
       voiceEnabled,
       lang
     );
-  }, [routeData, targetBuilding, navSteps, voiceEnabled, lang, t, requestSensorPermissions]);
+    prefetchUpcomingTurnSpeech(navSteps, targetDisplayName, lang);
+  }, [
+    routeData,
+    targetBuilding,
+    navSteps,
+    voiceEnabled,
+    lang,
+    t,
+    requestSensorPermissions,
+    prefetchUpcomingTurnSpeech,
+  ]);
 
-  const handleChangeTourSpeed = useCallback((nextSpeed: 1 | 2 | 3) => {
-    setTourSpeed(nextSpeed);
-    if (nextSpeed === 3) {
-      stopThaiNavigationSpeech();
-    }
-  }, []);
+  const handleChangeTourSpeed = useCallback(
+    (nextSpeed: 1 | 2 | 3) => {
+      tourSpeedRef.current = nextSpeed;
+      setTourSpeed(nextSpeed);
+      const profile = setNavigationSpeechPlaybackSpeed(nextSpeed);
+      if (voiceEnabledRef.current && routeData) {
+        const targetDisplayName = getBuildingName(
+          routeData.target_building,
+          langRef.current
+        );
+        prefetchUpcomingTurnSpeech(
+          navStepsRef.current,
+          targetDisplayName,
+          langRef.current,
+          profile.verbosity,
+          navProgressRef.current?.activeStepIndex ?? 0
+        );
+      }
+    },
+    [routeData, prefetchUpcomingTurnSpeech]
+  );
 
   const jumpTourToStep = useCallback(
     (targetStepIndex: number) => {
@@ -3488,13 +3783,29 @@ function HomePageContent() {
 
       if (clampedIdx >= navSteps.length - 1) {
         setIsSimulatingWalk(false);
+        if (isGuidedTourModeRef.current) {
+          latchArrival(0);
+        }
       }
 
-      if (voiceEnabled && tourSpeedRef.current < 3) {
-        speakNavigation(step.instruction, true, lang);
+      if (voiceEnabled) {
+        const profile = getNavigationSpeechSpeedProfile(
+          isGuidedTourModeRef.current ? tourSpeedRef.current : 1
+        );
+        const jumpPhrase = formatTourSpeechByVerbosity({
+          kind: "step_jump",
+          verbosity: profile.verbosity,
+          lang,
+          direction: step.direction,
+          instruction: step.instruction,
+          targetName: getBuildingName(routeData.target_building, lang),
+        });
+        if (jumpPhrase) {
+          speakNavigation(jumpPhrase, true, lang);
+        }
       }
     },
-    [routeData, navSteps, voiceEnabled, lang]
+    [routeData, navSteps, voiceEnabled, lang, latchArrival]
   );
 
   const handleTourPrevStep = useCallback(() => {
@@ -3508,62 +3819,102 @@ function HomePageContent() {
   }, [jumpTourToStep]);
 
   const handleTourReplay = useCallback(() => {
+    dismissedArrivalKeyRef.current = null;
     hasArrivedRef.current = false;
     setHasArrivedCurrentTarget(false);
     setArrivedDistanceMeters(null);
+    setShowArrivalModal(false);
+    stopThaiNavigationSpeech();
     spokenKeysRef.current.clear();
     jumpTourToStep(0);
     setIsSimulatingWalk(true);
   }, [jumpTourToStep]);
 
+  const exitActiveNavigation = useCallback(
+    (options?: { clearTargetDepartment?: boolean }) => {
+      if (isGuidedTourModeRef.current && preTourCoordsRef.current) {
+        const restored = preTourCoordsRef.current;
+        preTourCoordsRef.current = null;
+        liveCoordsRef.current = restored;
+        setUserGpsCoords(restored);
+      }
+      qrAnchorMediumConfirmCountRef.current = 0;
+      qrAnchorCoordsRef.current = null;
+      rerouteFailStreakRef.current = 0;
+      rerouteBlockedUntilRef.current = 0;
+      pendingOfflineRerouteRef.current = null;
+      if (onlineRetryTimerRef.current !== null) {
+        window.clearTimeout(onlineRetryTimerRef.current);
+        onlineRetryTimerRef.current = null;
+      }
+      weakSignalSinceRef.current = null;
+      restoredRouteRef.current = null;
+      setAutoRerouteError(null);
+      clearActiveNavSession();
+      if (autoRerouteErrorTimerRef.current !== null) {
+        window.clearTimeout(autoRerouteErrorTimerRef.current);
+        autoRerouteErrorTimerRef.current = null;
+      }
+      gpsFilterRef.current?.reset(
+        hasInitialGpsFixRef.current ? liveCoordsRef.current : null
+      );
+      mapControllerRef.current?.resetLiveGlide();
+      routeLockStateRef.current = "OFF_PATH";
+      setRouteLockState("OFF_PATH");
+      setLiveLockedDisplayS(null);
+      liveOffPathDistanceMRef.current = 0;
+      setLiveOffPathDistanceM(0);
+      hasArrivedRef.current = false;
+      setHasArrivedCurrentTarget(false);
+      setArrivedDistanceMeters(null);
+      setShowArrivalModal(false);
+      if (options?.clearTargetDepartment !== false) {
+        setSelectedTargetDepartment(null);
+      }
+      setShowWeakSignalPill(false);
+      setShowLowAccuracyStartGuard(false);
+      setIsPreviewingRoute(false);
+      setIsGuidedTourMode(false);
+      setIsManualStepMode(false);
+      setManualStepIndex(0);
+      setIsNavigating(false);
+      setIsSimulatingWalk(false);
+      setIsMockWalking(false);
+      setFollowUser(false);
+      setHeadingUpMode(false);
+      setNavigationSpeechPlaybackSpeed(1);
+      stopThaiNavigationSpeech();
+    },
+    []
+  );
+
   const handleEndNavigation = useCallback(() => {
-    if (isGuidedTourModeRef.current && preTourCoordsRef.current) {
-      const restored = preTourCoordsRef.current;
-      preTourCoordsRef.current = null;
-      liveCoordsRef.current = restored;
-      setUserGpsCoords(restored);
+    exitActiveNavigation({ clearTargetDepartment: true });
+  }, [exitActiveNavigation]);
+
+  const handleCloseGuidedTour = useCallback(() => {
+    exitActiveNavigation({ clearTargetDepartment: false });
+  }, [exitActiveNavigation]);
+
+  const handleMinimizeArrivalModal = useCallback(() => {
+    const targetId = targetBuildingRef.current?.id;
+    if (targetId !== undefined) {
+      dismissedArrivalKeyRef.current = `${targetId}`;
     }
-    qrAnchorMediumConfirmCountRef.current = 0;
-    qrAnchorCoordsRef.current = null;
-    rerouteFailStreakRef.current = 0;
-    rerouteBlockedUntilRef.current = 0;
-    pendingOfflineRerouteRef.current = null;
-    if (onlineRetryTimerRef.current !== null) {
-      window.clearTimeout(onlineRetryTimerRef.current);
-      onlineRetryTimerRef.current = null;
-    }
-    weakSignalSinceRef.current = null;
-    setAutoRerouteError(null);
-    clearActiveNavSession();
-    if (autoRerouteErrorTimerRef.current !== null) {
-      window.clearTimeout(autoRerouteErrorTimerRef.current);
-      autoRerouteErrorTimerRef.current = null;
-    }
-    gpsFilterRef.current?.reset(
-      hasInitialGpsFixRef.current ? liveCoordsRef.current : null
-    );
-    mapControllerRef.current?.resetLiveGlide();
-    routeLockStateRef.current = "OFF_PATH";
-    setRouteLockState("OFF_PATH");
-    setLiveLockedDisplayS(null);
-    liveOffPathDistanceMRef.current = 0;
-    setLiveOffPathDistanceM(0);
-    hasArrivedRef.current = false;
-    setHasArrivedCurrentTarget(false);
-    setArrivedDistanceMeters(null);
     setShowArrivalModal(false);
-    setShowWeakSignalPill(false);
-    setShowLowAccuracyStartGuard(false);
-    setIsPreviewingRoute(false);
-    setIsGuidedTourMode(false);
-    setIsManualStepMode(false);
-    setManualStepIndex(0);
-    setIsNavigating(false);
-    setIsSimulatingWalk(false);
-    setIsMockWalking(false);
-    setFollowUser(false);
-    setHeadingUpMode(false);
-    stopThaiNavigationSpeech();
+  }, []);
+
+  const handleToggleArrivalGuide = useCallback(() => {
+    setShowArrivalModal((prev) => {
+      const next = !prev;
+      if (!next) {
+        const targetId = targetBuildingRef.current?.id;
+        if (targetId !== undefined) {
+          dismissedArrivalKeyRef.current = `${targetId}`;
+        }
+      }
+      return next;
+    });
   }, []);
 
   // Complete Arrival Acknowledgement: dismisses modal, ends navigation/simulation cleanly,
@@ -3580,6 +3931,7 @@ function HomePageContent() {
     handleEndNavigation();
     setRouteData(null);
     setTargetBuilding(null);
+    setSelectedTargetDepartment(null);
     setRouteError(null);
     setFocusedNode(null);
     setMockWalkProgress(0);
@@ -3588,10 +3940,10 @@ function HomePageContent() {
   }, [routeData, targetBuilding, handleEndNavigation]);
 
   const handleChooseManualOriginFromNav = useCallback(() => {
-    handleEndNavigation();
+    exitActiveNavigation({ clearTargetDepartment: false });
     setPanelView("route");
     setSheetDetent("half");
-  }, [handleEndNavigation]);
+  }, [exitActiveNavigation]);
 
   const handleDismissLowAccuracyStartGuard = useCallback(() => {
     setShowLowAccuracyStartGuard(false);
@@ -3694,15 +4046,14 @@ function HomePageContent() {
   }, [requestSensorPermissions]);
 
   const handleToggleVoice = useCallback(() => {
-    setVoiceEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        unlockSpeechSynthesis();
-      } else {
-        stopThaiNavigationSpeech();
-      }
-      return next;
-    });
+    const next = !voiceEnabledRef.current;
+    voiceEnabledRef.current = next;
+    setVoiceEnabled(next);
+    if (next) {
+      unlockSpeechSynthesis();
+    } else {
+      stopThaiNavigationSpeech();
+    }
   }, []);
 
   const navProgressRef = useRef(navProgress);
@@ -3712,72 +4063,105 @@ function HomePageContent() {
 
   const handleToggleSimulateWalk = useCallback(() => {
     if (!routeData?.path || routeData.path.length < 2) return;
-    setIsSimulatingWalk((prev) => {
-      const next = !prev;
-      if (next) {
+    const next = !isSimulatingWalkRef.current;
+    isSimulatingWalkRef.current = next;
+    setIsSimulatingWalk(next);
+    if (!next || !isGuidedTourModeRef.current) {
+      setNavigationSpeechPlaybackSpeed(1);
+    } else {
+      setNavigationSpeechPlaybackSpeed(tourSpeedRef.current);
+    }
+    if (next) {
+      if (originModeRef.current !== "gps" || originBuildingIdRef.current !== null) {
+        // Keep the existing QR or building-origin route intact instead of triggering a new GPS route fetch
+        skipNextOriginRouteFetchRef.current = true;
         setOriginMode("gps");
         setOriginBuildingId(null);
-        setMockGpsEnabled(false);
-        setIsMockWalking(false);
-        setFollowUser(true);
-        setHeadingUpMode(true);
-        const latestProgress = navProgressRef.current;
-        const totalM = latestProgress?.totalDistanceM ?? routeData.total_distance_m ?? 0;
-        const currM = latestProgress?.traveledDistanceM ?? 0;
-        if (latestProgress?.hasArrived || currM >= totalM - 5) {
-          // Restart simulation cleanly from the beginning of the route
-          simDistanceRef.current = 0;
-          dismissedArrivalKeyRef.current = null;
-          hasArrivedRef.current = false;
-          setHasArrivedCurrentTarget(false);
-          setArrivedDistanceMeters(null);
-          setShowArrivalModal(false);
-          spokenKeysRef.current.clear();
-          liveCoordsRef.current = routeData.path[0];
-          setUserGpsCoords(routeData.path[0]);
-        } else {
-          simDistanceRef.current = currM;
-        }
       }
-      return next;
-    });
+      setMockGpsEnabled(false);
+      setIsMockWalking(false);
+      setFollowUser(true);
+      setHeadingUpMode(true);
+      const latestProgress = navProgressRef.current;
+      const totalM = latestProgress?.totalDistanceM ?? routeData.total_distance_m ?? 0;
+      const currM = latestProgress?.traveledDistanceM ?? 0;
+      if (latestProgress?.hasArrived || currM >= totalM - 5) {
+        // Restart simulation cleanly from the beginning of the route
+        simDistanceRef.current = 0;
+        dismissedArrivalKeyRef.current = null;
+        hasArrivedRef.current = false;
+        setHasArrivedCurrentTarget(false);
+        setArrivedDistanceMeters(null);
+        setShowArrivalModal(false);
+        spokenKeysRef.current.clear();
+        liveCoordsRef.current = routeData.path[0];
+        setUserGpsCoords(routeData.path[0]);
+      } else {
+        simDistanceRef.current = currM;
+      }
+    }
   }, [routeData]);
 
-  const handleSelectRoute = useCallback((building: MapNode) => {
-    if (building.is_active === false) {
-      setDetailBuilding(building);
-      setFocusedNode(building);
+  const handleSelectRoute = useCallback(
+    (building: MapNode, department?: Department | null) => {
+      if (building.is_active === false) {
+        setDetailBuilding(building);
+        setFocusedNode(building);
+        setActiveChipId(null);
+        setActiveQuickMenu(null);
+        setPanelView("detail");
+        setSheetDetent("half");
+        return;
+      }
+      dismissedArrivalKeyRef.current = null;
+      hasArrivedRef.current = false;
+      restoredRouteRef.current = null;
+      setShowArrivalModal(false);
+      setHasArrivedCurrentTarget(false);
+      setArrivedDistanceMeters(null);
+      setIsMockWalking(false);
+      setIsSimulatingWalk(false);
+      setIsManualStepMode(false);
+      setManualStepIndex(0);
+      setIsNavigating(false);
+      clearActiveNavSession();
+      setShowWeakSignalPill(false);
+      setShowLowAccuracyStartGuard(false);
+      weakSignalSinceRef.current = null;
+      gpsFilterRef.current?.reset(
+        hasInitialGpsFixRef.current ? liveCoordsRef.current : null
+      );
+      stopThaiNavigationSpeech();
+      setMockWalkProgress(0);
+      setFocusedNode(null);
+      setSelectedTargetDepartment((prev) =>
+        resolveNextTargetDepartment(prev, building, department)
+      );
+      setTargetBuilding(building);
       setActiveChipId(null);
-      setActiveQuickMenu(null);
-      setPanelView("detail");
+      setPanelView("route");
       setSheetDetent("half");
-      return;
-    }
-    dismissedArrivalKeyRef.current = null;
-    hasArrivedRef.current = false;
-    setShowArrivalModal(false);
-    setHasArrivedCurrentTarget(false);
-    setArrivedDistanceMeters(null);
-    setIsMockWalking(false);
-    setIsSimulatingWalk(false);
-    setIsManualStepMode(false);
-    setManualStepIndex(0);
-    setIsNavigating(false);
-    clearActiveNavSession();
-    setShowWeakSignalPill(false);
-    setShowLowAccuracyStartGuard(false);
-    weakSignalSinceRef.current = null;
-    gpsFilterRef.current?.reset(
-      hasInitialGpsFixRef.current ? liveCoordsRef.current : null
-    );
-    stopThaiNavigationSpeech();
-    setMockWalkProgress(0);
-    setFocusedNode(null);
-    setTargetBuilding(building);
-    setActiveChipId(null);
-    setPanelView("route");
-    setSheetDetent("half");
+    },
+    []
+  );
+
+  const handleSelectTargetDepartmentFromRoute = useCallback(
+    (dept: Department) => {
+      setSelectedTargetDepartment(dept);
+    },
+    []
+  );
+
+  const handleClearTargetDepartment = useCallback(() => {
+    setSelectedTargetDepartment(null);
   }, []);
+
+  const handleNavigateToDepartmentFromDetail = useCallback(
+    (building: MapNode, dept: Department) => {
+      handleSelectRoute(building, dept);
+    },
+    [handleSelectRoute]
+  );
 
   const handleNavigateToServiceNode = useCallback(
     async (nodeId: number) => {
@@ -3788,7 +4172,12 @@ function HomePageContent() {
         return;
       }
       try {
-        const res = await api.get<MapNode>(`/api/nodes/${nodeId}`);
+        const previewParams = previewVersionIdRef.current
+          ? { preview_version_id: previewVersionIdRef.current }
+          : undefined;
+        const res = await api.get<MapNode>(`/api/nodes/${nodeId}`, {
+          params: previewParams,
+        });
         if (res.data && res.data.id) {
           handleSelectRoute(res.data);
         }
@@ -3808,7 +4197,9 @@ function HomePageContent() {
       setPanelView("buildings");
       setSheetDetent("half");
     }
-    fetchBuildings(trimmed);
+    if (allBuildings.length === 0) {
+      void fetchBuildings(trimmed);
+    }
   };
 
   const handleClearSearch = () => {
@@ -3816,16 +4207,25 @@ function HomePageContent() {
     setAppliedQuery("");
     setActiveChipId(null);
     setActiveQuickMenu(null);
-    fetchBuildings("");
+    if (allBuildings.length === 0) {
+      void fetchBuildings("");
+    }
   };
 
-  const handleSelectSuggestion = (building: MapNode, fillText: string) => {
+  const handleSelectSuggestion = (
+    building: MapNode,
+    fillText: string,
+    matchedDepartment?: Department | null
+  ) => {
     setSearchInput(fillText);
     setAppliedQuery(fillText);
     setActiveFilter("all");
     setActiveChipId(null);
     setActiveQuickMenu(null);
     setFocusedNode(building);
+    setSelectedTargetDepartment((prev) =>
+      resolveNextTargetDepartment(prev, building, matchedDepartment)
+    );
   };
 
   const handleSelectPoiChip = (chip: QuickPoiChip) => {
@@ -3891,6 +4291,7 @@ function HomePageContent() {
     if (panelView === "route") {
       clearActiveNavSession();
       setTargetBuilding(null);
+      setSelectedTargetDepartment(null);
       setRouteData(null);
       setRouteError(null);
       setFocusedNode(null);
@@ -3938,6 +4339,7 @@ function HomePageContent() {
     setHasArrivedCurrentTarget(false);
     setArrivedDistanceMeters(null);
     setShowArrivalModal(false);
+    setSelectedTargetDepartment(null);
     setIsMockWalking(false);
     setMockWalkProgress(0);
 
@@ -3959,20 +4361,19 @@ function HomePageContent() {
   // Mock GPS Handlers (memoized with useCallback so React.memo(Public3DMap) avoids unnecessary re-renders)
   const handleToggleMockGps = useCallback(() => {
     lastValidGpsTimestampRef.current = 0;
-    setMockGpsEnabled((prev) => {
-      const next = !prev;
-      if (next) {
-        setOriginMode("gps");
-        setOriginBuildingId(null);
-        routeLockStateRef.current = "OFF_PATH";
-        setRouteLockState("OFF_PATH");
-        setLiveLockedDisplayS(null);
-        mapControllerRef.current?.resetLiveGlide();
-      } else {
-        setIsMockWalking(false);
-      }
-      return next;
-    });
+    const next = !mockGpsEnabledRef.current;
+    mockGpsEnabledRef.current = next;
+    setMockGpsEnabled(next);
+    if (next) {
+      setOriginMode("gps");
+      setOriginBuildingId(null);
+      routeLockStateRef.current = "OFF_PATH";
+      setRouteLockState("OFF_PATH");
+      setLiveLockedDisplayS(null);
+      mapControllerRef.current?.resetLiveGlide();
+    } else {
+      setIsMockWalking(false);
+    }
   }, []);
 
   const handleMockMapClick = useCallback((lat: number, lng: number) => {
@@ -4050,7 +4451,8 @@ function HomePageContent() {
         colorHex: cat.color_hex,
       })),
     ];
-  }, [categories, lang, t]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [categories, lang, t, translationVersion]);
 
   // Live ranked building list: filters instantly as user types (including fuzzy/near matches & departments)
   const filteredBuildings = useMemo(() => {
@@ -4086,6 +4488,7 @@ function HomePageContent() {
     return sourceList.filter(
       (b) => classifyBuilding(b, categories).category === activeFilter
     );
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     allBuildings,
     buildings,
@@ -4093,6 +4496,7 @@ function HomePageContent() {
     activeFilter,
     categories,
     activeQuickMenu,
+    translationVersion,
   ]);
 
   const activeQrStartNode = useMemo(
@@ -4374,17 +4778,22 @@ function HomePageContent() {
   const routePanelProps = {
     buildings: allBuildings.length > 0 ? allBuildings : buildings,
     categories,
+    previewVersionId,
     originLabel: effectiveOriginLabel,
     originMode,
     originBuildingId,
     qrOriginNode,
     targetBuilding,
+    selectedTargetDepartment,
     routeData,
     isLoadingRoute,
     routeError,
     isNavigating,
+    highlightQuery: searchInput,
     onChangeOriginMode: handleChangeOriginMode,
     onSwapOriginAndTarget: handleSwapOriginAndTarget,
+    onSelectTargetDepartment: handleSelectTargetDepartmentFromRoute,
+    onClearTargetDepartment: handleClearTargetDepartment,
     onPickTargetTab: () => {
       setPanelView("buildings");
       setSheetDetent("half");
@@ -4399,15 +4808,12 @@ function HomePageContent() {
     },
     onStartNavigation: handleStartNavigation,
     onStartGuidedTour: handleStartGuidedTour,
-    onEndNavigation: handleEndNavigation,
+    onEndNavigation: isGuidedTourMode
+      ? handleCloseGuidedTour
+      : handleEndNavigation,
   };
 
   const hasLeftPanelOpen = !isNavigating && !effectiveIsPreviewingRoute && panelView !== "none";
-
-  const mapBuildings = useMemo(
-    () => (allBuildings.length > 0 ? allBuildings : buildings),
-    [allBuildings, buildings]
-  );
 
   const showUserMarker =
     (hasRealGpsFix && !isOutsideHospital) ||
@@ -4477,6 +4883,8 @@ function HomePageContent() {
         })
         : null,
     targetBuilding,
+    selectedTargetDepartment,
+    onOpenArrivalGuide: handleToggleArrivalGuide,
     routeData,
     isNavigating,
     isGuidedTourMode,
@@ -4505,7 +4913,9 @@ function HomePageContent() {
     onToggleHeadingUp: handleToggleHeadingUp,
     onToggleVoice: handleToggleVoice,
     onToggleSimulateWalk: handleToggleSimulateWalk,
-    onEndNavigation: handleEndNavigation,
+    onEndNavigation: isGuidedTourMode
+      ? handleCloseGuidedTour
+      : handleEndNavigation,
     onRecenterNavigation: handleRecenterNavigation,
     onToggleMockGps: handleToggleMockGps,
     onMockMapClick: handleMockMapClick,
@@ -4551,7 +4961,27 @@ function HomePageContent() {
           building={detailBuilding}
           categories={categories}
           originCoords={displayOriginCoords}
+          highlightQuery={searchInput}
+          selectedTargetDepartment={
+            selectedTargetDepartment &&
+            doesDepartmentBelongToBuilding(
+              selectedTargetDepartment,
+              detailBuilding
+            )
+              ? selectedTargetDepartment
+              : null
+          }
+          selectedTargetDepartmentId={
+            selectedTargetDepartment &&
+            doesDepartmentBelongToBuilding(
+              selectedTargetDepartment,
+              detailBuilding
+            )
+              ? selectedTargetDepartment.id
+              : null
+          }
           onSelectRoute={handleSelectRoute}
+          onNavigateToDepartment={handleNavigateToDepartmentFromDetail}
           onBack={() => setPanelView("buildings")}
           onClose={handleClosePanel}
         />
@@ -4767,7 +5197,9 @@ function HomePageContent() {
               }
               if (!nextVal.trim() && appliedQuery) {
                 setAppliedQuery("");
-                fetchBuildings("");
+                if (allBuildings.length === 0) {
+                  void fetchBuildings("");
+                }
               }
             }}
             onSubmit={handleSearchSubmit}
@@ -4860,7 +5292,10 @@ function HomePageContent() {
       )}
 
       {/* ================= LAYER 2: DESKTOP FLOATING SIDE CARD (Apple / Google Maps style) ================= */}
-      {!isNavigating && !effectiveIsPreviewingRoute && panelView !== "none" && (
+      {!isNavigating &&
+        !effectiveIsPreviewingRoute &&
+        panelView !== "none" &&
+        isDesktopViewport === true && (
         <aside className="hidden md:flex fixed top-[72px] left-4 bottom-4 z-[500] w-[380px] flex-col pointer-events-none">
           <div className="pointer-events-auto rounded-[20px] bg-white/98 border border-black/[0.08] shadow-[0_8px_32px_rgba(15,23,42,0.14)] flex flex-col max-h-full overflow-hidden">
             {/* Clean Floating Card Header (omitted in "detail" view because BuildingDetailView has Google Maps edge-to-edge hero image with floating Back/Close buttons) */}
@@ -4913,7 +5348,9 @@ function HomePageContent() {
       )}
 
       {/* ================= LAYER 3: MOBILE 3-DETENT DRAGGABLE BOTTOM SHEET ================= */}
-      {!isNavigating && !effectiveIsPreviewingRoute && (
+      {!isNavigating &&
+        !effectiveIsPreviewingRoute &&
+        isDesktopViewport !== true && (
         <MobileBottomSheet
           detent={sheetDetent}
           onChangeDetent={(next) => {
@@ -4932,7 +5369,7 @@ function HomePageContent() {
               : undefined
           }
         >
-          {activePanelBody}
+          {isDesktopViewport === false ? activePanelBody : null}
         </MobileBottomSheet>
       )}
 
@@ -5184,21 +5621,32 @@ function HomePageContent() {
         </div>
       )}
 
-      {/* Real-time Arrival Detection Modal (<= 5m to red destination pin; sticky footer auto-ends navigation) */}
+      {/* Accessible Arrival Indoor Floor Guide Sheet (Both Real GPS Navigation & 3D Guided Tour) */}
       {showArrivalModal && targetBuilding && (
         <ArrivalModal
           building={routeData?.target_building ?? targetBuilding}
           categories={categories}
           distanceMeters={
             arrivedDistanceMeters ??
-            Math.min(ARRIVAL_THRESHOLD_METERS, Math.max(0, distanceToTargetMeters ?? 0))
+            Math.min(
+              ARRIVAL_THRESHOLD_METERS,
+              Math.max(0, distanceToTargetMeters ?? 0)
+            )
           }
-          onClose={handleAcknowledgeArrival}
+          mode={isGuidedTourMode ? "tour" : "navigation"}
+          selectedTargetDepartment={selectedTargetDepartment}
+          onSelectDepartment={handleSelectTargetDepartmentFromRoute}
+          onMinimize={handleMinimizeArrivalModal}
+          onFinishNavigation={handleAcknowledgeArrival}
           onSearchAnother={() => {
             handleAcknowledgeArrival();
             setPanelView("buildings");
             setSheetDetent("half");
           }}
+          onSwitchToRealNavigation={
+            isGuidedTourMode ? handleSwitchToRealNavigation : undefined
+          }
+          onReplayTour={isGuidedTourMode ? handleTourReplay : undefined}
         />
       )}
     </div>

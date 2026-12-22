@@ -24,6 +24,8 @@ type MapVersionDiffResult struct {
 	WaypointsRemoved       int    `json:"waypoints_removed"`
 	EdgesAdded             int    `json:"edges_added"`
 	EdgesRemoved           int    `json:"edges_removed"`
+	DepartmentsAdded       int    `json:"departments_added"`
+	DepartmentsRemoved     int    `json:"departments_removed"`
 	Model3DOverridesChange int    `json:"model3d_overrides_changed"`
 	Model3DPartsChange     int    `json:"model3d_parts_changed"`
 	Model3DElementsChange  int    `json:"model3d_elements_changed"`
@@ -141,6 +143,7 @@ func canonicalBuildingSignature(n models.MapNode) string {
 		ServiceStatus string  `json:"service_status"`
 		StatusColor   string  `json:"status_color"`
 		CategoryID    uint    `json:"category_id"`
+		Keywords      string  `json:"keywords"`
 		IndoorGuide   string  `json:"indoor_guide"`
 		ImageURL      string  `json:"image_url"`
 		ImageURLs     string  `json:"image_urls"`
@@ -157,6 +160,7 @@ func canonicalBuildingSignature(n models.MapNode) string {
 		ServiceStatus: strings.TrimSpace(n.ServiceStatus),
 		StatusColor:   strings.TrimSpace(n.StatusColor),
 		CategoryID:    catID,
+		Keywords:      strings.TrimSpace(n.Keywords),
 		IndoorGuide:   strings.TrimSpace(n.IndoorGuide),
 		ImageURL:      strings.TrimSpace(n.ImageURL),
 		ImageURLs:     canonicalImageURLsJSON(n.ImageURLs),
@@ -306,6 +310,54 @@ func compareMapEdges(oldEdges, newEdges []models.MapEdge, oldNodeMap, newNodeMap
 	}
 	for _, e := range newEdges {
 		sig := canonicalEdgeSignature(e, newNodeMap)
+		if oldCounts[sig] > 0 {
+			oldCounts[sig]--
+		} else {
+			added++
+		}
+	}
+	for _, count := range oldCounts {
+		removed += count
+	}
+	return added, removed
+}
+
+func canonicalDepartmentSignature(d models.Department, buildingKeyByID map[uint]string) string {
+	catID := uint(0)
+	if d.CategoryID != nil {
+		catID = *d.CategoryID
+	}
+	payload := struct {
+		BuildingKey    string `json:"building_key"`
+		CategoryID     uint   `json:"category_id"`
+		Name           string `json:"name"`
+		Floor          string `json:"floor"`
+		OperatingHours string `json:"operating_hours"`
+		Phone          string `json:"phone"`
+		Keywords       string `json:"keywords"`
+	}{
+		BuildingKey:    buildingKeyByID[d.NodeID],
+		CategoryID:     catID,
+		Name:           strings.TrimSpace(d.Name),
+		Floor:          strings.TrimSpace(d.Floor),
+		OperatingHours: strings.TrimSpace(d.OperatingHours),
+		Phone:          strings.TrimSpace(d.Phone),
+		Keywords:       strings.TrimSpace(d.Keywords),
+	}
+	b, _ := json.Marshal(payload)
+	return string(b)
+}
+
+func compareDepartments(oldDepts, newDepts []models.Department, oldBKeys, newBKeys map[uint]string) (added, removed int) {
+	if len(oldDepts) == 0 && len(newDepts) == 0 {
+		return 0, 0
+	}
+	oldCounts := make(map[string]int, len(oldDepts))
+	for _, d := range oldDepts {
+		oldCounts[canonicalDepartmentSignature(d, oldBKeys)]++
+	}
+	for _, d := range newDepts {
+		sig := canonicalDepartmentSignature(d, newBKeys)
 		if oldCounts[sig] > 0 {
 			oldCounts[sig]--
 		} else {
@@ -701,6 +753,17 @@ func buildVersionDiffSummaryText(diff MapVersionDiffResult) string {
 		sections = append(sections, fmt.Sprintf("เส้นทางเดิน (%s)", strings.Join(sub, ", ")))
 	}
 
+	if diff.DepartmentsAdded > 0 || diff.DepartmentsRemoved > 0 {
+		sub := make([]string, 0, 2)
+		if diff.DepartmentsAdded > 0 {
+			sub = append(sub, fmt.Sprintf("+%d", diff.DepartmentsAdded))
+		}
+		if diff.DepartmentsRemoved > 0 {
+			sub = append(sub, fmt.Sprintf("-%d", diff.DepartmentsRemoved))
+		}
+		sections = append(sections, fmt.Sprintf("แผนก/คลินิก (%s)", strings.Join(sub, ", ")))
+	}
+
 	model3DTotal := diff.Model3DOverridesChange + diff.Model3DPartsChange + diff.Model3DElementsChange + diff.Model3DWalkwaysChange
 	if model3DTotal > 0 {
 		sections = append(sections, fmt.Sprintf("โมเดล 3D (%d รายการ)", model3DTotal))
@@ -709,10 +772,22 @@ func buildVersionDiffSummaryText(diff MapVersionDiffResult) string {
 	return strings.Join(sections, " · ")
 }
 
-// compareMapVersionSnapshots is a pure in-memory comparison function (also used by unit tests).
+// compareMapVersionSnapshots is a pure in-memory comparison function (backward-compatible wrapper
+// that omits departments; use compareMapVersionSnapshotsWithDepartments when departments are loaded).
 func compareMapVersionSnapshots(
 	oldNodes, newNodes []models.MapNode,
 	oldEdges, newEdges []models.MapEdge,
+	old3D, new3D Map3DOverridesPayload,
+) MapVersionDiffResult {
+	return compareMapVersionSnapshotsWithDepartments(oldNodes, newNodes, oldEdges, newEdges, nil, nil, old3D, new3D)
+}
+
+// compareMapVersionSnapshotsWithDepartments compares nodes (including keywords), edges, departments,
+// and 3D overrides between two map versions independent of DB IDs and slice ordering.
+func compareMapVersionSnapshotsWithDepartments(
+	oldNodes, newNodes []models.MapNode,
+	oldEdges, newEdges []models.MapEdge,
+	oldDepts, newDepts []models.Department,
 	old3D, new3D Map3DOverridesPayload,
 ) MapVersionDiffResult {
 	oldNodeMap := make(map[uint]models.MapNode, len(oldNodes))
@@ -731,6 +806,7 @@ func compareMapVersionSnapshots(
 	res.BuildingsAdded, res.BuildingsRemoved, res.BuildingsModified = compareBuildingNodes(oldNodes, newNodes)
 	res.WaypointsAdded, res.WaypointsRemoved = compareWaypointNodes(oldNodes, newNodes, oldBKeys, newBKeys)
 	res.EdgesAdded, res.EdgesRemoved = compareMapEdges(oldEdges, newEdges, oldNodeMap, newNodeMap)
+	res.DepartmentsAdded, res.DepartmentsRemoved = compareDepartments(oldDepts, newDepts, oldBKeys, newBKeys)
 	res.Model3DOverridesChange, res.Model3DPartsChange, res.Model3DElementsChange, res.Model3DWalkwaysChange =
 		compareMap3DPayloads(old3D, new3D, oldBKeys, newBKeys)
 
@@ -741,6 +817,8 @@ func compareMapVersionSnapshots(
 		res.WaypointsRemoved > 0 ||
 		res.EdgesAdded > 0 ||
 		res.EdgesRemoved > 0 ||
+		res.DepartmentsAdded > 0 ||
+		res.DepartmentsRemoved > 0 ||
 		res.Model3DOverridesChange > 0 ||
 		res.Model3DPartsChange > 0 ||
 		res.Model3DElementsChange > 0 ||
@@ -750,6 +828,26 @@ func compareMapVersionSnapshots(
 		res.SummaryText = buildVersionDiffSummaryText(res)
 	}
 	return res
+}
+
+func loadDepartmentsForNodesTx(db *gorm.DB, nodes []models.MapNode) ([]models.Department, error) {
+	if db == nil || len(nodes) == 0 {
+		return nil, nil
+	}
+	nodeIDs := make([]uint, 0, len(nodes))
+	for _, n := range nodes {
+		if n.ID > 0 {
+			nodeIDs = append(nodeIDs, n.ID)
+		}
+	}
+	if len(nodeIDs) == 0 {
+		return nil, nil
+	}
+	var depts []models.Department
+	if err := db.Where("node_id IN ?", nodeIDs).Order("id ASC").Find(&depts).Error; err != nil {
+		return nil, err
+	}
+	return depts, nil
 }
 
 // compareMapVersions loads both versions from DB and 3D override files and computes their semantic diff.
@@ -774,6 +872,15 @@ func compareMapVersions(db *gorm.DB, oldVersionID, newVersionID uint) (MapVersio
 		return MapVersionDiffResult{}, err
 	}
 
+	oldDepts, err := loadDepartmentsForNodesTx(db, oldNodes)
+	if err != nil {
+		return MapVersionDiffResult{}, err
+	}
+	newDepts, err := loadDepartmentsForNodesTx(db, newNodes)
+	if err != nil {
+		return MapVersionDiffResult{}, err
+	}
+
 	map3DMu.RLock()
 	old3D, old3DErr := readMap3DPayloadUnlocked(oldVersionID)
 	new3D, new3DErr := readMap3DPayloadUnlocked(newVersionID)
@@ -785,5 +892,5 @@ func compareMapVersions(db *gorm.DB, oldVersionID, newVersionID uint) (MapVersio
 		return MapVersionDiffResult{}, new3DErr
 	}
 
-	return compareMapVersionSnapshots(oldNodes, newNodes, oldEdges, newEdges, old3D, new3D), nil
+	return compareMapVersionSnapshotsWithDepartments(oldNodes, newNodes, oldEdges, newEdges, oldDepts, newDepts, old3D, new3D), nil
 }

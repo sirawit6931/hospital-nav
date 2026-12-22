@@ -13,6 +13,7 @@ const allowedDevOrigins = (
 
 const nextConfig: NextConfig = {
   allowedDevOrigins,
+  serverExternalPackages: ["msedge-tts"],
   turbopack: {
     rules: {
       "*.css": {

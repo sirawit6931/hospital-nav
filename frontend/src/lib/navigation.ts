@@ -1,10 +1,24 @@
 import type { RouteResponse } from "./api";
-import { calculateBearing, calculateDistanceMeters } from "./hospital";
+import {
+  DEFAULT_WALKING_SPEED_M_PER_MIN,
+  calculateBearing,
+  calculateDistanceMeters,
+} from "./hospital";
 import {
   findNearbyLandmark,
   formatLandmarkWithColor,
   type NavigationLandmark,
 } from "./landmarks";
+import {
+  DEFAULT_LONG_SPEECH_CHUNK_CHARS,
+  formatSpokenNavigationText,
+  getNavigationSpeechSpeedProfile,
+  pickBestSpeechVoice,
+  splitSpeechTextIntoChunks,
+  type NavigationSpeechSpeedProfile,
+} from "./speechText";
+
+export { DEFAULT_WALKING_SPEED_M_PER_MIN };
 
 export type NavDirectionKind = "straight" | "left" | "right" | "uturn" | "arrive";
 
@@ -1020,7 +1034,10 @@ export function computeRouteProgress(
     traveledDistanceM,
     totalDistanceM,
     remainingDistanceM,
-    remainingMinutes: Math.max(1, Math.ceil(remainingDistanceM / 80)),
+    remainingMinutes: Math.max(
+      1,
+      Math.ceil(remainingDistanceM / DEFAULT_WALKING_SPEED_M_PER_MIN)
+    ),
     distanceFromPathM: bestDistM,
     currentSegmentBearingDeg,
     activeStepIndex,
@@ -1032,17 +1049,264 @@ export function computeRouteProgress(
 }
 
 /**
- * Speaks a Thai turn-by-turn instruction using the browser Web Speech API (`th-TH`).
+ * Hybrid Neural TTS (`/api/tts`) + Upgraded Web Speech API Fallback.
+ * - Normalizes spoken text via `formatSpokenNavigationText`
+ * - Uses a singleton HTMLAudioElement unlocked once inside user tap gestures (iOS Safari / LINE safe)
+ * - Caches MP3 ObjectURLs in a bounded client LRU map and revokes evicted URLs cleanly
+ * - Includes a lightweight circuit-breaker cooldown (2 consecutive failures -> 2.5 min Web Speech fallback)
+ * - Falls back immediately to ranked Web Speech API voices (`pickBestSpeechVoice`, rate 0.93) when offline/error/autoplay-blocked
  */
-export function speakThaiNavigation(text: string, enabled: boolean): void {
-  speakNavigation(text, enabled, "th");
+
+export interface SpeakNavigationOptions {
+  enabled?: boolean;
+  lang?: NavigationLang;
+  tourSpeed?: number;
 }
+
+export type LongSpeechPlaybackState = "idle" | "loading" | "playing";
+
+export interface SpeakLongNavigationOptions {
+  lang?: NavigationLang;
+  maxChunkChars?: number;
+  onStateChange?: (state: LongSpeechPlaybackState) => void;
+}
+
+interface AudioElementWithPitchControl extends HTMLAudioElement {
+  webkitPreservesPitch?: boolean;
+  mozPreservesPitch?: boolean;
+}
+
+const TTS_API_PATH = "/api/tts";
+const TTS_FETCH_TIMEOUT_MS = 2500;
+const TTS_LONG_FETCH_TIMEOUT_MS = 4000;
+const TTS_PREFETCH_TIMEOUT_MS = 3000;
+const TTS_PREFETCH_CONCURRENCY = 2;
+const MAX_CLIENT_AUDIO_CACHE = 60;
+const TTS_FAILURE_THRESHOLD = 2;
+const TTS_COOLDOWN_MS = 150_000; // 2.5 minutes
+
+// 46-byte silent mono PCM WAV used once inside a user gesture to unlock HTMLAudioElement on iOS Safari / LINE
+const SILENT_WAV_DATA_URI =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
 
 let cachedSpeechVoices: SpeechSynthesisVoice[] = [];
 let voicesListenerAttached = false;
 let speechUnlocked = false;
+let isAudioElementUnlocked = false;
+let sharedNavAudio: HTMLAudioElement | null = null;
 let pendingSpeechTimerId: number | null = null;
-let speechRequestSeq = 0;
+let speechGenerationId = 0;
+let activeTtsAbortController: AbortController | null = null;
+let activeSpeechTourSpeed = 1;
+let currentAudioPlaybackRateOverride: number | null = null;
+let activeLongSpeechState: LongSpeechPlaybackState = "idle";
+let activeLongSpeechCallback: ((state: LongSpeechPlaybackState) => void) | null = null;
+const longSpeechStateListeners = new Set<(state: LongSpeechPlaybackState) => void>();
+let activeLongCleanup: (() => void) | null = null;
+let activeLongUtterance: SpeechSynthesisUtterance | null = null;
+
+function emitLongSpeechState(
+  nextState: LongSpeechPlaybackState,
+  callbackOverride?: ((state: LongSpeechPlaybackState) => void) | null
+): void {
+  activeLongSpeechState = nextState;
+  const cb =
+    callbackOverride !== undefined ? callbackOverride : activeLongSpeechCallback;
+  if (cb) {
+    try {
+      cb(nextState);
+    } catch {
+      // Ignore listener errors
+    }
+  }
+  for (const listener of longSpeechStateListeners) {
+    try {
+      listener(nextState);
+    } catch {
+      // Ignore subscriber errors
+    }
+  }
+}
+
+function cleanupActiveLongSpeech(): void {
+  if (activeLongCleanup) {
+    const cleanup = activeLongCleanup;
+    activeLongCleanup = null;
+    try {
+      cleanup();
+    } catch {
+      // Ignore cleanup errors
+    }
+  }
+  activeLongUtterance = null;
+  const prevCb = activeLongSpeechCallback;
+  activeLongSpeechCallback = null;
+  if (activeLongSpeechState !== "idle" || prevCb !== null) {
+    emitLongSpeechState("idle", prevCb);
+  }
+}
+
+/**
+ * Subscribes to global long-text read-aloud playback state ("idle" | "loading" | "playing").
+ */
+export function subscribeLongSpeechState(
+  listener: (state: LongSpeechPlaybackState) => void
+): () => void {
+  longSpeechStateListeners.add(listener);
+  try {
+    listener(activeLongSpeechState);
+  } catch {
+    // Ignore subscriber errors
+  }
+  return () => {
+    longSpeechStateListeners.delete(listener);
+  };
+}
+
+function applyPlaybackRateToAudio(audio: HTMLAudioElement, rate: number): void {
+  const safeRate =
+    Number.isFinite(rate) && rate >= 0.5 && rate <= 2.0 ? rate : 1.0;
+  try {
+    const pitchAudio = audio as AudioElementWithPitchControl;
+    pitchAudio.preservesPitch = true;
+    pitchAudio.webkitPreservesPitch = true;
+    pitchAudio.mozPreservesPitch = true;
+    audio.defaultPlaybackRate = safeRate;
+    audio.playbackRate = safeRate;
+  } catch {
+    // Ignore browser media rate restrictions
+  }
+}
+
+/**
+ * Returns the active 3-tier speech speed profile synced with the current 3D Guided Tour / navigation speed.
+ */
+export function getActiveNavigationSpeechSpeedProfile(): NavigationSpeechSpeedProfile {
+  return getNavigationSpeechSpeedProfile(activeSpeechTourSpeed);
+}
+
+/**
+ * Synchronizes speech playback speed in real time (1x / 2x / 3x):
+ * - Immediately updates the active singleton HTMLAudioElement's playbackRate & preservesPitch
+ *   so mid-sentence audio speeds up/slows down smoothly without cutting off or re-fetching `/api/tts`.
+ * - Updates the active Web Speech API fallback rate for upcoming utterances.
+ */
+export function setNavigationSpeechPlaybackSpeed(
+  tourSpeed: number
+): NavigationSpeechSpeedProfile {
+  activeSpeechTourSpeed =
+    Number.isFinite(tourSpeed) && tourSpeed > 0 ? tourSpeed : 1;
+  const profile = getNavigationSpeechSpeedProfile(activeSpeechTourSpeed);
+  if (
+    sharedNavAudio &&
+    sharedNavAudio.src !== SILENT_WAV_DATA_URI &&
+    currentAudioPlaybackRateOverride === null
+  ) {
+    applyPlaybackRateToAudio(sharedNavAudio, profile.audioPlaybackRate);
+  }
+  return profile;
+}
+
+// Client-side Circuit Breaker state
+let ttsConsecutiveFailures = 0;
+let ttsCooldownUntilMs = 0;
+
+// Client-side LRU ObjectURL cache (`${lang}:${normalizedText}` -> `blob:...`)
+const clientAudioUrlCache = new Map<string, string>();
+const inFlightPrefetchKeys = new Set<string>();
+
+function isTtsInCooldown(): boolean {
+  return Date.now() < ttsCooldownUntilMs;
+}
+
+function recordTtsSuccess(): void {
+  ttsConsecutiveFailures = 0;
+  ttsCooldownUntilMs = 0;
+}
+
+function recordTtsFailure(): void {
+  ttsConsecutiveFailures += 1;
+  if (ttsConsecutiveFailures >= TTS_FAILURE_THRESHOLD) {
+    ttsCooldownUntilMs = Date.now() + TTS_COOLDOWN_MS;
+  }
+}
+
+function getCachedAudioUrl(key: string): string | null {
+  const hit = clientAudioUrlCache.get(key);
+  if (!hit) return null;
+  // Promote to MRU
+  clientAudioUrlCache.delete(key);
+  clientAudioUrlCache.set(key, hit);
+  return hit;
+}
+
+function setCachedAudioUrl(key: string, objectUrl: string): void {
+  const existing = clientAudioUrlCache.get(key);
+  if (existing && existing !== objectUrl) {
+    if (!sharedNavAudio || sharedNavAudio.src !== existing) {
+      try {
+        URL.revokeObjectURL(existing);
+      } catch {
+        // Ignore revoke errors
+      }
+    }
+    clientAudioUrlCache.delete(key);
+  }
+
+  while (clientAudioUrlCache.size >= MAX_CLIENT_AUDIO_CACHE) {
+    const oldestKey = clientAudioUrlCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const evictedUrl = clientAudioUrlCache.get(oldestKey);
+    clientAudioUrlCache.delete(oldestKey);
+    if (evictedUrl && (!sharedNavAudio || sharedNavAudio.src !== evictedUrl)) {
+      try {
+        URL.revokeObjectURL(evictedUrl);
+      } catch {
+        // Ignore revoke errors
+      }
+    }
+  }
+
+  clientAudioUrlCache.set(key, objectUrl);
+}
+
+function getSharedAudioElement(): HTMLAudioElement | null {
+  if (typeof window === "undefined" || typeof Audio === "undefined") {
+    return null;
+  }
+  if (!sharedNavAudio) {
+    const audio = new Audio();
+    audio.preload = "auto";
+    // Inline playback flag for iOS Safari / WKWebView
+    audio.setAttribute("playsinline", "true");
+    // Re-apply playbackRate on loadedmetadata & playing so iOS Safari never silently resets speed to 1.0
+    const syncRateOnMediaEvent = () => {
+      if (audio.src === SILENT_WAV_DATA_URI) return;
+      const rate =
+        currentAudioPlaybackRateOverride ??
+        getActiveNavigationSpeechSpeedProfile().audioPlaybackRate;
+      applyPlaybackRateToAudio(audio, rate);
+    };
+    audio.addEventListener("loadedmetadata", syncRateOnMediaEvent);
+    audio.addEventListener("playing", syncRateOnMediaEvent);
+    sharedNavAudio = audio;
+  }
+  return sharedNavAudio;
+}
+
+function stopSharedAudioElement(): void {
+  if (!sharedNavAudio) return;
+  try {
+    if (!sharedNavAudio.paused) {
+      sharedNavAudio.pause();
+    }
+    if (sharedNavAudio.readyState > 0) {
+      sharedNavAudio.currentTime = 0;
+    }
+  } catch {
+    // Ignore media state errors
+  }
+}
 
 function refreshCachedVoices(): SpeechSynthesisVoice[] {
   if (typeof window === "undefined" || !("speechSynthesis" in window)) {
@@ -1079,42 +1343,91 @@ function refreshCachedVoices(): SpeechSynthesisVoice[] {
 }
 
 /**
- * Unlocks Web Speech API playback inside a direct user tap/click gesture (required by iOS Safari)
- * and warms up the cached voice list. Safe no-op when SpeechSynthesis is unsupported.
+ * Unlocks BOTH the singleton HTMLAudioElement (for Neural TTS MP3 playback) and Web Speech API
+ * inside a direct user tap/click gesture (required by iOS Safari & LINE In-App Browser).
+ * Safe to call repeatedly: never overwrites `audio.src` once unlocked or while playing.
  */
-export function unlockSpeechSynthesis(): void {
-  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
-  try {
-    const synth = window.speechSynthesis;
-    refreshCachedVoices();
-    if (typeof synth.resume === "function") {
-      synth.resume();
+export function unlockNavigationAudio(): void {
+  if (typeof window === "undefined") return;
+
+  // 1. Always warm up Web Speech voices & attach `voiceschanged` early for instant fallback
+  if ("speechSynthesis" in window) {
+    try {
+      const synth = window.speechSynthesis;
+      refreshCachedVoices();
+      if (typeof synth.resume === "function") {
+        synth.resume();
+      }
+      if (!speechUnlocked) {
+        speechUnlocked = true;
+        const warmup = new SpeechSynthesisUtterance("");
+        warmup.volume = 0;
+        warmup.rate = 0.93;
+        synth.speak(warmup);
+      }
+    } catch {
+      // Gracefully ignore browser speech restrictions
     }
-    if (!speechUnlocked) {
-      speechUnlocked = true;
-      const warmup = new SpeechSynthesisUtterance("");
-      warmup.volume = 0;
-      warmup.rate = 1.0;
-      synth.speak(warmup);
+  }
+
+  // 2. Unlock singleton <audio> once without interrupting active playback
+  if (!isAudioElementUnlocked) {
+    const audio = getSharedAudioElement();
+    if (audio && audio.paused && !audio.src) {
+      try {
+        audio.muted = true;
+        audio.src = SILENT_WAV_DATA_URI;
+        const playPromise = audio.play();
+        if (playPromise && typeof playPromise.then === "function") {
+          playPromise
+            .then(() => {
+              isAudioElementUnlocked = true;
+              // Only pause/reset if no real TTS clip has replaced the silent URI
+              if (audio.src === SILENT_WAV_DATA_URI) {
+                try {
+                  audio.pause();
+                  audio.currentTime = 0;
+                } catch {
+                  // Ignore pause race
+                }
+              }
+              audio.muted = false;
+            })
+            .catch(() => {
+              audio.muted = false;
+            });
+        } else {
+          isAudioElementUnlocked = true;
+          audio.muted = false;
+        }
+      } catch {
+        audio.muted = false;
+      }
     }
-  } catch {
-    // Gracefully ignore browser speech restrictions
   }
 }
 
-/**
- * Speaks a turn-by-turn instruction in the selected language (`th-TH` or `en-US`).
- */
-export function speakNavigation(
-  text: string,
-  enabled: boolean,
-  lang: NavigationLang = "th"
+export function unlockSpeechSynthesis(): void {
+  unlockNavigationAudio();
+}
+
+export function unlockThaiNavigationSpeech(): void {
+  unlockNavigationAudio();
+}
+
+function speakViaWebSpeechFallback(
+  normalizedText: string,
+  lang: NavigationLang,
+  gen: number,
+  webSpeechRate?: number
 ): void {
-  if (!enabled || typeof window === "undefined" || !("speechSynthesis" in window)) {
+  if (
+    gen !== speechGenerationId ||
+    typeof window === "undefined" ||
+    !("speechSynthesis" in window)
+  ) {
     return;
   }
-  const clean = text.trim();
-  if (!clean) return;
 
   try {
     const synth = window.speechSynthesis;
@@ -1126,30 +1439,28 @@ export function speakNavigation(
       window.clearTimeout(pendingSpeechTimerId);
       pendingSpeechTimerId = null;
     }
-    const reqSeq = ++speechRequestSeq;
 
-    const utterance = new SpeechSynthesisUtterance(clean);
+    const utterance = new SpeechSynthesisUtterance(normalizedText);
     const speechLang = lang === "en" ? "en-US" : "th-TH";
+    const resolvedRate =
+      typeof webSpeechRate === "number" && Number.isFinite(webSpeechRate)
+        ? webSpeechRate
+        : getActiveNavigationSpeechSpeedProfile().webSpeechRate;
     utterance.lang = speechLang;
-    utterance.rate = 1.0;
+    utterance.rate = resolvedRate;
     utterance.pitch = 1.0;
 
     const voices = refreshCachedVoices();
-    const prefix = lang === "en" ? "en" : "th";
-    const matchedVoice =
-      voices.find((v) => v.lang.toLowerCase() === speechLang.toLowerCase()) ||
-      voices.find((v) => v.lang.toLowerCase().startsWith(prefix));
-    if (matchedVoice) {
-      utterance.voice = matchedVoice;
+    const bestVoice = pickBestSpeechVoice(voices, lang);
+    if (bestVoice) {
+      utterance.voice = bestVoice;
     }
 
-    // Only cancel + wait 60ms if speech is actively playing or queued.
-    // When idle, call synth.speak() synchronously so iOS Safari keeps the user-gesture unlock intact.
     if (synth.speaking || synth.pending) {
       synth.cancel();
       pendingSpeechTimerId = window.setTimeout(() => {
         pendingSpeechTimerId = null;
-        if (reqSeq !== speechRequestSeq) return;
+        if (gen !== speechGenerationId) return;
         try {
           if (typeof synth.resume === "function") {
             synth.resume();
@@ -1167,13 +1478,611 @@ export function speakNavigation(
   }
 }
 
-export function stopThaiNavigationSpeech(): void {
-  if (typeof window === "undefined") return;
-  speechRequestSeq += 1;
+async function fetchTtsBlobUrl(
+  normalizedText: string,
+  lang: NavigationLang,
+  timeoutMs: number,
+  externalSignal?: AbortSignal
+): Promise<{ url: string | null; abortedByCaller: boolean }> {
+  const controller = new AbortController();
+  let timedOut = false;
+  let abortedByCaller = false;
+
+  const onExternalAbort = () => {
+    abortedByCaller = true;
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      return { url: null, abortedByCaller: true };
+    }
+    externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+
+  const timer = window.setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const res = await fetch(TTS_API_PATH, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ text: normalizedText, lang }),
+      signal: controller.signal,
+      cache: "no-store",
+    });
+
+    if (!res.ok) {
+      return { url: null, abortedByCaller: false };
+    }
+
+    const blob = await res.blob();
+    if (!blob || blob.size === 0) {
+      return { url: null, abortedByCaller: false };
+    }
+
+    const objectUrl = URL.createObjectURL(blob);
+    return { url: objectUrl, abortedByCaller: false };
+  } catch {
+    return { url: null, abortedByCaller: abortedByCaller && !timedOut };
+  } finally {
+    window.clearTimeout(timer);
+    if (externalSignal) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
+}
+
+function playCachedUrlWithFallback(
+  objectUrl: string,
+  normalizedText: string,
+  lang: NavigationLang,
+  gen: number,
+  speedOverride?: number
+): void {
+  if (gen !== speechGenerationId) return;
+
+  const profile =
+    typeof speedOverride === "number"
+      ? getNavigationSpeechSpeedProfile(speedOverride)
+      : getActiveNavigationSpeechSpeedProfile();
+
+  const audio = getSharedAudioElement();
+  if (!audio) {
+    speakViaWebSpeechFallback(normalizedText, lang, gen, profile.webSpeechRate);
+    return;
+  }
+
+  try {
+    audio.muted = false;
+    applyPlaybackRateToAudio(audio, profile.audioPlaybackRate);
+    audio.src = objectUrl;
+    audio.currentTime = 0;
+    // Apply again immediately after changing `src` because Safari/WebKit can reset playbackRate on src load
+    applyPlaybackRateToAudio(audio, profile.audioPlaybackRate);
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.then === "function") {
+      playPromise
+        .then(() => {
+          isAudioElementUnlocked = true;
+          const latestProfile =
+            typeof speedOverride === "number"
+              ? getNavigationSpeechSpeedProfile(speedOverride)
+              : getActiveNavigationSpeechSpeedProfile();
+          applyPlaybackRateToAudio(audio, latestProfile.audioPlaybackRate);
+        })
+        .catch(() => {
+          // If still the latest request (e.g., autoplay blocked), fall back immediately to Web Speech API
+          if (gen === speechGenerationId) {
+            const latestProfile =
+              typeof speedOverride === "number"
+                ? getNavigationSpeechSpeedProfile(speedOverride)
+                : getActiveNavigationSpeechSpeedProfile();
+            speakViaWebSpeechFallback(
+              normalizedText,
+              lang,
+              gen,
+              latestProfile.webSpeechRate
+            );
+          }
+        });
+    } else {
+      isAudioElementUnlocked = true;
+    }
+  } catch {
+    if (gen === speechGenerationId) {
+      speakViaWebSpeechFallback(
+        normalizedText,
+        lang,
+        gen,
+        profile.webSpeechRate
+      );
+    }
+  }
+}
+
+/**
+ * Speaks a turn-by-turn navigation instruction using Hybrid Neural TTS (`/api/tts`)
+ * with automatic instant fallback to upgraded Web Speech API (`pickBestSpeechVoice`).
+ */
+export function speakNavigationInstruction(
+  text: string,
+  options?: SpeakNavigationOptions
+): void {
+  const enabled = options?.enabled ?? true;
+  const lang: NavigationLang = options?.lang ?? "th";
+  const speedOverride = options?.tourSpeed;
+  if (!enabled || typeof window === "undefined") {
+    return;
+  }
+
+  const normalized = formatSpokenNavigationText(text, lang);
+  if (!normalized) return;
+
+  const speedProfile =
+    typeof speedOverride === "number"
+      ? getNavigationSpeechSpeedProfile(speedOverride)
+      : getActiveNavigationSpeechSpeedProfile();
+
+  // Ensure voices are warmed up for immediate fallback if needed
+  refreshCachedVoices();
+
+  // Cancel any prior speech or in-flight TTS fetch cleanly
+  const gen = ++speechGenerationId;
+  currentAudioPlaybackRateOverride = null;
+  cleanupActiveLongSpeech();
+  if (activeTtsAbortController) {
+    activeTtsAbortController.abort();
+    activeTtsAbortController = null;
+  }
   if (pendingSpeechTimerId !== null) {
     window.clearTimeout(pendingSpeechTimerId);
     pendingSpeechTimerId = null;
   }
+  stopSharedAudioElement();
+  if ("speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore
+    }
+  }
+
+  const cacheKey = `${lang}:${normalized}`;
+  const cachedUrl = getCachedAudioUrl(cacheKey);
+  if (cachedUrl) {
+    playCachedUrlWithFallback(cachedUrl, normalized, lang, gen, speedOverride);
+    return;
+  }
+
+  const isOffline =
+    typeof navigator !== "undefined" && navigator.onLine === false;
+  if (isOffline || isTtsInCooldown()) {
+    speakViaWebSpeechFallback(
+      normalized,
+      lang,
+      gen,
+      speedProfile.webSpeechRate
+    );
+    return;
+  }
+
+  const reqAbort = new AbortController();
+  activeTtsAbortController = reqAbort;
+
+  void fetchTtsBlobUrl(
+    normalized,
+    lang,
+    TTS_FETCH_TIMEOUT_MS,
+    reqAbort.signal
+  ).then(({ url, abortedByCaller }) => {
+    if (activeTtsAbortController === reqAbort) {
+      activeTtsAbortController = null;
+    }
+
+    if (abortedByCaller) {
+      return;
+    }
+
+    if (url) {
+      recordTtsSuccess();
+      setCachedAudioUrl(cacheKey, url);
+      if (gen === speechGenerationId) {
+        playCachedUrlWithFallback(url, normalized, lang, gen, speedOverride);
+      }
+      return;
+    }
+
+    recordTtsFailure();
+    if (gen === speechGenerationId) {
+      const latestProfile =
+        typeof speedOverride === "number"
+          ? getNavigationSpeechSpeedProfile(speedOverride)
+          : getActiveNavigationSpeechSpeedProfile();
+      speakViaWebSpeechFallback(
+        normalized,
+        lang,
+        gen,
+        latestProfile.webSpeechRate
+      );
+    }
+  });
+}
+
+/**
+ * Quietly prefetches upcoming navigation phrases into the client ObjectURL LRU cache
+ * so turn announcements play with near-zero latency.
+ * Respects `navigator.onLine`, active circuit-breaker cooldown, and concurrency limit (2).
+ */
+export function prefetchNavigationSpeech(
+  texts: readonly string[],
+  lang: NavigationLang = "th"
+): void {
+  if (
+    typeof window === "undefined" ||
+    !texts ||
+    texts.length === 0 ||
+    isTtsInCooldown() ||
+    (typeof navigator !== "undefined" && navigator.onLine === false)
+  ) {
+    return;
+  }
+
+  const queue: { normalized: string; cacheKey: string }[] = [];
+  const seen = new Set<string>();
+
+  for (const raw of texts) {
+    const normalized = formatSpokenNavigationText(raw, lang);
+    if (!normalized) continue;
+    const cacheKey = `${lang}:${normalized}`;
+    if (
+      seen.has(cacheKey) ||
+      clientAudioUrlCache.has(cacheKey) ||
+      inFlightPrefetchKeys.has(cacheKey)
+    ) {
+      continue;
+    }
+    seen.add(cacheKey);
+    queue.push({ normalized, cacheKey });
+  }
+
+  if (queue.length === 0) return;
+
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < queue.length) {
+      if (
+        isTtsInCooldown() ||
+        (typeof navigator !== "undefined" && navigator.onLine === false)
+      ) {
+        return;
+      }
+      const item = queue[cursor++];
+      inFlightPrefetchKeys.add(item.cacheKey);
+      try {
+        const { url, abortedByCaller } = await fetchTtsBlobUrl(
+          item.normalized,
+          lang,
+          TTS_PREFETCH_TIMEOUT_MS
+        );
+        if (abortedByCaller) continue;
+        if (url) {
+          recordTtsSuccess();
+          setCachedAudioUrl(item.cacheKey, url);
+        } else {
+          recordTtsFailure();
+        }
+      } finally {
+        inFlightPrefetchKeys.delete(item.cacheKey);
+      }
+    }
+  };
+
+  const workers = Math.min(TTS_PREFETCH_CONCURRENCY, queue.length);
+  for (let i = 0; i < workers; i++) {
+    void worker();
+  }
+}
+
+function playAudioUrlAsync(
+  objectUrl: string,
+  gen: number,
+  playbackRate: number
+): Promise<boolean> {
+  if (gen !== speechGenerationId) return Promise.resolve(false);
+  const audio = getSharedAudioElement();
+  if (!audio) return Promise.resolve(false);
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      audio.removeEventListener("ended", onEnded);
+      audio.removeEventListener("error", onError);
+      if (activeLongCleanup === cancelWait) {
+        activeLongCleanup = null;
+      }
+      resolve(ok);
+    };
+
+    const onEnded = () => finish(true);
+    const onError = () => finish(false);
+    const cancelWait = () => finish(false);
+
+    activeLongCleanup = cancelWait;
+    audio.addEventListener("ended", onEnded, { once: true });
+    audio.addEventListener("error", onError, { once: true });
+
+    try {
+      audio.muted = false;
+      applyPlaybackRateToAudio(audio, playbackRate);
+      audio.src = objectUrl;
+      audio.currentTime = 0;
+      applyPlaybackRateToAudio(audio, playbackRate);
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        playPromise
+          .then(() => {
+            isAudioElementUnlocked = true;
+            if (gen === speechGenerationId) {
+              applyPlaybackRateToAudio(audio, playbackRate);
+            }
+          })
+          .catch(() => {
+            finish(false);
+          });
+      } else {
+        isAudioElementUnlocked = true;
+      }
+    } catch {
+      finish(false);
+    }
+  });
+}
+
+function playChunkViaWebSpeechAsync(
+  chunkText: string,
+  lang: NavigationLang,
+  gen: number,
+  webSpeechRate: number
+): Promise<void> {
+  if (
+    gen !== speechGenerationId ||
+    typeof window === "undefined" ||
+    !("speechSynthesis" in window)
+  ) {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve) => {
+    let settled = false;
+    let watchdogId: number | null = null;
+    let startDelayId: number | null = null;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (watchdogId !== null) {
+        window.clearTimeout(watchdogId);
+        watchdogId = null;
+      }
+      if (startDelayId !== null) {
+        window.clearTimeout(startDelayId);
+        startDelayId = null;
+      }
+      if (activeLongCleanup === cancelWait) {
+        activeLongCleanup = null;
+      }
+      if (activeLongUtterance === utterance) {
+        activeLongUtterance = null;
+      }
+      resolve();
+    };
+
+    const cancelWait = () => finish();
+
+    const utterance = new SpeechSynthesisUtterance(chunkText);
+    utterance.lang = lang === "en" ? "en-US" : "th-TH";
+    utterance.rate = webSpeechRate;
+    utterance.pitch = 1.0;
+
+    const voices = refreshCachedVoices();
+    const bestVoice = pickBestSpeechVoice(voices, lang);
+    if (bestVoice) {
+      utterance.voice = bestVoice;
+    }
+
+    utterance.onend = finish;
+    utterance.onerror = finish;
+    activeLongUtterance = utterance;
+    activeLongCleanup = cancelWait;
+
+    const watchdogMs = Math.max(15000, chunkText.length * 250);
+    watchdogId = window.setTimeout(finish, watchdogMs);
+
+    try {
+      const synth = window.speechSynthesis;
+      if (typeof synth.resume === "function") {
+        synth.resume();
+      }
+      if (synth.speaking || synth.pending) {
+        synth.cancel();
+        startDelayId = window.setTimeout(() => {
+          startDelayId = null;
+          if (settled || gen !== speechGenerationId) {
+            finish();
+            return;
+          }
+          try {
+            if (typeof synth.resume === "function") {
+              synth.resume();
+            }
+            synth.speak(utterance);
+          } catch {
+            finish();
+          }
+        }, 60);
+      } else {
+        synth.speak(utterance);
+      }
+    } catch {
+      finish();
+    }
+  });
+}
+
+/**
+ * Reads long indoor guides or arrival summaries aloud sequentially in chunks (<= 185 chars each)
+ * through the exact same Hybrid Neural TTS (`/api/tts` + client LRU cache + Web Speech fallback).
+ * Always forces clear normal playback speed (1.0x), even immediately after a 2x/3x 3D Guided Tour,
+ * and prefetches `chunk[i + 1]` while `chunk[i]` is playing for seamless transitions.
+ */
+export function speakLongNavigationText(
+  text: string,
+  options?: SpeakLongNavigationOptions
+): void {
+  if (typeof window === "undefined") {
+    options?.onStateChange?.("idle");
+    return;
+  }
+
+  const lang: NavigationLang = options?.lang ?? "th";
+  const maxChunkChars =
+    options?.maxChunkChars ?? DEFAULT_LONG_SPEECH_CHUNK_CHARS;
+  const chunks = splitSpeechTextIntoChunks(text, maxChunkChars, lang);
+
+  // Cancel any ongoing turn speech or prior read-aloud cleanly
+  const gen = ++speechGenerationId;
+  cleanupActiveLongSpeech();
+  if (activeTtsAbortController) {
+    activeTtsAbortController.abort();
+    activeTtsAbortController = null;
+  }
+  if (pendingSpeechTimerId !== null) {
+    window.clearTimeout(pendingSpeechTimerId);
+    pendingSpeechTimerId = null;
+  }
+  stopSharedAudioElement();
+  if ("speechSynthesis" in window) {
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // Ignore
+    }
+  }
+
+  if (chunks.length === 0) {
+    currentAudioPlaybackRateOverride = null;
+    emitLongSpeechState("idle", options?.onStateChange ?? null);
+    return;
+  }
+
+  refreshCachedVoices();
+  activeLongSpeechCallback = options?.onStateChange ?? null;
+  // Force crystal-clear 1.0x speed for accessible indoor guide playback
+  currentAudioPlaybackRateOverride = 1.0;
+
+  void (async () => {
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        if (gen !== speechGenerationId) return;
+
+        const chunk = chunks[i];
+        const cacheKey = `${lang}:${chunk}`;
+        let objectUrl = getCachedAudioUrl(cacheKey);
+
+        const isOffline =
+          typeof navigator !== "undefined" && navigator.onLine === false;
+
+        if (!objectUrl && !isOffline && !isTtsInCooldown()) {
+          emitLongSpeechState("loading");
+          const reqAbort = new AbortController();
+          activeTtsAbortController = reqAbort;
+          const { url, abortedByCaller } = await fetchTtsBlobUrl(
+            chunk,
+            lang,
+            TTS_LONG_FETCH_TIMEOUT_MS,
+            reqAbort.signal
+          );
+          if (activeTtsAbortController === reqAbort) {
+            activeTtsAbortController = null;
+          }
+          if (abortedByCaller || gen !== speechGenerationId) return;
+          if (url) {
+            recordTtsSuccess();
+            setCachedAudioUrl(cacheKey, url);
+            objectUrl = url;
+          } else {
+            recordTtsFailure();
+          }
+        }
+
+        if (gen !== speechGenerationId) return;
+
+        // Prefetch the next chunk while the current chunk is playing
+        if (i + 1 < chunks.length) {
+          prefetchNavigationSpeech([chunks[i + 1]], lang);
+        }
+
+        emitLongSpeechState("playing");
+
+        if (objectUrl) {
+          const playedOk = await playAudioUrlAsync(objectUrl, gen, 1.0);
+          if (gen !== speechGenerationId) return;
+          if (!playedOk) {
+            await playChunkViaWebSpeechAsync(chunk, lang, gen, 0.95);
+          }
+        } else {
+          await playChunkViaWebSpeechAsync(chunk, lang, gen, 0.95);
+        }
+      }
+    } finally {
+      if (gen === speechGenerationId) {
+        currentAudioPlaybackRateOverride = null;
+        cleanupActiveLongSpeech();
+      }
+    }
+  })();
+}
+
+/**
+ * Speaks a Thai turn-by-turn instruction using Hybrid Neural TTS + Web Speech fallback.
+ */
+export function speakThaiNavigation(text: string, enabled: boolean): void {
+  speakNavigationInstruction(text, { enabled, lang: "th" });
+}
+
+/**
+ * Speaks a turn-by-turn instruction in the selected language (`th` or `en`).
+ */
+export function speakNavigation(
+  text: string,
+  enabled: boolean,
+  lang: NavigationLang = "th"
+): void {
+  speakNavigationInstruction(text, { enabled, lang });
+}
+
+export function stopThaiNavigationSpeech(): void {
+  if (typeof window === "undefined") return;
+  speechGenerationId += 1;
+  currentAudioPlaybackRateOverride = null;
+  cleanupActiveLongSpeech();
+  if (activeTtsAbortController) {
+    activeTtsAbortController.abort();
+    activeTtsAbortController = null;
+  }
+  if (pendingSpeechTimerId !== null) {
+    window.clearTimeout(pendingSpeechTimerId);
+    pendingSpeechTimerId = null;
+  }
+  stopSharedAudioElement();
   if (!("speechSynthesis" in window)) return;
   try {
     window.speechSynthesis.cancel();

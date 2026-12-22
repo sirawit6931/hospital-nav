@@ -1,10 +1,17 @@
 import { NextResponse } from "next/server";
+import {
+  extractTranslateClientIp,
+  getTranslateGuardOptionsFromEnv,
+  isSameOriginTranslateRequest,
+  validateTranslateLanguages,
+} from "@/lib/translateGuard";
 
 const THAI_RE = /[\u0E00-\u0E7F]/;
 const LATIN_RE = /[A-Za-z]/;
 const MAX_BATCH = 30;
 const MAX_TEXT_LEN = 500;
 const MAX_CACHE_ENTRIES = 2500;
+const MAX_RATE_LIMIT_KEYS = 2000;
 const CONCURRENCY = 5;
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQUESTS = 25;
@@ -15,17 +22,6 @@ const serverCache = new Map<string, string>();
 // Lightweight sliding-window per-IP rate limiter with lazy stale-entry cleanup
 const ipRateWindows = new Map<string, number[]>();
 let lastRateCleanupAt = Date.now();
-
-function getClientIp(request: Request): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  if (realIp) return realIp;
-  return "local";
-}
 
 function checkTranslateRateLimit(ip: string): boolean {
   const now = Date.now();
@@ -49,50 +45,15 @@ function checkTranslateRateLimit(ip: string): boolean {
     ipRateWindows.set(ip, active);
     return false;
   }
+  if (!ipRateWindows.has(ip) && ipRateWindows.size >= MAX_RATE_LIMIT_KEYS) {
+    const oldestKey = ipRateWindows.keys().next().value;
+    if (oldestKey !== undefined) {
+      ipRateWindows.delete(oldestKey);
+    }
+  }
   active.push(now);
   ipRateWindows.set(ip, active);
   return true;
-}
-
-function isSameOriginRequest(request: Request): boolean {
-  const reqHost = (
-    request.headers.get("x-forwarded-host") ||
-    request.headers.get("host") ||
-    ""
-  )
-    .split(",")[0]
-    ?.trim()
-    .toLowerCase();
-
-  const originHeader = request.headers.get("origin")?.trim() || "";
-  const refererHeader = request.headers.get("referer")?.trim() || "";
-  const candidate = originHeader || refererHeader;
-
-  if (candidate) {
-    try {
-      const parsed = new URL(candidate);
-      const candHost = parsed.host.toLowerCase();
-      if (reqHost && candHost === reqHost) {
-        return true;
-      }
-      // Allow localhost / 127.0.0.1 interchangeably in local development
-      const candHostname = parsed.hostname.toLowerCase();
-      const reqHostname = reqHost.split(":")[0];
-      const isLocalPair =
-        (candHostname === "localhost" || candHostname === "127.0.0.1") &&
-        (reqHostname === "localhost" || reqHostname === "127.0.0.1");
-      return isLocalPair;
-    } catch {
-      return false;
-    }
-  }
-
-  // Fallback when Origin/Referer are absent: reject explicit cross-site fetches
-  const fetchSite = request.headers.get("sec-fetch-site")?.trim().toLowerCase();
-  if (fetchSite && fetchSite !== "same-origin" && fetchSite !== "same-site" && fetchSite !== "none") {
-    return false;
-  }
-  return Boolean(reqHost);
 }
 
 function setCache(key: string, value: string) {
@@ -202,14 +163,16 @@ async function translateSingle(
 }
 
 export async function POST(request: Request) {
-  if (!isSameOriginRequest(request)) {
+  const guardOptions = getTranslateGuardOptionsFromEnv();
+
+  if (!isSameOriginTranslateRequest(request.headers, request.url, guardOptions)) {
     return NextResponse.json(
       { error: "Cross-origin translation requests are not allowed" },
       { status: 403 }
     );
   }
 
-  const clientIp = getClientIp(request);
+  const clientIp = extractTranslateClientIp(request.headers, guardOptions);
   if (!checkTranslateRateLimit(clientIp)) {
     return NextResponse.json(
       { error: "Too many translation requests. Please try again shortly." },
@@ -224,14 +187,14 @@ export async function POST(request: Request) {
       to?: unknown;
     };
 
-    const from =
-      typeof body.from === "string" && /^[a-z]{2}$/i.test(body.from)
-        ? body.from.toLowerCase()
-        : "th";
-    const to =
-      typeof body.to === "string" && /^[a-z]{2}$/i.test(body.to)
-        ? body.to.toLowerCase()
-        : "en";
+    const langValidation = validateTranslateLanguages(body.from, body.to);
+    if (!langValidation.ok) {
+      return NextResponse.json(
+        { error: langValidation.error },
+        { status: 400 }
+      );
+    }
+    const { from, to } = langValidation;
 
     if (from === to) {
       return NextResponse.json({ translations: {} });

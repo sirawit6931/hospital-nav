@@ -34,6 +34,7 @@ import {
 import {
   DEFAULT_MAP_LEGEND_ITEMS,
   type Category,
+  type Department,
   type MapLegendItem,
   type MapNode,
   type PublicWalkwayEdge,
@@ -88,6 +89,8 @@ interface PublicNavigationMapProps {
   distanceToTargetMeters: number | null;
   focusedNode: MapNode | null;
   targetBuilding: MapNode | null;
+  selectedTargetDepartment?: Department | null;
+  onOpenArrivalGuide?: () => void;
   routeData: RouteResponse | null;
   isNavigating: boolean;
   navProgress: ActiveNavigationProgress | null;
@@ -291,6 +294,8 @@ export default function PublicNavigationMap({
   distanceToTargetMeters,
   focusedNode,
   targetBuilding,
+  selectedTargetDepartment = null,
+  onOpenArrivalGuide,
   routeData,
   isNavigating,
   navProgress,
@@ -721,6 +726,8 @@ export default function PublicNavigationMap({
       {isNavigating && navProgress && targetBuilding && (
         <ActiveNavigationOverlay
           targetName={routeData?.target_building?.name || targetBuilding.name}
+          selectedTargetDepartment={selectedTargetDepartment}
+          onOpenArrivalGuide={onOpenArrivalGuide}
           navProgress={navProgress}
           isAutoRerouting={isAutoRerouting}
           autoRerouteError={autoRerouteError}

@@ -1,13 +1,14 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Accessibility,
   AlertTriangle,
   ArrowUp,
   ArrowUpDown,
   Building2,
-  Clock,
+  ChevronLeft,
+  ChevronRight,
   Compass,
   CornerUpLeft,
   CornerUpRight,
@@ -23,7 +24,17 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { Category, MapNode, RouteResponse } from "@/lib/api";
+import {
+  getBuildingImages,
+  type Category,
+  type Department,
+  type MapNode,
+  type RouteResponse,
+} from "@/lib/api";
+import {
+  getFloorKeyForDepartment,
+  normalizeFloorInfo,
+} from "@/lib/departmentGrouping";
 import {
   calculateBearing,
   calculateDistanceMeters,
@@ -43,11 +54,11 @@ import {
   getBuildingName,
   getDepartmentName,
   translateFloor,
-  translateHours,
   translateMultiline,
   translateText,
   type TranslationLang,
 } from "@/lib/hospitalTranslations";
+import PublicDepartmentFloorList from "./PublicDepartmentFloorList";
 
 type TimelineStepKind = "start" | "left" | "right" | "uturn" | "straight" | "arrive";
 
@@ -246,17 +257,22 @@ function buildLocalizedTurnByTurnSteps(
 interface RoutePanelProps {
   buildings: MapNode[];
   categories?: Category[];
+  previewVersionId?: number | null;
   originLabel: string;
   originMode: "gps" | "building";
   originBuildingId: number | null;
   qrOriginNode?: MapNode | null;
   targetBuilding: MapNode | null;
+  selectedTargetDepartment?: Department | null;
   routeData: RouteResponse | null;
   isLoadingRoute: boolean;
   routeError: string | null;
   isNavigating?: boolean;
+  highlightQuery?: string;
   onChangeOriginMode: (mode: "gps" | "building", buildingId?: number) => void;
   onSwapOriginAndTarget: () => void;
+  onSelectTargetDepartment?: (dept: Department) => void;
+  onClearTargetDepartment?: () => void;
   onPickTargetTab: () => void;
   onRetryRoute: () => void;
   onStartNavigation?: () => void;
@@ -268,17 +284,22 @@ interface RoutePanelProps {
 export default function RoutePanel({
   buildings,
   categories,
+  previewVersionId = null,
   originLabel,
   originMode,
   originBuildingId,
   qrOriginNode = null,
   targetBuilding,
+  selectedTargetDepartment = null,
   routeData,
   isLoadingRoute,
   routeError,
   isNavigating = false,
+  highlightQuery = "",
   onChangeOriginMode,
   onSwapOriginAndTarget,
+  onSelectTargetDepartment,
+  onClearTargetDepartment,
   onPickTargetTab,
   onRetryRoute,
   onStartNavigation,
@@ -287,17 +308,22 @@ export default function RoutePanel({
   compactHeaderOnly = false,
 }: RoutePanelProps) {
   const { lang, t } = useLanguage();
+  const routeTopRef = useRef<HTMLDivElement | null>(null);
   const [landmarks, setLandmarks] = useState<NavigationLandmark[]>([]);
+  const [photoState, setPhotoState] = useState<{
+    buildingId: number | null;
+    idx: number;
+  }>({ buildingId: null, idx: 0 });
 
   useEffect(() => {
     let active = true;
-    loadNavigationLandmarks().then((list) => {
+    loadNavigationLandmarks({ previewVersionId, buildings }).then((list) => {
       if (active) setLandmarks(list);
     });
     return () => {
       active = false;
     };
-  }, []);
+  }, [previewVersionId, buildings]);
 
   const activeOriginBuildings = buildings.filter((b) => b.is_active !== false);
 
@@ -305,6 +331,24 @@ export default function RoutePanel({
     qrOriginNode &&
     qrOriginNode.is_active !== false &&
     !activeOriginBuildings.some((b) => b.id === qrOriginNode.id);
+
+  const selectedDeptFloorInfo = selectedTargetDepartment
+    ? normalizeFloorInfo(selectedTargetDepartment.floor)
+    : null;
+  const selectedDeptFloorLabel = selectedDeptFloorInfo
+    ? selectedDeptFloorInfo.isUnspecified
+      ? ""
+      : lang === "en"
+      ? selectedDeptFloorInfo.isCustom
+        ? translateFloor(selectedDeptFloorInfo.labelEn, "en") ||
+          translateText(selectedDeptFloorInfo.labelEn, "en")
+        : selectedDeptFloorInfo.labelEn
+      : selectedDeptFloorInfo.labelTh
+    : "";
+  const selectedDeptDisplayName = selectedTargetDepartment
+    ? getDepartmentName(selectedTargetDepartment, lang)
+    : "";
+  const selectedFloorKey = getFloorKeyForDepartment(selectedTargetDepartment);
 
   const originDestinationCard = (
     <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.05)]">
@@ -396,6 +440,30 @@ export default function RoutePanel({
           <ArrowUpDown className="w-4 h-4" />
         </button>
       </div>
+
+      {/* Selected Department / Floor Target Reminder Chip */}
+      {selectedTargetDepartment && (
+        <div className="mt-2.5 pt-2.5 border-t border-slate-100 flex items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-1 text-xs font-semibold text-emerald-900 min-w-0">
+            <Navigation className="w-3.5 h-3.5 text-[#047857] shrink-0" />
+            <span className="truncate">
+              {t("ปลายทาง:", "Target:")} {selectedDeptDisplayName}
+              {selectedDeptFloorLabel ? ` · ${selectedDeptFloorLabel}` : ""}
+            </span>
+          </div>
+          {onClearTargetDepartment && (
+            <button
+              type="button"
+              onClick={onClearTargetDepartment}
+              aria-label={t("ล้างแผนกที่เลือก", "Clear selected department")}
+              title={t("ล้างแผนกที่เลือก", "Clear selected department")}
+              className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 
@@ -438,7 +506,7 @@ export default function RoutePanel({
     [];
 
   return (
-    <div className="space-y-4">
+    <div ref={routeTopRef} className="space-y-4">
       {originDestinationCard}
 
       {/* Loading State */}
@@ -677,20 +745,68 @@ export default function RoutePanel({
             </div>
           )}
 
-          {/* Target Building Photo (if uploaded) */}
-          {routeData.target_building.image_url && (
-            <div className="mt-4 overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
-              {/* eslint-disable-next-line @next/next/no-img-element */}
-              <img
-                src={routeData.target_building.image_url}
-                alt={t(
-                  `ภาพหน้าอาคาร ${routeData.target_building.name}`,
-                  `Exterior photo of ${getBuildingName(routeData.target_building, lang)}`
+          {/* Target Building Photos (supports multi-photo image_urls + image_url fallback) */}
+          {(() => {
+            const targetImages = getBuildingImages(routeData.target_building);
+            if (targetImages.length === 0) return null;
+            const bldgId = routeData.target_building.id;
+            const rawIdx = photoState.buildingId === bldgId ? photoState.idx : 0;
+            const safeIdx =
+              ((rawIdx % targetImages.length) + targetImages.length) %
+              targetImages.length;
+            const targetDisplayName = getBuildingName(
+              routeData.target_building,
+              lang
+            );
+            return (
+              <div className="mt-4 relative overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+                {/* eslint-disable-next-line @next/next/no-img-element */}
+                <img
+                  src={targetImages[safeIdx]}
+                  alt={t(
+                    `ภาพหน้าอาคาร ${routeData.target_building.name}`,
+                    `Exterior photo of ${targetDisplayName}`
+                  )}
+                  className="w-full h-36 object-cover"
+                />
+                {targetImages.length > 1 && (
+                  <>
+                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-slate-900/75 text-white text-[11px] font-bold tabular-nums">
+                      {safeIdx + 1} / {targetImages.length}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPhotoState({
+                          buildingId: bldgId,
+                          idx:
+                            (safeIdx - 1 + targetImages.length) %
+                            targetImages.length,
+                        })
+                      }
+                      aria-label={t("รูปก่อนหน้า", "Previous photo")}
+                      className="w-8 h-8 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow absolute left-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
+                    >
+                      <ChevronLeft className="w-4 h-4" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPhotoState({
+                          buildingId: bldgId,
+                          idx: (safeIdx + 1) % targetImages.length,
+                        })
+                      }
+                      aria-label={t("รูปถัดไป", "Next photo")}
+                      className="w-8 h-8 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow absolute right-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
+                    >
+                      <ChevronRight className="w-4 h-4" />
+                    </button>
+                  </>
                 )}
-                className="w-full h-36 object-cover"
-              />
-            </div>
-          )}
+              </div>
+            );
+          })()}
 
           {/* 3. Scannable Step-by-Step Vertical Timeline */}
           <div className="border-t border-slate-100 my-4" />
@@ -803,47 +919,38 @@ export default function RoutePanel({
 
           {/* Structured Departments inside Target Building */}
           {targetDepts.length > 0 && (
-            <div className="mt-4 rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2">
-              <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-800">
-                <Building2 className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                <span>
-                  {t(
-                    `แผนกและคลินิกภายในอาคารนี้ (${targetDepts.length})`,
-                    `Departments & Clinics in This Building (${targetDepts.length})`
-                  )}
-                </span>
-              </div>
-              <div className="space-y-1.5">
-                {targetDepts.map((dept) => (
-                  <div
-                    key={`route-dept-${dept.id}`}
-                    className="rounded-lg bg-white border border-slate-100 px-2.5 py-1.5 flex items-start justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <p className="font-medium text-slate-800">
-                        {getDepartmentName(dept, lang)}
-                      </p>
-                      {dept.operating_hours && (
-                        <p className="text-[11px] text-slate-500 mt-0.5 inline-flex items-center gap-1">
-                          <Clock className="w-3 h-3 shrink-0" />
-                          <span>{translateHours(dept.operating_hours, lang)}</span>
-                        </p>
-                      )}
-                    </div>
-                    {dept.floor && (
-                      <span className="shrink-0 whitespace-nowrap px-2 py-0.5 rounded bg-slate-100 text-[11px] font-medium text-slate-700">
-                        {translateFloor(dept.floor, lang)}
-                      </span>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
+            <PublicDepartmentFloorList
+              departments={targetDepts}
+              mode="navigate"
+              highlightQuery={highlightQuery}
+              selectedDepartment={selectedTargetDepartment}
+              selectedDepartmentId={selectedTargetDepartment?.id ?? null}
+              highlightFloorKey={selectedFloorKey}
+              autoScrollToSelected={false}
+              onNavigateToDepartment={
+                onSelectTargetDepartment
+                  ? (dept) => {
+                      onSelectTargetDepartment(dept);
+                      if (!isNavigating && routeData && onStartNavigation) {
+                        onStartNavigation();
+                      } else {
+                        window.requestAnimationFrame(() => {
+                          routeTopRef.current?.scrollIntoView({
+                            behavior: "smooth",
+                            block: "start",
+                          });
+                        });
+                      }
+                    }
+                  : undefined
+              }
+              className="mt-4"
+            />
           )}
 
           {/* Indoor Guide Highlight Box */}
           {routeData.target_building.indoor_guide && (
-            <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-3.5 flex items-start gap-3">
+            <div className="mt-4 rounded-xl bg-teal-50/80 border border-teal-200 p-3.5 flex items-start gap-3">
               <div className="w-9 h-9 rounded-lg bg-[#0F766E] text-white flex items-center justify-center shrink-0">
                 <Building2 className="w-4 h-4" />
               </div>

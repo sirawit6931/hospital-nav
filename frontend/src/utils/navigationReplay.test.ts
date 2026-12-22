@@ -122,7 +122,7 @@ function buildMockRoute(
   return {
     path,
     total_distance_m: totalDistM,
-    estimated_walk_min: Math.max(1, Math.ceil(totalDistM / 80)),
+    estimated_walk_min: Math.max(1, Math.ceil(totalDistM / 65)),
     start_node: makeNode(1, "Start", path[0]),
     target_building: makeNode(99, "Target Building", path[path.length - 1]),
     route_nodes: routeNodes,

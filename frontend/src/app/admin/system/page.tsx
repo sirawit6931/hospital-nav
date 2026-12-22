@@ -22,6 +22,9 @@ import { useAdminToast } from "@/components/providers/AdminToastProvider";
 
 type SystemTab = "backup" | "security";
 
+// Allow enough headroom above the backend 60s WriteTimeout for large JSON restores
+const RESTORE_BACKUP_TIMEOUT_MS = 90_000;
+
 const REQUIRED_BACKUP_ARRAY_KEYS = [
   "map_nodes",
   "map_edges",
@@ -306,7 +309,8 @@ export default function AdminSystemPage() {
     try {
       const res = await api.post<RestoreBackupResponse>(
         "/api/admin/backup/restore",
-        backupPreview.payload
+        backupPreview.payload,
+        { timeout: RESTORE_BACKUP_TIMEOUT_MS }
       );
       const counts = res.data?.restored_counts;
       const summaryText = counts

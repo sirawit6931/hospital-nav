@@ -267,7 +267,7 @@ func main() {
 			admin.GET("/announcements", handlers.GetAdminAnnouncements)
 			admin.POST("/announcements", handlers.CreateAnnouncement)
 			admin.PUT("/announcements/:id", handlers.UpdateAnnouncement)
-			admin.PATCH("/announcements/:id", handlers.UpdateAnnouncement)
+			admin.PATCH("/announcements/:id", handlers.PatchAnnouncement)
 			admin.DELETE("/announcements/:id", handlers.DeleteAnnouncement)
 			admin.POST("/announcements/upload", handlers.UploadImage)
 

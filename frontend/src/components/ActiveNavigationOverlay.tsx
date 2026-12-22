@@ -3,6 +3,7 @@
 import { memo, useState } from "react";
 import {
   ArrowUp,
+  Building2,
   CheckCircle2,
   ChevronDown,
   ChevronLeft,
@@ -29,7 +30,8 @@ import {
   WifiOff,
   X,
 } from "lucide-react";
-import type { MapNode } from "@/lib/api";
+import type { Department, MapNode } from "@/lib/api";
+import { normalizeFloorInfo } from "@/lib/departmentGrouping";
 import type {
   ActiveNavigationProgress,
   NavDirectionKind,
@@ -39,12 +41,17 @@ import {
   formatDistance,
   formatMinutes,
   getBuildingName,
+  getDepartmentName,
+  translateFloor,
   translatePlaceName,
+  translateText,
 } from "@/lib/hospitalTranslations";
 
 interface ActiveNavigationOverlayProps {
   targetName: string;
   targetBuilding?: Pick<MapNode, "name" | "id"> | null;
+  selectedTargetDepartment?: Department | null;
+  onOpenArrivalGuide?: () => void;
   navProgress: ActiveNavigationProgress;
   nearbyHint?: string | null;
   isGuidedTourMode?: boolean;
@@ -181,6 +188,8 @@ function compactNearbyHint(
 function ActiveNavigationOverlay({
   targetName,
   targetBuilding = null,
+  selectedTargetDepartment = null,
+  onOpenArrivalGuide,
   navProgress,
   nearbyHint = null,
   isGuidedTourMode = false,
@@ -241,6 +250,30 @@ function ActiveNavigationOverlay({
       ? rawTargetName
       : t("อาคารปลายทาง", "Destination");
 
+  const selectedDeptFloorInfo = selectedTargetDepartment
+    ? normalizeFloorInfo(selectedTargetDepartment.floor)
+    : null;
+  const selectedDeptFloorLabel = selectedDeptFloorInfo
+    ? selectedDeptFloorInfo.isUnspecified
+      ? ""
+      : lang === "en"
+      ? selectedDeptFloorInfo.isCustom
+        ? translateFloor(selectedDeptFloorInfo.labelEn, "en") ||
+          translateText(selectedDeptFloorInfo.labelEn, "en")
+        : selectedDeptFloorInfo.labelEn
+      : selectedDeptFloorInfo.labelTh
+    : "";
+  const selectedDeptName = selectedTargetDepartment
+    ? getDepartmentName(selectedTargetDepartment, lang)
+    : "";
+  const floorReminderText = selectedTargetDepartment
+    ? selectedDeptFloorLabel
+      ? `${selectedDeptName} · ${selectedDeptFloorLabel}`
+      : selectedDeptName
+    : null;
+
+  const canOpenArrivalGuide = Boolean(hasArrived && onOpenArrivalGuide);
+
   const showUpcomingTurn =
     !isManualStepMode &&
     !hasArrived &&
@@ -298,7 +331,6 @@ function ActiveNavigationOverlay({
   const stepDisplayCurrent = Math.min(stepDisplayTotal, activeStepIndex + 1);
   const isAtFirstStep = activeStepIndex <= 0;
   const isAtLastStep = activeStepIndex >= stepDisplayTotal - 1;
-  const isVoiceSuppressedBySpeed = isGuidedTourMode && tourSpeed === 3;
 
   const progressPercent =
     totalDistanceM > 0
@@ -336,12 +368,17 @@ function ActiveNavigationOverlay({
             {isTurnBannerCollapsed ? (
               <button
                 type="button"
-                onClick={() => setIsTurnBannerCollapsed(false)}
-                aria-expanded={false}
-                aria-label={t(
-                  "ขยายแถบคำแนะนำเส้นทาง",
-                  "Expand turn instruction banner"
-                )}
+                onClick={() =>
+                  canOpenArrivalGuide
+                    ? onOpenArrivalGuide?.()
+                    : setIsTurnBannerCollapsed(false)
+                }
+                aria-expanded={canOpenArrivalGuide ? undefined : false}
+                aria-label={
+                  canOpenArrivalGuide
+                    ? t("เปิดคู่มือชั้นและแผนกในอาคาร", "Open indoor floor guide")
+                    : t("ขยายแถบคำแนะนำเส้นทาง", "Expand turn instruction banner")
+                }
                 className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 cursor-pointer select-none text-left hover:bg-white/[0.05] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-300"
               >
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -359,28 +396,44 @@ function ActiveNavigationOverlay({
                     {bannerHeadline}
                   </span>
                   <span className="text-sm text-teal-50/95 truncate">
-                    {conciseTurnAction}
+                    {canOpenArrivalGuide
+                      ? displayTargetName
+                      : conciseTurnAction}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  <span className="text-[11px] text-teal-200/85 tabular-nums shrink-0">
-                    {stepDisplayCurrent}/{stepDisplayTotal}
-                  </span>
-                  <ChevronDown className="w-4 h-4 text-teal-100 shrink-0" />
+                  {canOpenArrivalGuide ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-white text-[#0B5C56] px-2.5 py-1 text-[11px] font-bold whitespace-nowrap shadow-xs">
+                      <Building2 className="w-3 h-3 shrink-0" />
+                      <span>{t("ดูคู่มือชั้น", "Floor Guide")}</span>
+                    </span>
+                  ) : (
+                    <>
+                      <span className="text-[11px] text-teal-200/85 tabular-nums shrink-0">
+                        {stepDisplayCurrent}/{stepDisplayTotal}
+                      </span>
+                      <ChevronDown className="w-4 h-4 text-teal-100 shrink-0" />
+                    </>
+                  )}
                 </div>
               </button>
             ) : (
               <>
-                {/* Main body (clickable header to collapse) */}
+                {/* Main body (clickable header to collapse, or reopen Arrival Floor Guide upon arrival) */}
                 <button
                   type="button"
-                  onClick={() => setIsTurnBannerCollapsed(true)}
-                  aria-expanded={true}
-                  aria-label={t(
-                    "ย่อแถบคำแนะนำเส้นทาง",
-                    "Collapse turn instruction banner"
-                  )}
+                  onClick={() =>
+                    canOpenArrivalGuide
+                      ? onOpenArrivalGuide?.()
+                      : setIsTurnBannerCollapsed(true)
+                  }
+                  aria-expanded={canOpenArrivalGuide ? undefined : true}
+                  aria-label={
+                    canOpenArrivalGuide
+                      ? t("เปิดคู่มือชั้นและแผนกในอาคาร", "Open indoor floor guide")
+                      : t("ย่อแถบคำแนะนำเส้นทาง", "Collapse turn instruction banner")
+                  }
                   className="w-full px-3.5 py-2.5 md:px-4 md:py-3 flex items-center gap-3 text-left cursor-pointer select-none hover:bg-white/[0.04] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-300"
                 >
                   <div className="w-10 h-10 md:w-11 md:h-11 rounded-xl bg-white/12 flex items-center justify-center shrink-0">
@@ -400,15 +453,24 @@ function ActiveNavigationOverlay({
                         {bannerHeadline}
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        <span className="shrink-0 text-[11px] font-medium text-teal-50 bg-white/15 px-2 py-0.5 rounded-full tabular-nums">
-                          {t(
-                            `จำลอง · ${stepDisplayCurrent}/${stepDisplayTotal}`,
-                            `Tour · ${stepDisplayCurrent}/${stepDisplayTotal}`
-                          )}
-                        </span>
-                        <span className="w-7 h-7 rounded-lg hover:bg-white/12 text-teal-100 flex items-center justify-center shrink-0 transition-colors">
-                          <ChevronUp className="w-4 h-4" />
-                        </span>
+                        {canOpenArrivalGuide ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-white text-[#0B5C56] px-2.5 py-1 text-[11px] font-bold whitespace-nowrap shadow-xs">
+                            <Building2 className="w-3 h-3 shrink-0" />
+                            <span>{t("ดูคู่มือชั้น", "Floor Guide")}</span>
+                          </span>
+                        ) : (
+                          <>
+                            <span className="shrink-0 text-[11px] font-medium text-teal-50 bg-white/15 px-2 py-0.5 rounded-full tabular-nums">
+                              {t(
+                                `จำลอง · ${stepDisplayCurrent}/${stepDisplayTotal}`,
+                                `Tour · ${stepDisplayCurrent}/${stepDisplayTotal}`
+                              )}
+                            </span>
+                            <span className="w-7 h-7 rounded-lg hover:bg-white/12 text-teal-100 flex items-center justify-center shrink-0 transition-colors">
+                              <ChevronUp className="w-4 h-4" />
+                            </span>
+                          </>
+                        )}
                       </div>
                     </div>
                     <p className="text-[13px] md:text-sm font-medium text-teal-50/95 leading-snug mt-0.5 line-clamp-2">
@@ -416,6 +478,16 @@ function ActiveNavigationOverlay({
                     </p>
                   </div>
                 </button>
+
+                {/* Floor Target Reminder Chip inside Tour HUD */}
+                {floorReminderText && (
+                  <div className="px-3.5 py-1.5 bg-[#094D47] border-t border-white/10 flex items-center gap-1.5 text-xs text-emerald-100">
+                    <Navigation className="w-3 h-3 text-emerald-300 shrink-0" />
+                    <span className="truncate font-medium">
+                      {t("ปลายทาง:", "Target:")} {floorReminderText}
+                    </span>
+                  </div>
+                )}
 
                 {/* Minimal 1-line footer strip (hidden on final step; never repeats landmark already in instruction) */}
                 {showTourFooter && (
@@ -462,12 +534,17 @@ function ActiveNavigationOverlay({
             {isTurnBannerCollapsed ? (
               <button
                 type="button"
-                onClick={() => setIsTurnBannerCollapsed(false)}
-                aria-expanded={false}
-                aria-label={t(
-                  "ขยายแถบคำแนะนำเส้นทาง",
-                  "Expand turn instruction banner"
-                )}
+                onClick={() =>
+                  canOpenArrivalGuide
+                    ? onOpenArrivalGuide?.()
+                    : setIsTurnBannerCollapsed(false)
+                }
+                aria-expanded={canOpenArrivalGuide ? undefined : false}
+                aria-label={
+                  canOpenArrivalGuide
+                    ? t("เปิดคู่มือชั้นและแผนกในอาคาร", "Open indoor floor guide")
+                    : t("ขยายแถบคำแนะนำเส้นทาง", "Expand turn instruction banner")
+                }
                 className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2.5 cursor-pointer select-none text-left hover:bg-white/[0.05] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-300"
               >
                 <div className="flex items-center gap-2.5 min-w-0 flex-1">
@@ -485,29 +562,45 @@ function ActiveNavigationOverlay({
                     {bannerHeadline}
                   </span>
                   <span className="text-sm text-teal-50/95 truncate">
-                    {conciseTurnAction}
+                    {canOpenArrivalGuide
+                      ? displayTargetName
+                      : conciseTurnAction}
                   </span>
                 </div>
 
                 <div className="flex items-center gap-1.5 shrink-0">
-                  {totalStepsCount > 0 && (
-                    <span className="text-[11px] text-teal-200/85 tabular-nums shrink-0">
-                      {stepDisplayCurrent}/{stepDisplayTotal}
+                  {canOpenArrivalGuide ? (
+                    <span className="inline-flex items-center gap-1 rounded-full bg-white text-[#0B5C56] px-2.5 py-1 text-[11px] font-bold whitespace-nowrap shadow-xs">
+                      <Building2 className="w-3 h-3 shrink-0" />
+                      <span>{t("ดูคู่มือชั้น", "Floor Guide")}</span>
                     </span>
+                  ) : (
+                    <>
+                      {totalStepsCount > 0 && (
+                        <span className="text-[11px] text-teal-200/85 tabular-nums shrink-0">
+                          {stepDisplayCurrent}/{stepDisplayTotal}
+                        </span>
+                      )}
+                      <ChevronDown className="w-4 h-4 text-teal-100 shrink-0" />
+                    </>
                   )}
-                  <ChevronDown className="w-4 h-4 text-teal-100 shrink-0" />
                 </div>
               </button>
             ) : (
               <>
                 <button
                   type="button"
-                  onClick={() => setIsTurnBannerCollapsed(true)}
-                  aria-expanded={true}
-                  aria-label={t(
-                    "ย่อแถบคำแนะนำเส้นทาง",
-                    "Collapse turn instruction banner"
-                  )}
+                  onClick={() =>
+                    canOpenArrivalGuide
+                      ? onOpenArrivalGuide?.()
+                      : setIsTurnBannerCollapsed(true)
+                  }
+                  aria-expanded={canOpenArrivalGuide ? undefined : true}
+                  aria-label={
+                    canOpenArrivalGuide
+                      ? t("เปิดคู่มือชั้นและแผนกในอาคาร", "Open indoor floor guide")
+                      : t("ย่อแถบคำแนะนำเส้นทาง", "Collapse turn instruction banner")
+                  }
                   className="w-full px-3.5 py-2.5 md:px-4 md:py-3 flex items-center gap-3 text-left cursor-pointer select-none hover:bg-white/[0.04] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-teal-300"
                 >
                   <div className="w-10 h-10 md:w-11 md:h-11 rounded-xl bg-white/12 flex items-center justify-center shrink-0">
@@ -526,19 +619,28 @@ function ActiveNavigationOverlay({
                         {bannerHeadline}
                       </span>
                       <div className="flex items-center gap-1.5 shrink-0">
-                        {totalStepsCount > 0 && (
-                          <span className="shrink-0 text-[11px] font-medium text-teal-100 bg-white/12 px-2 py-0.5 rounded-full tabular-nums">
-                            {isManualStepMode
-                              ? t(
-                                  `ทีละขั้นตอน · ${stepDisplayCurrent}/${stepDisplayTotal}`,
-                                  `Step · ${stepDisplayCurrent}/${stepDisplayTotal}`
-                                )
-                              : `${stepDisplayCurrent}/${stepDisplayTotal}`}
+                        {canOpenArrivalGuide ? (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-white text-[#0B5C56] px-2.5 py-1 text-[11px] font-bold whitespace-nowrap shadow-xs">
+                            <Building2 className="w-3 h-3 shrink-0" />
+                            <span>{t("ดูคู่มือชั้น", "Floor Guide")}</span>
                           </span>
+                        ) : (
+                          <>
+                            {totalStepsCount > 0 && (
+                              <span className="shrink-0 text-[11px] font-medium text-teal-100 bg-white/12 px-2 py-0.5 rounded-full tabular-nums">
+                                {isManualStepMode
+                                  ? t(
+                                      `ทีละขั้นตอน · ${stepDisplayCurrent}/${stepDisplayTotal}`,
+                                      `Step · ${stepDisplayCurrent}/${stepDisplayTotal}`
+                                    )
+                                  : `${stepDisplayCurrent}/${stepDisplayTotal}`}
+                              </span>
+                            )}
+                            <span className="w-7 h-7 rounded-lg hover:bg-white/10 text-teal-100 flex items-center justify-center shrink-0 transition-colors">
+                              <ChevronUp className="w-4 h-4" />
+                            </span>
+                          </>
                         )}
-                        <span className="w-7 h-7 rounded-lg hover:bg-white/10 text-teal-100 flex items-center justify-center shrink-0 transition-colors">
-                          <ChevronUp className="w-4 h-4" />
-                        </span>
                       </div>
                     </div>
                     <p className="text-[13px] md:text-sm font-medium text-teal-50/95 leading-snug mt-0.5 line-clamp-2">
@@ -546,6 +648,16 @@ function ActiveNavigationOverlay({
                     </p>
                   </div>
                 </button>
+
+                {/* Floor Target Reminder Chip inside Real GPS Navigation HUD */}
+                {floorReminderText && (
+                  <div className="px-3.5 py-1.5 bg-[#094D47] border-t border-white/10 flex items-center gap-1.5 text-xs text-emerald-100">
+                    <Navigation className="w-3 h-3 text-emerald-300 shrink-0" />
+                    <span className="truncate font-medium">
+                      {t("ปลายทาง:", "Target:")} {floorReminderText}
+                    </span>
+                  </div>
+                )}
 
                 {isAutoRerouting ? (
                   <div className="bg-[#084440] px-3.5 py-1.5 text-xs font-medium text-teal-100 flex items-center gap-2 border-t border-white/10">
@@ -756,6 +868,11 @@ function ActiveNavigationOverlay({
                 <p className="text-sm font-semibold text-slate-900 truncate">
                   {displayTargetName}
                 </p>
+                {floorReminderText && (
+                  <p className="text-[11.5px] font-semibold text-[#047857] truncate mt-0.5">
+                    {floorReminderText}
+                  </p>
+                )}
                 <p className="text-xs text-slate-500 tabular-nums mt-0.5 truncate">
                   {hasArrived
                     ? t("จำลองเส้นทางครบแล้ว", "Tour completed")
@@ -892,32 +1009,22 @@ function ActiveNavigationOverlay({
                   type="button"
                   onClick={onToggleVoice}
                   title={
-                    isVoiceSuppressedBySpeed
-                      ? t(
-                          "ปิดเสียงอัตโนมัติที่ความเร็ว 3x",
-                          "Voice auto-muted at 3x speed"
-                        )
-                      : voiceEnabled
+                    voiceEnabled
                       ? t("ปิดเสียงแนะนำ", "Mute voice guidance")
                       : t("เปิดเสียงแนะนำ", "Enable voice guidance")
                   }
                   aria-label={
-                    isVoiceSuppressedBySpeed
-                      ? t(
-                          "ปิดเสียงอัตโนมัติที่ความเร็ว 3x",
-                          "Voice auto-muted at 3x speed"
-                        )
-                      : voiceEnabled
+                    voiceEnabled
                       ? t("ปิดเสียงแนะนำ", "Mute voice guidance")
                       : t("เปิดเสียงแนะนำ", "Enable voice guidance")
                   }
                   className={`w-9 h-9 md:w-8 md:h-8 rounded-lg flex items-center justify-center transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 ${
-                    voiceEnabled && !isVoiceSuppressedBySpeed
+                    voiceEnabled
                       ? "text-slate-700 hover:bg-slate-200/70"
                       : "text-slate-400 hover:bg-slate-200/70"
                   }`}
                 >
-                  {voiceEnabled && !isVoiceSuppressedBySpeed ? (
+                  {voiceEnabled ? (
                     <Volume2 className="w-4 h-4" />
                   ) : (
                     <VolumeX className="w-4 h-4" />
@@ -1040,6 +1147,11 @@ function ActiveNavigationOverlay({
               <p className="text-xs font-medium text-slate-700 truncate mt-1">
                 {displayTargetName}
               </p>
+              {floorReminderText && (
+                <p className="text-[11px] font-semibold text-[#047857] truncate mt-0.5">
+                  {floorReminderText}
+                </p>
+              )}
             </div>
 
             <div className="flex items-center gap-2 shrink-0">

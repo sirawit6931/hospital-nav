@@ -1,6 +1,23 @@
+import type { MapNode } from "./api";
 import { calculateBearing, calculateDistanceMeters } from "./hospital";
 import { translatePlaceName } from "./hospitalTranslations";
-import type { SakonHospital3DDataset } from "./hospital3d";
+import {
+  apply3DOverrides,
+  type Building3DProps,
+  type GeoJSONPolygonFeature,
+  type Map3DOverridesPayload,
+  type SakonHospital3DDataset,
+} from "./hospital3d";
+
+export type LandmarkBuildingInput = Pick<
+  MapNode,
+  "id" | "name" | "name_en" | "is_active"
+>;
+
+export interface LoadNavigationLandmarksOptions {
+  previewVersionId?: number | null;
+  buildings?: LandmarkBuildingInput[];
+}
 
 export interface NavigationLandmark {
   id: string;
@@ -127,72 +144,261 @@ export function describeWallColor(hex: string | null | undefined): WallColorDesc
   return { th: "ชมพู", en: "pink" };
 }
 
-let cachedLandmarksPromise: Promise<NavigationLandmark[]> | null = null;
+function computeFeatureRadiusM(props: Building3DProps): number {
+  const widthM = Number(props.width_m) || 0;
+  const depthM = Number(props.depth_m) || 0;
+  if (widthM > 0 && depthM > 0) {
+    return Math.max(6, Math.sqrt(widthM * depthM) * 0.5);
+  }
+  if (widthM > 0) return Math.max(6, widthM * 0.5);
+  if (depthM > 0) return Math.max(6, depthM * 0.5);
+  return 12;
+}
 
 /**
- * Loads /data/sakon-hospital-3d.json once (cached promise) and converts main buildings
- * (excluding is_wing === true) into NavigationLandmark entries.
+ * Converts a 3D hospital dataset (with optional live Admin 3D overrides and updated
+ * PostgreSQL building names) into NavigationLandmark entries.
+ * Multi-part/multi-floor features sharing the same `group_id` are collapsed into 1 Landmark.
  */
-export function loadNavigationLandmarks(): Promise<NavigationLandmark[]> {
-  if (cachedLandmarksPromise) return cachedLandmarksPromise;
+export function buildNavigationLandmarks(
+  dataset: SakonHospital3DDataset,
+  overrides?: Map3DOverridesPayload | null,
+  buildings?: LandmarkBuildingInput[]
+): NavigationLandmark[] {
+  const effective = overrides ? apply3DOverrides(dataset, overrides) : dataset;
+  const features = effective?.buildings?.features ?? [];
+  const buildingById = new Map<number, LandmarkBuildingInput>();
+  if (buildings) {
+    for (const b of buildings) {
+      if (b && typeof b.id === "number") {
+        buildingById.set(b.id, b);
+      }
+    }
+  }
 
-  cachedLandmarksPromise = fetch("/data/sakon-hospital-3d.json")
+  const list: NavigationLandmark[] = [];
+  const groupedFeatures = new Map<
+    string,
+    GeoJSONPolygonFeature<Building3DProps>[]
+  >();
+  const groupOrder: string[] = [];
+
+  for (const feat of features) {
+    const props = feat?.properties;
+    if (!props) continue;
+
+    if (props.group_id) {
+      const existing = groupedFeatures.get(props.group_id);
+      if (existing) {
+        existing.push(feat);
+      } else {
+        groupedFeatures.set(props.group_id, [feat]);
+        groupOrder.push(props.group_id);
+      }
+      continue;
+    }
+
+    if (props.is_wing) continue;
+
+    const linkedNode =
+      typeof props.linked_node_id === "number"
+        ? buildingById.get(props.linked_node_id) ?? null
+        : null;
+
+    if (props.is_blank && !linkedNode && !(props.short_name || "").trim()) {
+      continue;
+    }
+
+    const nameTh = (
+      linkedNode?.name?.trim() ||
+      props.short_name ||
+      props.name ||
+      ""
+    ).trim();
+    if (!nameTh) continue;
+
+    const lat = Number(props.center_lat);
+    const lng = Number(props.center_lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+    const colorHex = (props.color || "").trim();
+    const colorDesc = describeWallColor(colorHex);
+    const nameEn =
+      linkedNode?.name_en?.trim() || translatePlaceName(nameTh, "en");
+
+    list.push({
+      id: props.id,
+      lat,
+      lng,
+      radiusM: computeFeatureRadiusM(props),
+      nameTh,
+      nameEn,
+      colorTh: colorDesc?.th ?? null,
+      colorEn: colorDesc?.en ?? null,
+      colorHex,
+    });
+  }
+
+  // Collapse each Map3DGroup (multi-floor / multi-block building) into a single Landmark
+  for (const groupId of groupOrder) {
+    const members = groupedFeatures.get(groupId);
+    if (!members || members.length === 0) continue;
+
+    const validMembers = members.filter(
+      (m) =>
+        Number.isFinite(Number(m.properties.center_lat)) &&
+        Number.isFinite(Number(m.properties.center_lng))
+    );
+    if (validMembers.length === 0) continue;
+
+    const linkedNodeId =
+      validMembers.find((m) => typeof m.properties.linked_node_id === "number")
+        ?.properties.linked_node_id ?? null;
+    const linkedNode =
+      typeof linkedNodeId === "number"
+        ? buildingById.get(linkedNodeId) ?? null
+        : null;
+
+    const groupName = (
+      validMembers.find((m) => (m.properties.group_name || "").trim())
+        ?.properties.group_name || ""
+    ).trim();
+    const fallbackMemberName = (
+      validMembers.find(
+        (m) => !m.properties.is_wing && !m.properties.is_blank
+      )?.properties.short_name ||
+      validMembers.find(
+        (m) => !m.properties.is_wing && !m.properties.is_blank
+      )?.properties.name ||
+      validMembers[0].properties.short_name ||
+      validMembers[0].properties.name ||
+      ""
+    ).trim();
+
+    const nameTh = (
+      linkedNode?.name?.trim() ||
+      groupName ||
+      fallbackMemberName
+    ).trim();
+    if (!nameTh) continue;
+
+    let sumLat = 0;
+    let sumLng = 0;
+    for (const m of validMembers) {
+      sumLat += Number(m.properties.center_lat);
+      sumLng += Number(m.properties.center_lng);
+    }
+    const centerLat = sumLat / validMembers.length;
+    const centerLng = sumLng / validMembers.length;
+
+    let radiusM = 6;
+    for (const m of validMembers) {
+      const mLat = Number(m.properties.center_lat);
+      const mLng = Number(m.properties.center_lng);
+      const offsetM = calculateDistanceMeters(centerLat, centerLng, mLat, mLng);
+      radiusM = Math.max(radiusM, offsetM + computeFeatureRadiusM(m.properties));
+    }
+
+    let colorHex = "";
+    let colorDesc: WallColorDescription | null = null;
+    for (const m of validMembers) {
+      const c = (m.properties.color || "").trim();
+      if (!c) continue;
+      const desc = describeWallColor(c);
+      if (desc) {
+        colorHex = c;
+        colorDesc = desc;
+        break;
+      }
+      if (!colorHex) colorHex = c;
+    }
+
+    const nameEn =
+      linkedNode?.name_en?.trim() || translatePlaceName(nameTh, "en");
+
+    list.push({
+      id: `group:${groupId}`,
+      lat: centerLat,
+      lng: centerLng,
+      radiusM,
+      nameTh,
+      nameEn,
+      colorTh: colorDesc?.th ?? null,
+      colorEn: colorDesc?.en ?? null,
+      colorHex,
+    });
+  }
+
+  return list;
+}
+
+let cachedBaseDatasetPromise: Promise<SakonHospital3DDataset | null> | null = null;
+const cachedOverridesPromises = new Map<
+  string,
+  Promise<Map3DOverridesPayload | null>
+>();
+
+function loadBase3DDataset(): Promise<SakonHospital3DDataset | null> {
+  if (cachedBaseDatasetPromise) return cachedBaseDatasetPromise;
+  cachedBaseDatasetPromise = fetch("/data/sakon-hospital-3d.json")
     .then((res) => {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       return res.json() as Promise<SakonHospital3DDataset>;
     })
-    .then((data) => {
-      const features = data?.buildings?.features ?? [];
-      const list: NavigationLandmark[] = [];
-
-      for (const feat of features) {
-        const props = feat?.properties;
-        if (!props || props.is_wing) continue;
-
-        const nameTh = (props.short_name || props.name || "").trim();
-        if (!nameTh) continue;
-
-        const lat = Number(props.center_lat);
-        const lng = Number(props.center_lng);
-        if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
-
-        const widthM = Number(props.width_m) || 0;
-        const depthM = Number(props.depth_m) || 0;
-        const radiusM =
-          widthM > 0 && depthM > 0
-            ? Math.max(6, Math.sqrt(widthM * depthM) * 0.5)
-            : widthM > 0
-            ? Math.max(6, widthM * 0.5)
-            : depthM > 0
-            ? Math.max(6, depthM * 0.5)
-            : 12;
-
-        const colorHex = (props.color || "").trim();
-        const colorDesc = describeWallColor(colorHex);
-
-        list.push({
-          id: props.id,
-          lat,
-          lng,
-          radiusM,
-          nameTh,
-          nameEn: translatePlaceName(nameTh, "en"),
-          colorTh: colorDesc?.th ?? null,
-          colorEn: colorDesc?.en ?? null,
-          colorHex,
-        });
-      }
-
-      return list;
-    })
     .catch((err) => {
-      // Allow retry on transient network failure
-      cachedLandmarksPromise = null;
-      console.warn("Failed to load navigation landmarks:", err);
-      return [];
+      cachedBaseDatasetPromise = null;
+      console.warn("Failed to load navigation landmarks dataset:", err);
+      return null;
+    });
+  return cachedBaseDatasetPromise;
+}
+
+function loadLive3DOverrides(
+  previewVersionId?: number | null
+): Promise<Map3DOverridesPayload | null> {
+  const validVersionId =
+    typeof previewVersionId === "number" &&
+    Number.isInteger(previewVersionId) &&
+    previewVersionId > 0
+      ? previewVersionId
+      : null;
+  const key = validVersionId ? `preview:${validVersionId}` : "live";
+  const existing = cachedOverridesPromises.get(key);
+  if (existing) return existing;
+
+  const url = validVersionId
+    ? `/api/map-3d-overrides?preview_version_id=${validVersionId}`
+    : "/api/map-3d-overrides";
+
+  const req = fetch(url, { cache: "no-store" })
+    .then((res) => {
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json() as Promise<Map3DOverridesPayload>;
+    })
+    .catch(() => {
+      // Fall back gracefully to static 3D JSON and allow later retry
+      cachedOverridesPromises.delete(key);
+      return null;
     });
 
-  return cachedLandmarksPromise;
+  cachedOverridesPromises.set(key, req);
+  return req;
+}
+
+/**
+ * Loads /data/sakon-hospital-3d.json together with live /api/map-3d-overrides
+ * (respecting optional previewVersionId and updated PostgreSQL building names)
+ * and converts main buildings / collapsed 3D groups into NavigationLandmark entries.
+ */
+export async function loadNavigationLandmarks(
+  options?: LoadNavigationLandmarksOptions
+): Promise<NavigationLandmark[]> {
+  const [dataset, overrides] = await Promise.all([
+    loadBase3DDataset(),
+    loadLive3DOverrides(options?.previewVersionId),
+  ]);
+  if (!dataset) return [];
+  return buildNavigationLandmarks(dataset, overrides, options?.buildings);
 }
 
 /**

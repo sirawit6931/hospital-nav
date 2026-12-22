@@ -38,6 +38,7 @@ import type {
   AnalyticsSummaryResponse,
 } from "@/lib/analytics";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
+import { isDaytimePeakHour } from "@/utils/adminHelpers";
 
 const RANGE_OPTIONS: { value: AnalyticsRangeKey; label: string }[] = [
   { value: "today", label: "วันนี้" },
@@ -401,7 +402,7 @@ function PeakHoursChart({ data }: { data: AnalyticsHourlyPoint[] }) {
 
       <div className="flex-1 flex items-end gap-[3px] pt-8 pb-1 border-b border-slate-200">
         {data.map((bucket) => {
-          const isDaytime = bucket.hour >= 6 && bucket.hour <= 18;
+          const isDaytime = isDaytimePeakHour(bucket.hour);
           const pct = bucket.count > 0 ? Math.max(6, Math.round((bucket.count / maxCount) * 100)) : 2;
           const isHovered = hoveredHour === bucket.hour;
           return (

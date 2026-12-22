@@ -1,4 +1,4 @@
-import type { MapNode, RouteResponse } from "@/lib/api";
+import type { Department, MapNode, RouteResponse } from "@/lib/api";
 import type { MapViewMode } from "@/lib/hospital3d";
 
 export const NAV_SESSION_STORAGE_KEY = "hospital-nav:active-session:v1";
@@ -17,6 +17,7 @@ export interface ActiveNavSessionSnapshot {
   savedAtMs: number;
   isNavigating: boolean;
   targetBuilding: MapNode;
+  selectedTargetDepartment?: Department | null;
   routeData: RouteResponse;
   originMode: "gps" | "building";
   originBuildingId: number | null;
@@ -82,6 +83,40 @@ function isValidMapViewMode(v: unknown): v is MapViewMode {
   return v === "3d" || v === "satellite" || v === "street";
 }
 
+function sanitizeStoredDepartment(v: unknown): Department | null {
+  if (!v || typeof v !== "object") return null;
+  const d = v as Record<string, unknown>;
+  if (
+    typeof d.id !== "number" ||
+    !Number.isInteger(d.id) ||
+    d.id <= 0 ||
+    typeof d.name !== "string" ||
+    d.name.trim().length === 0
+  ) {
+    return null;
+  }
+  const nodeId =
+    typeof d.node_id === "number" && Number.isInteger(d.node_id) && d.node_id > 0
+      ? d.node_id
+      : 0;
+  return {
+    id: d.id,
+    node_id: nodeId,
+    category_id:
+      typeof d.category_id === "number" && Number.isInteger(d.category_id)
+        ? d.category_id
+        : null,
+    name: d.name.trim(),
+    name_en: typeof d.name_en === "string" ? d.name_en : undefined,
+    floor: typeof d.floor === "string" ? d.floor : "",
+    operating_hours:
+      typeof d.operating_hours === "string" ? d.operating_hours : "",
+    phone: typeof d.phone === "string" ? d.phone : "",
+    keywords: typeof d.keywords === "string" ? d.keywords : "",
+    created_at: typeof d.created_at === "string" ? d.created_at : undefined,
+  };
+}
+
 export function validateActiveNavSessionSnapshot(
   raw: unknown,
   nowMs = Date.now()
@@ -118,6 +153,10 @@ export function validateActiveNavSessionSnapshot(
     ? ([obj.qrAnchorCoords[0], obj.qrAnchorCoords[1]] as [number, number])
     : null;
 
+  const selectedTargetDepartment = sanitizeStoredDepartment(
+    obj.selectedTargetDepartment
+  );
+
   const prefsRaw =
     obj.preferences && typeof obj.preferences === "object"
       ? (obj.preferences as Record<string, unknown>)
@@ -138,6 +177,7 @@ export function validateActiveNavSessionSnapshot(
     savedAtMs: obj.savedAtMs,
     isNavigating: true,
     targetBuilding: obj.targetBuilding,
+    selectedTargetDepartment,
     routeData: obj.routeData,
     originMode: obj.originMode,
     originBuildingId,

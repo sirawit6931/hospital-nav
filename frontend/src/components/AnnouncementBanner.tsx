@@ -90,20 +90,27 @@ export default function AnnouncementBanner({
   const [seenIds, setSeenIds] = useState<Set<number>>(() =>
     loadIdSet("local", SEEN_STORAGE_KEY)
   );
+  const dismissedIdsRef = useRef<Set<number>>(dismissedIds);
+  const seenIdsRef = useRef<Set<number>>(seenIds);
   const [currentIdx, setCurrentIdx] = useState(0);
   const [imageIdx, setImageIdx] = useState(0);
   const swipeStartXRef = useRef<number | null>(null);
   const didSwipeRef = useRef(false);
 
   useEffect(() => {
-    setDismissedIds(loadIdSet("session", DISMISSED_STORAGE_KEY));
-    setSeenIds(loadIdSet("local", SEEN_STORAGE_KEY));
+    const loadedDismissed = loadIdSet("session", DISMISSED_STORAGE_KEY);
+    const loadedSeen = loadIdSet("local", SEEN_STORAGE_KEY);
+    dismissedIdsRef.current = loadedDismissed;
+    seenIdsRef.current = loadedSeen;
+    setDismissedIds(loadedDismissed);
+    setSeenIds(loadedSeen);
   }, []);
 
   // Allow external triggers (e.g. main menu drawer) to reopen dismissed announcements cleanly
   useEffect(() => {
     if (!reopenSignal || reopenSignal <= 0) return;
     const empty = new Set<number>();
+    dismissedIdsRef.current = empty;
     setDismissedIds(empty);
     saveIdSet("session", DISMISSED_STORAGE_KEY, empty);
     setCurrentIdx(0);
@@ -129,13 +136,12 @@ export default function AnnouncementBanner({
   useEffect(() => {
     setImageIdx(0);
     if (activeId === null) return;
-    setSeenIds((prev) => {
-      if (prev.has(activeId)) return prev;
-      const next = new Set(prev);
-      next.add(activeId);
-      saveIdSet("local", SEEN_STORAGE_KEY, next);
-      return next;
-    });
+    if (seenIdsRef.current.has(activeId)) return;
+    const next = new Set(seenIdsRef.current);
+    next.add(activeId);
+    seenIdsRef.current = next;
+    setSeenIds(next);
+    saveIdSet("local", SEEN_STORAGE_KEY, next);
   }, [activeId]);
 
   if (activeList.length === 0) return null;
@@ -144,6 +150,7 @@ export default function AnnouncementBanner({
 
   const handleReopen = () => {
     const empty = new Set<number>();
+    dismissedIdsRef.current = empty;
     setDismissedIds(empty);
     saveIdSet("session", DISMISSED_STORAGE_KEY, empty);
     // Open directly to the first unread announcement (if any), else index 0
@@ -272,15 +279,14 @@ export default function AnnouncementBanner({
   };
 
   const handleDismiss = () => {
-    setDismissedIds((prev) => {
-      const next = new Set(prev);
-      // Dismiss all currently visible announcements when user taps X so banner closes immediately
-      for (const item of visible) {
-        next.add(item.id);
-      }
-      saveIdSet("session", DISMISSED_STORAGE_KEY, next);
-      return next;
-    });
+    const next = new Set(dismissedIdsRef.current);
+    // Dismiss all currently visible announcements when user taps X so banner closes immediately
+    for (const item of visible) {
+      next.add(item.id);
+    }
+    dismissedIdsRef.current = next;
+    setDismissedIds(next);
+    saveIdSet("session", DISMISSED_STORAGE_KEY, next);
     setCurrentIdx(0);
   };
 

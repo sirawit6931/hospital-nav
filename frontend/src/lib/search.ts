@@ -13,6 +13,7 @@ export interface SearchSuggestion {
   secondaryText: string;
   matchedRoom?: string;
   matchedFloor?: string;
+  matchedDepartment?: Department;
   matchType: "building" | "keyword" | "floor" | "fuzzy";
   score: number;
 }
@@ -23,6 +24,7 @@ export interface RankedBuildingMatch {
   matchedHint?: string;
   matchedRoom?: string;
   matchedFloor?: string;
+  matchedDepartment?: Department;
 }
 
 /**
@@ -207,6 +209,7 @@ export function rankBuildingsByQuery(
     let matchedHint: string | undefined;
     let matchedRoom: string | undefined;
     let matchedFloor: string | undefined;
+    let matchedDepartment: Department | undefined;
 
     // Bilingual aliases (English building name, ER / OPD / Lab / Romyen ...) so users can
     // search in Thai or English regardless of the active UI language
@@ -228,10 +231,12 @@ export function rankBuildingsByQuery(
         matchedHint = deptLabel;
         matchedRoom = dept.name;
         matchedFloor = dept.floor || undefined;
+        matchedDepartment = dept;
       } else if (!matchedRoom && deptNameScore >= 52) {
         matchedHint = deptLabel;
         matchedRoom = dept.name;
         matchedFloor = dept.floor || undefined;
+        matchedDepartment = dept;
       }
 
       const deptKeywords = (dept.keywords || "")
@@ -245,10 +250,12 @@ export function rankBuildingsByQuery(
           matchedHint = deptLabel;
           matchedRoom = dept.name;
           matchedFloor = dept.floor || undefined;
+          matchedDepartment = dept;
         } else if (!matchedRoom && s >= 55) {
           matchedHint = deptLabel;
           matchedRoom = dept.name;
           matchedFloor = dept.floor || undefined;
+          matchedDepartment = dept;
         }
       }
 
@@ -262,6 +269,7 @@ export function rankBuildingsByQuery(
         matchedHint = deptLabel;
         matchedRoom = dept.name;
         matchedFloor = dept.floor || undefined;
+        matchedDepartment = dept;
       }
     }
 
@@ -317,6 +325,7 @@ export function rankBuildingsByQuery(
         matchedHint,
         matchedRoom,
         matchedFloor,
+        matchedDepartment,
       });
     }
   }
@@ -396,6 +405,7 @@ export function buildSearchSuggestions(
       secondaryText,
       matchedRoom: item.matchedRoom,
       matchedFloor: item.matchedFloor,
+      matchedDepartment: item.matchedDepartment,
       matchType,
       score: item.score,
     });

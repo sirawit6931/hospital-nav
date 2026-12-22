@@ -867,7 +867,13 @@ func formatOptionalUint(v *uint) string {
 	return strconv.FormatUint(uint64(*v), 10)
 }
 
-func writeAnalyticsEventsCSV(w io.Writer, events []models.AnalyticsEvent, nodeNames map[uint]string) error {
+const analyticsCSVBatchSize = 500
+
+func streamAnalyticsEventsCSV(
+	w io.Writer,
+	nodeNames map[uint]string,
+	fetchBatches func(onBatch func([]models.AnalyticsEvent) error) error,
+) error {
 	// UTF-8 BOM so Microsoft Excel renders Thai characters cleanly
 	if _, err := w.Write([]byte{0xEF, 0xBB, 0xBF}); err != nil {
 		return err
@@ -892,38 +898,52 @@ func writeAnalyticsEventsCSV(w io.Writer, events []models.AnalyticsEvent, nodeNa
 	}
 
 	loc := bangkokLocation
-	for _, evt := range events {
-		targetName := ""
-		if evt.TargetNodeID != nil && *evt.TargetNodeID > 0 && nodeNames != nil {
-			targetName = nodeNames[*evt.TargetNodeID]
+	err := fetchBatches(func(events []models.AnalyticsEvent) error {
+		for _, evt := range events {
+			targetName := ""
+			if evt.TargetNodeID != nil && *evt.TargetNodeID > 0 && nodeNames != nil {
+				targetName = nodeNames[*evt.TargetNodeID]
+			}
+			originName := ""
+			if evt.OriginNodeID != nil && *evt.OriginNodeID > 0 && nodeNames != nil {
+				originName = nodeNames[*evt.OriginNodeID]
+			}
+			row := []string{
+				evt.CreatedAt.In(loc).Format("2006-01-02 15:04:05"),
+				evt.EventType,
+				sanitizeCSVCell(evt.SessionID),
+				formatOptionalUint(evt.TargetNodeID),
+				sanitizeCSVCell(targetName),
+				formatOptionalUint(evt.OriginNodeID),
+				sanitizeCSVCell(originName),
+				sanitizeCSVCell(evt.SearchQuery),
+				evt.DeviceOS,
+				evt.BrowserContext,
+				evt.MapViewMode,
+			}
+			if err := cw.Write(row); err != nil {
+				return err
+			}
 		}
-		originName := ""
-		if evt.OriginNodeID != nil && *evt.OriginNodeID > 0 && nodeNames != nil {
-			originName = nodeNames[*evt.OriginNodeID]
-		}
-		row := []string{
-			evt.CreatedAt.In(loc).Format("2006-01-02 15:04:05"),
-			evt.EventType,
-			sanitizeCSVCell(evt.SessionID),
-			formatOptionalUint(evt.TargetNodeID),
-			sanitizeCSVCell(targetName),
-			formatOptionalUint(evt.OriginNodeID),
-			sanitizeCSVCell(originName),
-			sanitizeCSVCell(evt.SearchQuery),
-			evt.DeviceOS,
-			evt.BrowserContext,
-			evt.MapViewMode,
-		}
-		if err := cw.Write(row); err != nil {
-			return err
-		}
+		cw.Flush()
+		return cw.Error()
+	})
+	if err != nil {
+		return err
 	}
 
 	cw.Flush()
 	return cw.Error()
 }
 
+func writeAnalyticsEventsCSV(w io.Writer, events []models.AnalyticsEvent, nodeNames map[uint]string) error {
+	return streamAnalyticsEventsCSV(w, nodeNames, func(onBatch func([]models.AnalyticsEvent) error) error {
+		return onBatch(events)
+	})
+}
+
 // ExportAnalyticsCSV handles GET /api/admin/analytics/export?range=today|7d|30d|all (protected).
+// Streams rows in batches via FindInBatches directly into the CSV response to avoid loading all rows into RAM.
 func ExportAnalyticsCSV(c *gin.Context) {
 	if config.DB == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
@@ -935,29 +955,16 @@ func ExportAnalyticsCSV(c *gin.Context) {
 
 	query := config.DB.Model(&models.AnalyticsEvent{}).
 		Select("id, event_type, session_id, target_node_id, origin_node_id, search_query, device_os, browser_context, map_view_mode, created_at").
-		Order("created_at ASC, id ASC")
+		Order("id ASC")
 	if since != nil {
 		query = query.Where("created_at >= ?", since.UTC())
 	}
 
-	var events []models.AnalyticsEvent
-	if err := query.Find(&events).Error; err != nil {
-		log.Printf("[Analytics] Failed to query events for CSV export: %v", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไม่สามารถส่งออกไฟล์ CSV ได้"})
-		return
-	}
-
 	nodeNames, _ := loadLiveNodeNamesAndSystemStatus()
-	neededIDs := make(map[uint]struct{})
-	for _, evt := range events {
-		if evt.TargetNodeID != nil && *evt.TargetNodeID > 0 {
-			neededIDs[*evt.TargetNodeID] = struct{}{}
-		}
-		if evt.OriginNodeID != nil && *evt.OriginNodeID > 0 {
-			neededIDs[*evt.OriginNodeID] = struct{}{}
-		}
+	if nodeNames == nil {
+		nodeNames = make(map[uint]string)
 	}
-	backfillMissingNodeNames(nodeNames, neededIDs)
+	checkedMissingIDs := make(map[uint]struct{})
 
 	filename := fmt.Sprintf("hospital-nav-analytics-%s-%s.csv", rangeKey, now.In(bangkokLocation).Format("20060102"))
 	c.Header("Content-Type", "text/csv; charset=utf-8")
@@ -965,7 +972,40 @@ func ExportAnalyticsCSV(c *gin.Context) {
 	c.Header("X-Content-Type-Options", "nosniff")
 	c.Status(http.StatusOK)
 
-	if err := writeAnalyticsEventsCSV(c.Writer, events, nodeNames); err != nil {
-		log.Printf("[Analytics] Failed while writing CSV stream: %v", err)
+	// Once streaming starts (200 OK + text/csv), log any mid-stream error and return cleanly
+	// without injecting a JSON error body into the CSV payload.
+	streamErr := streamAnalyticsEventsCSV(c.Writer, nodeNames, func(onBatch func([]models.AnalyticsEvent) error) error {
+		var batch []models.AnalyticsEvent
+		return query.FindInBatches(&batch, analyticsCSVBatchSize, func(_ *gorm.DB, _ int) error {
+			neededIDs := make(map[uint]struct{})
+			for _, evt := range batch {
+				if evt.TargetNodeID != nil && *evt.TargetNodeID > 0 {
+					id := *evt.TargetNodeID
+					if _, known := nodeNames[id]; !known {
+						if _, checked := checkedMissingIDs[id]; !checked {
+							neededIDs[id] = struct{}{}
+							checkedMissingIDs[id] = struct{}{}
+						}
+					}
+				}
+				if evt.OriginNodeID != nil && *evt.OriginNodeID > 0 {
+					id := *evt.OriginNodeID
+					if _, known := nodeNames[id]; !known {
+						if _, checked := checkedMissingIDs[id]; !checked {
+							neededIDs[id] = struct{}{}
+							checkedMissingIDs[id] = struct{}{}
+						}
+					}
+				}
+			}
+			if len(neededIDs) > 0 {
+				backfillMissingNodeNames(nodeNames, neededIDs)
+			}
+			return onBatch(batch)
+		}).Error
+	})
+	if streamErr != nil {
+		log.Printf("[Analytics] Failed while streaming CSV export: %v", streamErr)
+		return
 	}
 }

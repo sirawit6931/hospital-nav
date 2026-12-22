@@ -41,6 +41,7 @@ import {
   extractApiError,
   type Category,
   type MapNode,
+  type MapVersion,
   type SurveyTrack,
 } from "@/lib/api";
 import { uploadCompressedImages } from "@/lib/imageUpload";
@@ -88,6 +89,14 @@ type RecordState = "idle" | "recording" | "paused";
 
 const DRAFT_STORAGE_KEY = "hospital_nav_geo_tracker_draft_v1";
 
+interface OfflineDraftResumingTrack {
+  id: number;
+  name: string;
+  basePointCount: number;
+  zone?: string;
+  status?: string;
+}
+
 interface OfflineDraftState {
   trackPoints: [number, number][];
   quickWaypoints: QuickWaypoint[];
@@ -95,6 +104,7 @@ interface OfflineDraftState {
   trackName?: string;
   trackZone?: string;
   trackStatus?: "in_progress" | "completed";
+  resumingTrack?: OfflineDraftResumingTrack | null;
   savedAt: string;
 }
 
@@ -160,10 +170,23 @@ export default function AdminSurveyPage() {
   const [isImportingGpx, setIsImportingGpx] = useState(false);
 
   // Saved server lists
+  const [mapVersions, setMapVersions] = useState<MapVersion[]>([]);
+  const [targetVersionId, setTargetVersionId] = useState<number | null>(null);
+  const [isLoadingVersionNodes, setIsLoadingVersionNodes] = useState(false);
+  const targetVersionIdRef = useRef<number | null>(null);
+  const nodesLoadSeqRef = useRef<number>(0);
   const [categories, setCategories] = useState<Category[]>([]);
   const [pinnedNodes, setPinnedNodes] = useState<MapNode[]>([]);
   const [savedSurveys, setSavedSurveys] = useState<SurveyTrack[]>([]);
   const { showToast: notify } = useAdminToast();
+
+  const targetVersion = useMemo(
+    () =>
+      targetVersionId !== null
+        ? mapVersions.find((v) => v.id === targetVersionId) ?? null
+        : null,
+    [mapVersions, targetVersionId]
+  );
 
   const recordStateRef = useRef<RecordState>("idle");
   const strictFilterRef = useRef<boolean>(true);
@@ -172,20 +195,66 @@ export default function AdminSurveyPage() {
   const hasFreshCompassRef = useRef<number>(0);
   const prevGpsForHeadingRef = useRef<[number, number] | null>(null);
 
+  const loadNodesForVersion = useCallback(async (versionId: number | null) => {
+    const seq = ++nodesLoadSeqRef.current;
+    setIsLoadingVersionNodes(true);
+    try {
+      const nodesRes = await api.get<MapNode[]>("/api/admin/nodes", {
+        params: versionId ? { version_id: versionId } : undefined,
+      });
+      if (seq !== nodesLoadSeqRef.current) return;
+      setPinnedNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
+    } catch {
+      // Keep current list on transient load error
+    } finally {
+      if (seq === nodesLoadSeqRef.current) {
+        setIsLoadingVersionNodes(false);
+      }
+    }
+  }, []);
+
+  const handleSelectTargetVersion = useCallback(
+    (nextVersionId: number) => {
+      if (nextVersionId === targetVersionIdRef.current) return;
+      targetVersionIdRef.current = nextVersionId;
+      setTargetVersionId(nextVersionId);
+      void loadNodesForVersion(nextVersionId);
+    },
+    [loadNodesForVersion]
+  );
+
   const loadFieldData = useCallback(async () => {
     try {
-      const [nodesRes, surveysRes, catsRes] = await Promise.all([
-        api.get<MapNode[]>("/api/admin/nodes"),
+      const [versionsRes, surveysRes, catsRes] = await Promise.all([
+        api.get<MapVersion[]>("/api/admin/map-versions"),
         api.get<SurveyTrack[]>("/api/admin/surveys"),
         api.get<Category[]>("/api/admin/categories"),
       ]);
-      setPinnedNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
+      const versions = Array.isArray(versionsRes.data) ? versionsRes.data : [];
+      setMapVersions(versions);
       setSavedSurveys(Array.isArray(surveysRes.data) ? surveysRes.data : []);
       setCategories(Array.isArray(catsRes.data) ? catsRes.data : []);
+
+      let resolvedVersionId = targetVersionIdRef.current;
+      if (
+        resolvedVersionId === null ||
+        !versions.some((v) => v.id === resolvedVersionId)
+      ) {
+        const drafts = versions
+          .filter((v) => !v.is_live)
+          .sort((a, b) => b.id - a.id);
+        const preferred =
+          drafts[0] ?? versions.find((v) => v.is_live) ?? versions[0] ?? null;
+        resolvedVersionId = preferred ? preferred.id : null;
+        targetVersionIdRef.current = resolvedVersionId;
+        setTargetVersionId(resolvedVersionId);
+      }
+
+      await loadNodesForVersion(resolvedVersionId);
     } catch {
       // Silent on init
     }
-  }, []);
+  }, [loadNodesForVersion]);
 
   // Load field data & inspect any saved offline draft (prompt user via top banner to restore or discard)
   useEffect(() => {
@@ -219,6 +288,15 @@ export default function AdminSurveyPage() {
           trackName,
           trackZone,
           trackStatus,
+          resumingTrack: resumingTrack
+            ? {
+                id: resumingTrack.id,
+                name: resumingTrack.name,
+                basePointCount: resumedBaseCountRef.current,
+                zone: resumingTrack.zone,
+                status: resumingTrack.status,
+              }
+            : null,
           savedAt: new Date().toISOString(),
         };
         window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify(draft));
@@ -237,6 +315,7 @@ export default function AdminSurveyPage() {
     trackName,
     trackZone,
     trackStatus,
+    resumingTrack,
   ]);
 
   const handleRestorePendingDraft = useCallback(() => {
@@ -260,16 +339,55 @@ export default function AdminSurveyPage() {
     ) {
       setTrackStatus(pendingDraft.trackStatus);
     }
+    const savedResume = pendingDraft.resumingTrack;
+    if (
+      savedResume &&
+      typeof savedResume.id === "number" &&
+      Number.isFinite(savedResume.id) &&
+      savedResume.id > 0
+    ) {
+      const rawBase =
+        typeof savedResume.basePointCount === "number" &&
+        Number.isFinite(savedResume.basePointCount)
+          ? Math.floor(savedResume.basePointCount)
+          : 0;
+      const safeBase = Math.max(
+        0,
+        Math.min(pendingDraft.trackPoints.length, rawBase)
+      );
+      const existing = savedSurveys.find((s) => s.id === savedResume.id);
+      setResumingTrack(
+        existing ?? {
+          id: savedResume.id,
+          name:
+            savedResume.name ||
+            pendingDraft.trackName ||
+            `รอยเดิน #${savedResume.id}`,
+          zone: savedResume.zone ?? pendingDraft.trackZone ?? "",
+          status:
+            savedResume.status ?? pendingDraft.trackStatus ?? "in_progress",
+          points_json: pendingDraft.trackPoints.slice(0, safeBase),
+        }
+      );
+      resumedBaseCountRef.current = safeBase;
+    } else {
+      setResumingTrack(null);
+      resumedBaseCountRef.current = 0;
+    }
     setRecordState("paused");
     setPendingDraft(null);
     notify(
       "success",
-      `กู้คืนรอยเดินที่เก็บค้างไว้ (${pendingDraft.trackPoints.length} พิกัด) เรียบร้อยแล้ว`
+      savedResume?.name
+        ? `กู้คืนรอยเดินที่อัดต่อจาก "${savedResume.name}" (${pendingDraft.trackPoints.length} พิกัด) เรียบร้อยแล้ว`
+        : `กู้คืนรอยเดินที่เก็บค้างไว้ (${pendingDraft.trackPoints.length} พิกัด) เรียบร้อยแล้ว`
     );
-  }, [pendingDraft, notify]);
+  }, [pendingDraft, savedSurveys, notify]);
 
   const handleDiscardPendingDraft = useCallback(() => {
     setPendingDraft(null);
+    setResumingTrack(null);
+    resumedBaseCountRef.current = 0;
     try {
       window.localStorage.removeItem(DRAFT_STORAGE_KEY);
     } catch {
@@ -897,20 +1015,62 @@ export default function AdminSurveyPage() {
         ? `${shortFloorNames[0]} - ${shortFloorNames[shortFloorNames.length - 1]}`
         : shortFloorNames[0] || "";
 
+    let allowLiveEdit = false;
+    const isLiveTarget = targetVersion ? targetVersion.is_live : true;
+    if (!pinIsBuilding && isLiveTarget) {
+      const ok = await confirm({
+        variant: "warning",
+        title: "ยืนยันการบันทึกจุดทางแยกลงแผนที่จริง (LIVE)",
+        description: `ขณะนี้เลือกเวอร์ชัน "${targetVersion?.name || "LIVE"}" ซึ่งเป็นแผนที่ใช้งานจริง การเพิ่มจุดทางแยกจะมีผลกับแผนที่จริงทันที ต้องการดำเนินการต่อใช่หรือไม่?`,
+        confirmLabel: "ยืนยันบันทึกลง LIVE",
+        cancelLabel: "ยกเลิก",
+      });
+      if (!ok) return;
+      allowLiveEdit = true;
+    }
+
+    const nodePayload = {
+      name: trimmedName,
+      is_building: pinIsBuilding,
+      category_id: pinIsBuilding ? pinCategoryId : null,
+      floor_range: pinIsBuilding ? computedFloorRange : "",
+      keywords: "",
+      indoor_guide: pinIsBuilding ? pinIndoorGuide.trim() : "",
+      image_url: pinIsBuilding ? pinImageUrls[0] || "" : "",
+      image_urls: pinIsBuilding ? pinImageUrls : [],
+      lat: activePinCoords[0],
+      lng: activePinCoords[1],
+    };
+
+    const postNode = (withLiveHeader: boolean) =>
+      api.post<MapNode>("/api/admin/nodes", nodePayload, {
+        params: targetVersionId ? { version_id: targetVersionId } : undefined,
+        headers: withLiveHeader ? { "X-Allow-Live-Edit": "true" } : undefined,
+      });
+
     setIsPinningNode(true);
     try {
-      const res = await api.post<MapNode>("/api/admin/nodes", {
-        name: trimmedName,
-        is_building: pinIsBuilding,
-        category_id: pinIsBuilding ? pinCategoryId : null,
-        floor_range: pinIsBuilding ? computedFloorRange : "",
-        keywords: "",
-        indoor_guide: pinIsBuilding ? pinIndoorGuide.trim() : "",
-        image_url: pinIsBuilding ? pinImageUrls[0] || "" : "",
-        image_urls: pinIsBuilding ? pinImageUrls : [],
-        lat: activePinCoords[0],
-        lng: activePinCoords[1],
-      });
+      let res;
+      try {
+        res = await postNode(allowLiveEdit);
+      } catch (err) {
+        const status = (err as { response?: { status?: number } })?.response
+          ?.status;
+        if (status === 403 && !pinIsBuilding && !allowLiveEdit) {
+          const retryOk = await confirm({
+            variant: "warning",
+            title: "เวอร์ชันเป้าหมายถูกตั้งเป็นใช้งานจริง (LIVE)",
+            description:
+              "เวอร์ชันนี้อาจถูกเผยแพร่เป็น LIVE ระหว่างการใช้งาน ต้องการยืนยันเพิ่มจุดทางแยกลงแผนที่ LIVE โดยตรงใช่หรือไม่?",
+            confirmLabel: "ยืนยันบันทึกลง LIVE",
+            cancelLabel: "ยกเลิก",
+          });
+          if (!retryOk) return;
+          res = await postNode(true);
+        } else {
+          throw err;
+        }
+      }
 
       let savedRoomsCount = 0;
       if (pinIsBuilding && res.data?.id && activeFloors.length > 0) {
@@ -964,23 +1124,57 @@ export default function AdminSurveyPage() {
 
   const handleDeletePinnedNode = async (node: MapNode) => {
     const label = node.name || `จุด #${node.id}`;
-    await confirm({
+    const nodeVersionId = node.version_id ?? targetVersionId;
+    const nodeVersion =
+      nodeVersionId !== null
+        ? mapVersions.find((v) => v.id === nodeVersionId) ?? null
+        : null;
+    const isLiveWaypoint =
+      !node.is_building && (nodeVersion ? nodeVersion.is_live : true);
+
+    const confirmed = await confirm({
       variant: "danger",
-      title: "ยืนยันการลบจุดที่ปักไว้",
-      description: `ต้องการลบ "${label}" ออกจากแผนที่ใช่หรือไม่?`,
-      confirmLabel: "ยืนยันการลบ",
+      title: isLiveWaypoint
+        ? "ยืนยันการลบจุดทางแยกจากแผนที่จริง (LIVE)"
+        : "ยืนยันการลบจุดที่ปักไว้",
+      description: isLiveWaypoint
+        ? `ต้องการลบ "${label}" ออกจากแผนที่ใช้งานจริง "${nodeVersion?.name || "LIVE"}" ใช่หรือไม่? การลบจะมีผลทันที`
+        : `ต้องการลบ "${label}" ออกจากแผนที่ใช่หรือไม่?`,
+      confirmLabel: isLiveWaypoint ? "ยืนยันลบจาก LIVE" : "ยืนยันการลบ",
       cancelLabel: "ยกเลิก",
-      onConfirm: async () => {
-        try {
-          await api.delete(`/api/admin/nodes/${node.id}`);
-          setPinnedNodes((prev) => prev.filter((n) => n.id !== node.id));
-          notify("success", `ลบ "${label}" แล้ว`);
-        } catch (err) {
-          notify("error", extractApiError(err, "ลบจุดไม่สำเร็จ"));
+    });
+    if (!confirmed) return;
+
+    const deleteNode = (withLiveHeader: boolean) =>
+      api.delete(`/api/admin/nodes/${node.id}`, {
+        headers: withLiveHeader ? { "X-Allow-Live-Edit": "true" } : undefined,
+      });
+
+    try {
+      try {
+        await deleteNode(isLiveWaypoint);
+      } catch (err) {
+        const status = (err as { response?: { status?: number } })?.response
+          ?.status;
+        if (status === 403 && !node.is_building && !isLiveWaypoint) {
+          const retryOk = await confirm({
+            variant: "danger",
+            title: "เวอร์ชันนี้เป็นแผนที่ใช้งานจริง (LIVE)",
+            description: `ต้องการยืนยันลบ "${label}" ออกจากแผนที่ LIVE โดยตรงใช่หรือไม่?`,
+            confirmLabel: "ยืนยันลบจาก LIVE",
+            cancelLabel: "ยกเลิก",
+          });
+          if (!retryOk) return;
+          await deleteNode(true);
+        } else {
           throw err;
         }
-      },
-    });
+      }
+      setPinnedNodes((prev) => prev.filter((n) => n.id !== node.id));
+      notify("success", `ลบ "${label}" แล้ว`);
+    } catch (err) {
+      notify("error", extractApiError(err, "ลบจุดไม่สำเร็จ"));
+    }
   };
 
   const handleDeleteSavedTrack = async (id: number) => {
@@ -1093,7 +1287,11 @@ export default function AdminSurveyPage() {
                 พบแบบร่างเส้นทางที่เก็บค้างไว้ ({pendingDraft.trackPoints.length} พิกัด)
               </p>
               <p className="text-[11px] text-amber-700 truncate">
-                {pendingDraft.trackName ? `${pendingDraft.trackName} · ` : ""}
+                {pendingDraft.resumingTrack?.name
+                  ? `อัดต่อจาก "${pendingDraft.resumingTrack.name}" · `
+                  : pendingDraft.trackName
+                    ? `${pendingDraft.trackName} · `
+                    : ""}
                 บันทึกล่าสุด{" "}
                 {(() => {
                   const dt = new Date(pendingDraft.savedAt);
@@ -1626,6 +1824,51 @@ export default function AdminSurveyPage() {
                   </button>
                 )}
               </div>
+
+              {mapVersions.length > 0 && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 px-3 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label
+                      htmlFor="survey-target-version-select"
+                      className="text-[11px] font-bold text-slate-700 inline-flex items-center gap-1.5"
+                    >
+                      <Layers className="w-3.5 h-3.5 text-[#0F766E]" />
+                      <span>เวอร์ชันแผนที่เป้าหมาย</span>
+                    </label>
+                    {isLoadingVersionNodes && (
+                      <span className="inline-flex items-center gap-1 text-[10.5px] text-slate-500">
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                        <span>กำลังโหลดจุด...</span>
+                      </span>
+                    )}
+                  </div>
+                  <select
+                    id="survey-target-version-select"
+                    value={targetVersionId !== null ? String(targetVersionId) : ""}
+                    onChange={(e) => {
+                      const parsed = Number(e.target.value);
+                      if (Number.isFinite(parsed) && parsed > 0) {
+                        handleSelectTargetVersion(parsed);
+                      }
+                    }}
+                    className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-800 focus:outline-none focus:border-[#0F766E]"
+                  >
+                    {mapVersions.map((ver) => (
+                      <option key={ver.id} value={String(ver.id)}>
+                        {ver.is_live ? `[LIVE] ${ver.name}` : `[ฉบับร่าง] ${ver.name}`}
+                      </option>
+                    ))}
+                  </select>
+                  {!pinIsBuilding && targetVersion?.is_live && (
+                    <p className="text-[11px] text-amber-700 flex items-center gap-1">
+                      <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        จุดทางแยกจะถูกบันทึกลงแผนที่ LIVE โดยระบบจะถามยืนยันก่อนส่ง
+                      </span>
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="grid grid-cols-2 gap-2">
                 <button
