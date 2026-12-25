@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   applyFeedbackStatusTransition,
+  computeNextLastSeenFeedbackId,
   countUnicodeChars,
   FEEDBACK_MAX_ADMIN_NOTE_LENGTH,
   FEEDBACK_MAX_MESSAGE_LENGTH,
@@ -10,6 +11,8 @@ import {
   getFeedbackCategoryLabel,
   getFeedbackRateLimitMessage,
   getFeedbackStatusLabel,
+  hasUnseenNewFeedback,
+  parseLastSeenFeedbackId,
   validateAdminNote,
   validateFeedbackForm,
 } from "./feedbackHelpers";
@@ -145,5 +148,25 @@ describe("feedbackHelpers validation & formatting", () => {
     // No-op transition returns equivalent counts
     const same = applyFeedbackStatusTransition(afterResolved, "resolved", "resolved");
     assert.deepEqual(same, afterResolved);
+  });
+
+  it("tracks unseen sidebar feedback dot accurately and clears after admin checks", () => {
+    assert.equal(parseLastSeenFeedbackId(null), 0);
+    assert.equal(parseLastSeenFeedbackId("abc"), 0);
+    assert.equal(parseLastSeenFeedbackId("11"), 11);
+
+    // New feedback #11 exists and admin has never checked -> show dot
+    assert.equal(hasUnseenNewFeedback(11, 5, 0), true);
+
+    // Admin enters /admin/feedback -> mark #11 as seen -> dot disappears
+    const seenAfterCheck = computeNextLastSeenFeedbackId(0, 11);
+    assert.equal(seenAfterCheck, 11);
+    assert.equal(hasUnseenNewFeedback(11, 5, seenAfterCheck), false);
+
+    // A newer feedback #12 arrives later -> dot reappears
+    assert.equal(hasUnseenNewFeedback(12, 6, seenAfterCheck), true);
+
+    // No pending new items -> dot stays off
+    assert.equal(hasUnseenNewFeedback(12, 0, 0), false);
   });
 });

@@ -289,3 +289,42 @@ export function applyFeedbackStatusTransition(
   inc(nextStatus);
   return next;
 }
+
+export const ADMIN_FEEDBACK_LAST_SEEN_ID_KEY =
+  "sakon_admin_feedback_last_seen_id_v1";
+export const ADMIN_FEEDBACK_CHECKED_EVENT = "admin-feedback-checked";
+
+export function parseLastSeenFeedbackId(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : 0;
+}
+
+/**
+ * Returns true when the sidebar `ข้อเสนอแนะ` red dot should be shown:
+ * there is at least one `"new"` feedback item whose ID is newer than the
+ * latest ID the admin has already viewed on `/admin/feedback`.
+ */
+export function hasUnseenNewFeedback(
+  latestNewId: number,
+  newCount: number,
+  lastSeenId: number
+): boolean {
+  if (!Number.isFinite(newCount) || newCount <= 0) return false;
+  if (!Number.isFinite(latestNewId) || latestNewId <= 0) return false;
+  const safeSeen = Number.isFinite(lastSeenId) && lastSeenId > 0 ? lastSeenId : 0;
+  return latestNewId > safeSeen;
+}
+
+export function computeNextLastSeenFeedbackId(
+  currentLastSeenId: number,
+  latestNewId: number
+): number {
+  const safeCurrent =
+    Number.isFinite(currentLastSeenId) && currentLastSeenId > 0
+      ? currentLastSeenId
+      : 0;
+  const safeLatest =
+    Number.isFinite(latestNewId) && latestNewId > 0 ? latestNewId : 0;
+  return Math.max(safeCurrent, safeLatest);
+}

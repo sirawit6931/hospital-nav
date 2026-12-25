@@ -27,6 +27,7 @@ import {
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import {
+  ADMIN_FEEDBACK_CHECKED_EVENT,
   countUnicodeChars,
   FEEDBACK_MAX_ADMIN_NOTE_LENGTH,
   FEEDBACK_STATUSES,
@@ -106,11 +107,22 @@ export default function AdminFeedbackSection({
           limit: effectiveLimit,
           offset: 0,
         });
-        setItems(Array.isArray(res.items) ? res.items : []);
+        const loadedItems = Array.isArray(res.items) ? res.items : [];
+        setItems(loadedItems);
         setTotalFiltered(
           typeof res.total_filtered === "number" ? res.total_filtered : 0
         );
         setSummary(res.summary ?? DEFAULT_SUMMARY);
+
+        const maxNewId = loadedItems.reduce(
+          (max, row) => (row.status === "new" && row.id > max ? row.id : max),
+          0
+        );
+        window.dispatchEvent(
+          new CustomEvent(ADMIN_FEEDBACK_CHECKED_EVENT, {
+            detail: { latestNewId: maxNewId },
+          })
+        );
       } catch (err) {
         setError(
           extractApiError(
