@@ -206,8 +206,10 @@ interface Admin3DMapEditorProps {
   onSelectWalkway?: (walkway: WalkwayLineOverride | null) => void;
   onLiveWalkwayCoordsChange?: (coords: [number, number][]) => void;
   roadStudio?: RoadStudio;
+  isSelectOverride?: boolean;
   isDrawingWalkway?: boolean;
   draftWalkwayPoints?: [number, number][];
+  pausedDraftWalkwayPoints?: [number, number][];
   onWalkwayDrawClick?: (lat: number, lng: number) => void;
   splitTrackId?: number | null;
   onSplitTrackClick?: (trackId: number, lat: number, lng: number) => void;
@@ -570,8 +572,10 @@ export default function Admin3DMapEditor({
   onSelectWalkway,
   onLiveWalkwayCoordsChange,
   roadStudio,
+  isSelectOverride = false,
   isDrawingWalkway = false,
   draftWalkwayPoints = [],
+  pausedDraftWalkwayPoints,
   onWalkwayDrawClick,
   splitTrackId = null,
   onSplitTrackClick,
@@ -689,7 +693,11 @@ export default function Admin3DMapEditor({
   const [mapReady, setMapReady] = useState(false);
   const editingRoad = canEditVisualRoads(workspaceMode, readOnly, routeOnlyMode, mode) &&
     !isDrawingWalkway && !isPlacingBlock3D && !placingArrivalBuilding;
-  const roadRef = useRoadInteractions(mapRef, mapReady, editingRoad ? roadStudio : undefined);
+  const roadRef = useRoadInteractions(
+    mapRef,
+    mapReady,
+    editingRoad ? roadStudio : undefined
+  );
   const [isTilted3D, setIsTilted3D] = useState(true);
   const [orbitMode, setOrbitMode] = useState(false);
   const orbitModeRef = useRef(orbitMode);
@@ -1054,7 +1062,9 @@ export default function Admin3DMapEditor({
             data: dataset.walkways as unknown as GeoJSON.FeatureCollection,
           },
           studioRoad: { type: "geojson", data: EMPTY_FC },
+          studioRoadVertices: { type: "geojson", data: EMPTY_FC },
           studioRoadBendPreview: { type: "geojson", data: EMPTY_FC },
+          studioRoadDeletePreview: { type: "geojson", data: EMPTY_FC },
           roads: {
             type: "geojson",
             data: mergeVisualRoads(dataset.roads) as GeoJSON.FeatureCollection,
@@ -3043,7 +3053,7 @@ export default function Admin3DMapEditor({
       if (modeRef.current === "edit_roads") {
         // Cancel MapLibre's zoom for this gesture without changing its persisted state.
         e.preventDefault();
-        if (roadRef.current?.tool === "draw") {
+        if (roadRef.current?.effectiveTool === "draw") {
           roadRef.current.finish();
         }
         return;
@@ -3212,17 +3222,18 @@ export default function Admin3DMapEditor({
     );
     setPaintSafe("admin-arrival-links", "line-color", focus.arrivalLinkColor);
     setPaintSafe("admin-arrival-links", "line-opacity", focus.arrivalLinkOpacity);
+    const draftPathOpacity = isSelectOverride ? 0.42 : focus.draftPathOpacity;
     setPaintSafe("admin-draft-path-line", "line-color", focus.draftPathColor);
-    setPaintSafe("admin-draft-path-line", "line-opacity", focus.draftPathOpacity);
+    setPaintSafe("admin-draft-path-line", "line-opacity", draftPathOpacity);
     setPaintSafe("admin-draft-path-points", "circle-color", focus.draftPathColor);
-    setPaintSafe("admin-draft-path-points", "circle-opacity", focus.draftPathOpacity);
-    setPaintSafe("admin-draft-path-points", "circle-stroke-opacity", focus.draftPathOpacity);
+    setPaintSafe("admin-draft-path-points", "circle-opacity", draftPathOpacity);
+    setPaintSafe("admin-draft-path-points", "circle-stroke-opacity", draftPathOpacity);
     setPaintSafe("admin-nodes-circle", "circle-color", focus.nodeFillColor);
     setPaintSafe("admin-nodes-circle", "circle-stroke-color", focus.nodeStrokeColor);
     setPaintSafe("admin-nodes-circle", "circle-opacity", focus.nodeOpacity);
     setPaintSafe("admin-nodes-circle", "circle-stroke-opacity", focus.nodeOpacity);
     setPaintSafe("admin-edges-hitbox", "line-width", paint.edgeHitboxWidth);
-  }, [mode, showSatelliteUnderlay, buildingOpacity, routeOnlyMode, mapReady]);
+  }, [mode, isSelectOverride, showSatelliteUnderlay, buildingOpacity, routeOnlyMode, mapReady]);
 
   // Desktop 360° Orbit Mode (Left-click drag when orbitMode is ON, or Middle-click / Shift+Left drag anytime) + Q/E keys
   useEffect(() => {
@@ -3361,13 +3372,15 @@ export default function Admin3DMapEditor({
 
     const isPlacementActive =
       isPlacingBlock3D && (mode === "customize_3d" || mode === "select");
+    const activeRoadTool = roadStudio?.effectiveTool ?? roadStudio?.tool;
     const canvas = map.getCanvas();
     if (
       isPlacementActive ||
       mode === "add_node" ||
       mode === "draw_path" ||
-      roadStudio?.tool === "draw" ||
-      roadStudio?.tool === "add_bend"
+      activeRoadTool === "draw" ||
+      activeRoadTool === "connect" ||
+      activeRoadTool === "place_point"
     ) {
       canvas.style.cursor = "crosshair";
     } else {
@@ -3380,7 +3393,14 @@ export default function Admin3DMapEditor({
         | undefined;
       ghostSrc?.setData(EMPTY_FC);
     }
-  }, [mode, isPlacingBlock3D, ghostBlockTemplate?.tool, mapReady, roadStudio?.tool]);
+  }, [
+    mode,
+    isPlacingBlock3D,
+    ghostBlockTemplate?.tool,
+    mapReady,
+    roadStudio?.tool,
+    roadStudio?.effectiveTool,
+  ]);
 
   // Compute exact 3D transform handle coordinates from the latest block geometry (both rectangle & custom polygon_ring)
   const computeBuildingHandleLayout = useCallback((bldg: Building3DOverride) => {
@@ -5868,22 +5888,45 @@ export default function Admin3DMapEditor({
       | maplibregl.GeoJSONSource
       | undefined;
     if (!src) return;
-    if (!isDrawingWalkway || draftWalkwayPoints.length === 0) {
+    const activePoints = isDrawingWalkway
+      ? draftWalkwayPoints
+      : pausedDraftWalkwayPoints ?? [];
+    const isPausedWalkway = !isDrawingWalkway && activePoints.length > 0;
+    if (map.getLayer("admin-draft-walkway-line")) {
+      map.setPaintProperty(
+        "admin-draft-walkway-line",
+        "line-opacity",
+        isPausedWalkway ? 0.42 : 0.95
+      );
+    }
+    if (map.getLayer("admin-draft-walkway-points")) {
+      map.setPaintProperty(
+        "admin-draft-walkway-points",
+        "circle-opacity",
+        isPausedWalkway ? 0.45 : 1
+      );
+      map.setPaintProperty(
+        "admin-draft-walkway-points",
+        "circle-stroke-opacity",
+        isPausedWalkway ? 0.45 : 1
+      );
+    }
+    if (activePoints.length === 0) {
       src.setData(EMPTY_FC);
       return;
     }
     const features: GeoJSON.Feature[] = [];
-    if (draftWalkwayPoints.length >= 2) {
+    if (activePoints.length >= 2) {
       features.push({
         type: "Feature",
         properties: { kind: "line" },
         geometry: {
           type: "LineString",
-          coordinates: draftWalkwayPoints,
+          coordinates: activePoints,
         },
       });
     }
-    draftWalkwayPoints.forEach((pt, idx) => {
+    activePoints.forEach((pt, idx) => {
       features.push({
         type: "Feature",
         properties: { index: idx + 1 },
@@ -5891,7 +5934,7 @@ export default function Admin3DMapEditor({
       });
     });
     src.setData({ type: "FeatureCollection", features });
-  }, [isDrawingWalkway, draftWalkwayPoints, mapReady]);
+  }, [isDrawingWalkway, draftWalkwayPoints, pausedDraftWalkwayPoints, mapReady]);
 
   useEffect(() => {
     const map = mapRef.current;

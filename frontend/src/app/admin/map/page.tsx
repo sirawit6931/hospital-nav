@@ -6,6 +6,7 @@ import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
+import { CONFIRM_DIALOG_CLASSES } from "@/utils/confirmDialogConfig";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import {
@@ -159,6 +160,15 @@ import {
   shouldAutoDisableRouteOnlyMode,
   type WorkspaceMode,
 } from "@/utils/adminMapHitTest";
+import {
+  computeEffectiveMapMode,
+  resolveSelectOverrideOnEscape,
+  resolveSelectOverrideOnSubToolAction,
+  resolveSelectOverrideScope,
+  shouldPreserveUnderlyingPanelOn3DSelect,
+  toggleSelectOverride,
+  type SelectOverridePanelState,
+} from "@/utils/selectOverride";
 import {
   DEFAULT_RECENT_COLOR_SLOTS,
   RECENT_COLORS_STORAGE_KEY,
@@ -376,6 +386,8 @@ export default function AdminMapPage() {
   }, [setHideAllNodesPersisted]);
 
   const [mode, setMode] = useState<AdminEditorMode>("select");
+  const [selectToggleActive, setSelectToggleActive] = useState(false);
+  const effectiveMapMode = computeEffectiveMapMode(mode, selectToggleActive);
   const [routeOnlyMode, setRouteOnlyMode] = useState(false);
   const routeOnlyModeRef = useRef(routeOnlyMode);
   routeOnlyModeRef.current = routeOnlyMode;
@@ -825,6 +837,7 @@ export default function AdminMapPage() {
     setRoadUndo([]);
     setRoadRedo([]);
     setPathPaused(false);
+    setSelectToggleActive(false);
     setMode(prev => prev === "edit_roads" ? "select" : prev);
     setUndoStack([]);
     setRedoStack([]);
@@ -1122,6 +1135,7 @@ export default function AdminMapPage() {
   // (Switching Edit -> Viewer on a DRAFT safely preserves unsaved 3D work and undo/redo history!)
   useEffect(() => {
     if (!isLiveLocked) return;
+    setSelectToggleActive(false);
     setMode("select");
     setDraftPathPoints([]);
     setIsDrawingWalkway(false);
@@ -1186,6 +1200,7 @@ export default function AdminMapPage() {
       setDraftPathArrivalBuildingId(0);
       setPathPaused(false);
     }
+    setSelectToggleActive(false);
     activeVersionIdRef.current = nextVersionId;
     setActiveVersionId(nextVersionId);
     setLiveWarningDismissed(false);
@@ -1710,7 +1725,13 @@ export default function AdminMapPage() {
       setIsDrawingWalkway(false);
       setDraftWalkwayPoints([]);
       setPanel3DForcedOpen(false);
-      setMode((currMode) => (currMode === "customize_3d" || currMode === "edit_roads" ? "select" : currMode));
+      setMode((currMode) => {
+        if (currMode === "customize_3d" || currMode === "edit_roads") {
+          setSelectToggleActive(false);
+          return "select";
+        }
+        return currMode;
+      });
     }
     routeOnlyModeRef.current = next;
     setRouteOnlyMode(next);
@@ -1740,6 +1761,7 @@ export default function AdminMapPage() {
   ]);
 
   const handleModeChange = (nextMode: AdminEditorMode) => {
+    setSelectToggleActive(false);
     if (nextMode === "edit_roads") {
       openRoads();
       return;
@@ -1801,6 +1823,7 @@ export default function AdminMapPage() {
     (next: WorkspaceMode) => {
       if (next === workspaceMode) return;
       if (next === "viewer") {
+        setSelectToggleActive(false);
         setMode(prev => prev === "edit_roads" ? "select" : prev);
         // Pause transient editing overlays & panels cleanly while preserving ALL unsaved 3D / path work!
         clearAllPlacementTools();
@@ -1834,6 +1857,7 @@ export default function AdminMapPage() {
         | { type: "block3d"; buildingNodeId?: number | null; openPicker?: boolean }
     ) => {
       if (isReadOnly) return;
+      setSelectToggleActive(false);
 
       if (tool.type === "element" && placingElementKind === tool.kind) {
         setPlacingElementKind(null);
@@ -1914,6 +1938,7 @@ export default function AdminMapPage() {
 
   const handleToggleDrawCoveredWalkway = useCallback(() => {
     if (isReadOnly) return;
+    setSelectToggleActive(false);
     setSelectedWalkway(null);
     setDraftWalkwayPoints([]);
     if (isDrawingWalkway) {
@@ -2092,7 +2117,7 @@ export default function AdminMapPage() {
   }, [isUndoingMap, mapUndoStack, activeVersionId, refreshNodesAndEdges, showToast]);
 
   const handleGlobalUndo = useCallback(() => {
-    if (mode === "draw_path" && draftPathPoints.length > 0) {
+    if (effectiveMapMode === "draw_path" && draftPathPoints.length > 0) {
       setDraftPathPoints((prev) => prev.slice(0, -1));
       return;
     }
@@ -2104,7 +2129,7 @@ export default function AdminMapPage() {
       handleUndoMapAction();
     }
   }, [
-    mode,
+    effectiveMapMode,
     draftPathPoints.length,
     undoStack.length,
     handleUndo3D,
@@ -3794,7 +3819,7 @@ export default function AdminMapPage() {
     lng: number,
     options?: { shiftKey?: boolean }
   ) => {
-    if (isReadOnly) return;
+    if (isReadOnly || selectToggleActive) return;
     if (isPlacingDBBuilding) {
       setPlaceBuildingModalCoord({
         lat: Number(lat.toFixed(6)),
@@ -4070,7 +4095,7 @@ export default function AdminMapPage() {
       );
       return;
     }
-    if (mode === "draw_path") {
+    if (effectiveMapMode === "draw_path") {
       if (node.is_building) {
         showToast(
           "error",
@@ -4093,7 +4118,11 @@ export default function AdminMapPage() {
       });
       return;
     }
-    if (mode === "select" || mode === "add_node" || mode === "place_node") {
+    if (
+      effectiveMapMode === "select" ||
+      effectiveMapMode === "add_node" ||
+      effectiveMapMode === "place_node"
+    ) {
       setPlaceNodePopover(null);
       setNodeModal({
         id: node.id,
@@ -4111,7 +4140,7 @@ export default function AdminMapPage() {
       return;
     }
 
-    if (mode === "connect_edge") {
+    if (effectiveMapMode === "connect_edge") {
       if (node.is_building) {
         showToast(
           "error",
@@ -4153,7 +4182,7 @@ export default function AdminMapPage() {
       return;
     }
 
-    if (mode === "delete") {
+    if (effectiveMapMode === "delete") {
       if (node.is_building) {
         showToast(
           "error",
@@ -4178,7 +4207,7 @@ export default function AdminMapPage() {
       );
       return;
     }
-    if (mode === "select" || mode === "toggle_edge") {
+    if (effectiveMapMode === "select" || effectiveMapMode === "toggle_edge") {
       setEdgeModal({
         id: edge.id,
         from_node: edge.from_node,
@@ -4194,7 +4223,7 @@ export default function AdminMapPage() {
       return;
     }
 
-    if (mode === "delete") {
+    if (effectiveMapMode === "delete") {
       requestDeleteTarget({
         type: "edge",
         id: edge.id,
@@ -4611,11 +4640,15 @@ export default function AdminMapPage() {
       setSelectedWalkway(null);
       setEditVertices3D(false);
       setSelectedElementId(newId);
-      setMode("customize_3d");
+      if (!shouldPreserveUnderlyingPanelOn3DSelect(selectToggleActive, mode)) {
+        setMode("customize_3d");
+      } else {
+        setPanel3DForcedOpen(true);
+      }
       setPanel3DCollapsed(false);
       setInspectorTab("properties");
     },
-    [pushUndoSnapshot, commitOverrides3D, selectedGroupId, editingGroupChildId, selectedElementId]
+    [pushUndoSnapshot, commitOverrides3D, selectedGroupId, editingGroupChildId, selectedElementId, selectToggleActive, mode]
   );
 
   // ==================== NON-DESTRUCTIVE 3D BLOCK GROUPING ACTIONS ====================
@@ -5318,6 +5351,64 @@ export default function AdminMapPage() {
     setSelectedSourceNodeId(null);
   }, [commitMultiSelectedIds]);
 
+  const selectOverridePanelState = useMemo<SelectOverridePanelState>(
+    () => ({
+      mode,
+      isPlacingDBBuilding,
+      isDrawingWalkway,
+      clickToPlace3D,
+      clickToMove3D,
+      placingElementKind,
+      placingArrivalBuilding: placingArrivalBuilding !== null,
+    }),
+    [
+      mode,
+      isPlacingDBBuilding,
+      isDrawingWalkway,
+      clickToPlace3D,
+      clickToMove3D,
+      placingElementKind,
+      placingArrivalBuilding,
+    ]
+  );
+
+  const handleClearSelectOverride = useCallback(() => {
+    setSelectToggleActive((prev) =>
+      prev ? resolveSelectOverrideOnSubToolAction() : false
+    );
+    if (mode === "edit_roads") {
+      handleDeselectAll();
+      setInspectorTab("properties");
+    }
+  }, [mode, handleDeselectAll]);
+
+  const handleToggleSelectOverride = useCallback(() => {
+    const { nextSelectToggleActive } = toggleSelectOverride(
+      selectToggleActive,
+      selectOverridePanelState
+    );
+    setSelectToggleActive(nextSelectToggleActive);
+    if (nextSelectToggleActive) {
+      setPlaceNodePopover(null);
+    } else if (mode === "edit_roads") {
+      handleDeselectAll();
+      setInspectorTab("properties");
+    }
+  }, [selectToggleActive, selectOverridePanelState, mode, handleDeselectAll]);
+
+  const handleExitToolPanel = useCallback(() => {
+    setSelectToggleActive(false);
+    setPlacingArrivalBuilding(null);
+    if (isPlacingDBBuilding) {
+      setIsPlacingDBBuilding(false);
+      setPlaceBuildingModalCoord(null);
+    }
+    clearAllPlacementTools();
+    setIsDrawingWalkway(false);
+    setDraftWalkwayPoints([]);
+    handleModeChange("select");
+  }, [isPlacingDBBuilding, clearAllPlacementTools]);
+
   const editingRoads = mode === "edit_roads";
   const canOpenRoads = workspaceMode === "edit" && !isReadOnly && !!dataset3D &&
     !!activeVersionId && activeVersion?.id === activeVersionId && !activeVersion.is_live &&
@@ -5339,16 +5430,25 @@ export default function AdminMapPage() {
     const pending = roadSaveState(lastSavedOverrides3DRef.current, next);
     setHasUnsaved3DState(pending.roadsDirty || pending.otherDirty);
   }
+  const selectOverrideScope = resolveSelectOverrideScope(
+    mode,
+    selectToggleActive,
+    selectOverridePanelState
+  );
+  const isRoadSelectOverride = selectOverrideScope === "roads";
+
   const roadStudio = useRoadStudio(dataset3D?.roads, overrides3D,
     canOpenRoads && editingRoads && !routeOnlyMode && mapViewMode === "3d",
     commitRoads,
     () => handleModeChange("select"),
-    message => showToast("error", message)
+    message => showToast("error", message),
+    isRoadSelectOverride
   );
   const draftRoadCount = roadStudio.points.length;
   useEffect(() => setHasRoadDraft(draftRoadCount > 0), [draftRoadCount]);
   function openRoads(id?: string, showInspector = !!id) {
     if (!canOpenRoads) return;
+    setSelectToggleActive(false);
     routeOnlyModeRef.current = false;
     setRouteOnlyMode(false);
     setPathPaused(draftPathPoints.length > 0);
@@ -5366,12 +5466,12 @@ export default function AdminMapPage() {
     setPanel3DCollapsed(!showInspector);
     if (showInspector) setInspectorTab("properties");
     setMode("edit_roads");
-    roadStudio.open(id ? "select" : "draw", id ?? null);
+    roadStudio.open(id ? "place_point" : "draw", id ?? null);
   }
 
   function stepRoadHistory(direction: "undo" | "redo") {
     if (!roadStudio.active) return;
-    if (roadStudio.points.length || roadStudio.redoPoints.length) {
+    if (!isRoadSelectOverride && (roadStudio.points.length || roadStudio.redoPoints.length)) {
       return direction === "undo" ? roadStudio.back() : roadStudio.redoPoint();
     }
     const snapshot = (direction === "undo" ? roadUndo : roadRedo).at(-1);
@@ -5379,11 +5479,13 @@ export default function AdminMapPage() {
     roadStudio.setVertex(null);
     commitRoads(() => snapshot, direction);
   }
-  const drawingRoad = roadStudio.points.length > 0 || roadStudio.redoPoints.length > 0;
+  const drawingRoad =
+    !isRoadSelectOverride && (roadStudio.points.length > 0 || roadStudio.redoPoints.length > 0);
   const canUndoRoad = drawingRoad ? roadStudio.points.length > 0 : roadUndo.length > 0;
   const canRedoRoad = drawingRoad ? roadStudio.redoPoints.length > 0 : roadRedo.length > 0;
-  const undoStudioAction = editingRoads ? () => stepRoadHistory("undo") : handleGlobalUndo;
-  const redoStudioAction = editingRoads ? () => stepRoadHistory("redo") : handleRedo3D;
+  const activeRoadEditing = editingRoads;
+  const undoStudioAction = activeRoadEditing ? () => stepRoadHistory("undo") : handleGlobalUndo;
+  const redoStudioAction = activeRoadEditing ? () => stepRoadHistory("redo") : handleRedo3D;
 
   // Unified layout-independent keyboard shortcuts using `e.code` + `useRef` (works 100% on BOTH Thai & English keyboards with ZERO stale closures!)
   const shortcutsStateRef = useRef({
@@ -5392,6 +5494,11 @@ export default function AdminMapPage() {
     editConfirmModalOpen,
     isVersionBusy,
     mode,
+    effectiveMapMode,
+    selectToggleActive,
+    selectOverridePanelState,
+    handleToggleSelectOverride,
+    handleClearSelectOverride,
     selected3D,
     selectedElement,
     selectedElementId,
@@ -5455,6 +5562,11 @@ export default function AdminMapPage() {
     editConfirmModalOpen,
     isVersionBusy,
     mode,
+    effectiveMapMode,
+    selectToggleActive,
+    selectOverridePanelState,
+    handleToggleSelectOverride,
+    handleClearSelectOverride,
     selected3D,
     selectedElement,
     selectedElementId,
@@ -5552,7 +5664,7 @@ export default function AdminMapPage() {
       // Ctrl/Cmd + Y or Ctrl/Cmd + Shift + Z -> Redo (Draft only)
       if (hasCtrl && (e.code === "KeyY" || (e.shiftKey && e.code === "KeyZ"))) {
         e.preventDefault();
-        if (!s.isReadOnly && (s.mode === "edit_roads" || s.redoCount > 0)) s.handleRedo3D();
+        if (!s.isReadOnly && (s.effectiveMapMode === "edit_roads" || s.redoCount > 0)) s.handleRedo3D();
         return;
       }
 
@@ -5564,7 +5676,7 @@ export default function AdminMapPage() {
       }
 
       // Road vertex shortcuts are handled in RoadStudio. Never fall through to graph deletion.
-      if (s.mode === "edit_roads" && (hasCtrl || e.code === "Delete" || e.code === "Backspace")) return;
+      if (s.effectiveMapMode === "edit_roads" && (hasCtrl || e.code === "Delete" || e.code === "Backspace")) return;
       // Ctrl/Cmd + G -> Group selected items (works in BOTH Thai & English via e.code === 'KeyG')
       if (hasCtrl && !e.shiftKey && e.code === "KeyG") {
         e.preventDefault();
@@ -5658,6 +5770,22 @@ export default function AdminMapPage() {
           setSplitTrackId(null);
           return;
         }
+        if (s.nodeModal || s.edgeModal) {
+          e.preventDefault();
+          setNodeModal(null);
+          setEdgeModal(null);
+          return;
+        }
+        if (
+          resolveSelectOverrideOnEscape(
+            s.selectToggleActive,
+            s.selectOverridePanelState
+          ).handled
+        ) {
+          e.preventDefault();
+          s.handleClearSelectOverride();
+          return;
+        }
         if (
           s.isDrawingWalkway ||
           s.isPlacingDBBuilding ||
@@ -5742,7 +5870,7 @@ export default function AdminMapPage() {
       // Enter -> Save draft path (1 new point or 2+ points) in draw_path mode
       if (e.code === "Enter" || e.code === "NumpadEnter") {
         if (
-          s.mode === "draw_path" &&
+          s.effectiveMapMode === "draw_path" &&
           !s.placingArrivalBuilding &&
           !s.nodeModal &&
           !s.edgeModal &&
@@ -5759,7 +5887,7 @@ export default function AdminMapPage() {
       // Layout-independent Tool & Workspace shortcuts (work identically in Thai & English!)
       if (e.code === "KeyV") {
         e.preventDefault();
-        s.handleModeChange("select");
+        s.handleToggleSelectOverride();
         return;
       }
       if (e.code === "KeyN") {
@@ -6383,6 +6511,7 @@ export default function AdminMapPage() {
             <Admin3DMapEditor
               mapVersionKey={activeVersionId}
               roadStudio={roadStudio.active ? roadStudio : undefined}
+              isSelectOverride={selectToggleActive}
               readOnly={isReadOnly}
               workspaceMode={workspaceMode}
               hideAllNodes={hideAllNodes}
@@ -6391,7 +6520,7 @@ export default function AdminMapPage() {
                 if (editingRoads && next !== "3d") handleModeChange("select");
                 setMapViewMode(next);
               }}
-              mode={mode}
+              mode={effectiveMapMode}
               routeOnlyMode={routeOnlyMode}
               nodes={nodes}
               edges={edges}
@@ -6417,10 +6546,11 @@ export default function AdminMapPage() {
                 }
               }}
               isPlacingBlock3D={
-                clickToPlace3D || placingElementKind !== null || isPlacingDBBuilding
+                !selectToggleActive &&
+                (clickToPlace3D || placingElementKind !== null || isPlacingDBBuilding)
               }
               linkedBuildingNodeIds={placed3DNodeIds}
-              placingArrivalBuilding={placingArrivalBuilding}
+              placingArrivalBuilding={selectToggleActive ? null : placingArrivalBuilding}
               onCancelPlacementArrival={() => setPlacingArrivalBuilding(null)}
               ghostBlockTemplate={
                 placingElementKind === "tree"
@@ -6523,7 +6653,11 @@ export default function AdminMapPage() {
                 setSelectedElementId(null);
                 setSelectedWalkway(null);
                 setEditVertices3D(false);
-                setMode("customize_3d");
+                if (!shouldPreserveUnderlyingPanelOn3DSelect(selectToggleActive, mode)) {
+                  setMode("customize_3d");
+                } else {
+                  setPanel3DForcedOpen(true);
+                }
                 setPanel3DCollapsed(false);
                 setInspectorTab("properties");
                 handleSelectBuilding3D(b);
@@ -6532,7 +6666,9 @@ export default function AdminMapPage() {
                 setSelectedElementId(null);
                 setSelectedWalkway(null);
                 setEditVertices3D(false);
-                setMode("customize_3d");
+                if (!shouldPreserveUnderlyingPanelOn3DSelect(selectToggleActive, mode)) {
+                  setMode("customize_3d");
+                }
                 setPanel3DCollapsed(false);
                 setPanel3DForcedOpen(true);
                 setInspectorTab("properties");
@@ -6586,7 +6722,11 @@ export default function AdminMapPage() {
                   setEditVertices3D(false);
                   setSelectedGroupId(elGroup.id);
                   setEditingGroupChildId(null);
-                  setMode("customize_3d");
+                  if (!shouldPreserveUnderlyingPanelOn3DSelect(selectToggleActive, mode)) {
+                    setMode("customize_3d");
+                  } else {
+                    setPanel3DForcedOpen(true);
+                  }
                   setPanel3DCollapsed(false);
                   setInspectorTab("properties");
                   return;
@@ -6598,7 +6738,11 @@ export default function AdminMapPage() {
                 setSelected3D(null);
                 setSelectedWalkway(null);
                 setEditVertices3D(false);
-                setMode("customize_3d");
+                if (!shouldPreserveUnderlyingPanelOn3DSelect(selectToggleActive, mode)) {
+                  setMode("customize_3d");
+                } else {
+                  setPanel3DForcedOpen(true);
+                }
                 setSelectedElementId(elId);
                 setPanel3DCollapsed(false);
                 setInspectorTab("properties");
@@ -6628,15 +6772,18 @@ export default function AdminMapPage() {
                 if (!selectedWalkway) return;
                 upsertWalkwayLine({ ...selectedWalkway, coordinates: coords });
               }}
-              isDrawingWalkway={isDrawingWalkway}
+              isDrawingWalkway={!selectToggleActive && isDrawingWalkway}
               draftWalkwayPoints={draftWalkwayPoints}
+              pausedDraftWalkwayPoints={
+                selectToggleActive && isDrawingWalkway ? draftWalkwayPoints : undefined
+              }
               onWalkwayDrawClick={(lat, lng) => {
                 setDraftWalkwayPoints((prev) => [
                   ...prev,
                   [Number(lng.toFixed(6)), Number(lat.toFixed(6))],
                 ]);
               }}
-              splitTrackId={splitTrackId}
+              splitTrackId={selectToggleActive ? null : splitTrackId}
               onSplitTrackClick={handleSplitSurveyTrack}
               onRefresh={loadAllMapData}
               isRefreshing={isLoadingData}
@@ -6647,7 +6794,7 @@ export default function AdminMapPage() {
               hideAllNodes={hideAllNodes}
               mapViewMode={mapViewMode}
               onChangeMapViewMode={setMapViewMode}
-              mode={mode}
+              mode={effectiveMapMode}
               nodes={nodes}
               edges={edges}
               surveys={visibleSurveys}
@@ -6659,7 +6806,7 @@ export default function AdminMapPage() {
               onEdgeClick={handleEdgeClick}
               onSplitEdgeClick={handleSplitEdgeAtPoint}
               onPlaceNodeEmptyClick={handlePlaceNodeEmptyClick}
-              splitTrackId={splitTrackId}
+              splitTrackId={selectToggleActive ? null : splitTrackId}
               onSplitTrackClick={handleSplitSurveyTrack}
               onRefresh={loadAllMapData}
               isRefreshing={isLoadingData}
@@ -6668,7 +6815,7 @@ export default function AdminMapPage() {
         </div>
 
         {/* Single-Point Placement Tool: Empty-Space Node-Type Picker Popover */}
-        {!isReadOnly && mode === "place_node" && placeNodePopover && (() => {
+        {!isReadOnly && effectiveMapMode === "place_node" && placeNodePopover && (() => {
           const rect = mapWorkspaceRef.current?.getBoundingClientRect();
           const maxW = rect?.width ?? 960;
           const maxH = rect?.height ?? 640;
@@ -6779,6 +6926,10 @@ export default function AdminMapPage() {
             onSaveAllPending={() => void handleSaveAllPending()}
             onRevert3D={handleRevert3DToLastSaved}
             mode={mode}
+            selectToggleActive={selectToggleActive}
+            onToggleSelectOverride={handleToggleSelectOverride}
+            onClearSelectOverride={handleClearSelectOverride}
+            onExitToolPanel={handleExitToolPanel}
             routeOnlyMode={routeOnlyMode}
             onToggleRouteOnlyMode={handleToggleRouteOnlyMode}
             isDrawingWalkway={isDrawingWalkway}
@@ -6858,13 +7009,13 @@ export default function AdminMapPage() {
             showSurveys={showSurveys}
             surveyCount={surveys.length}
             onToggleSurveys={() => setShowSurveys((prev) => !prev)}
-            canUndo={editingRoads ? canUndoRoad :
-              (!pausedPath && draftPathPoints.length > 0) ||
+            canUndo={activeRoadEditing ? canUndoRoad :
+              (effectiveMapMode === "draw_path" && !pausedPath && draftPathPoints.length > 0) ||
               undoStack.length > 0 ||
               mapUndoStack.length > 0
             }
             isUndoingMap={isUndoingMap}
-            canRedo={editingRoads ? canRedoRoad : redoStack.length > 0}
+            canRedo={activeRoadEditing ? canRedoRoad : redoStack.length > 0}
             onUndo={undoStudioAction}
             onRedo={redoStudioAction}
             shortcutsHelpOpen={shortcutsHelpOpen}
@@ -6966,7 +7117,8 @@ export default function AdminMapPage() {
             )}
 
             {/* Placement Mode Active Banner */}
-            {(mode === "customize_3d" || mode === "select") &&
+            {!selectToggleActive &&
+              (mode === "customize_3d" || mode === "select") &&
               (clickToPlace3D || placingElementKind) && (
                 <div className="pointer-events-auto self-center bg-sky-600 text-white shadow-lg rounded-xl px-3.5 py-2 flex flex-wrap items-center gap-2.5 text-xs font-bold">
                   <Box className="w-4 h-4 shrink-0" />
@@ -7377,7 +7529,12 @@ export default function AdminMapPage() {
             )}
 
             {/* TAB: PROPERTIES (Selected Building / Element / Building Picker) */}
-            {inspectorTab === "properties" && roadStudio.active && <RoadProperties studio={roadStudio} />}
+            {inspectorTab === "properties" && roadStudio.active && (
+              <RoadProperties
+                studio={roadStudio}
+                onResumeFromSelectOverride={handleClearSelectOverride}
+              />
+            )}
             {inspectorTab === "properties" && !roadStudio.active && (
               <div className="space-y-4">
                 {isReadOnly && (
@@ -10620,20 +10777,16 @@ export default function AdminMapPage() {
       {/* Unified Viewer -> Edit Confirmation Modal (LIVE & DRAFT) */}
       {editConfirmModalOpen && activeVersion && (
         <div
-          className="fixed inset-0 z-[930] bg-slate-900/35 backdrop-blur-[2px] flex items-center justify-center p-4"
+          className={`fixed inset-0 z-[930] ${CONFIRM_DIALOG_CLASSES.backdrop} flex items-center justify-center p-4`}
           onClick={() => {
             if (!isVersionBusy) setEditConfirmModalOpen(false);
           }}
-          role="dialog"
+          role="alertdialog"
           aria-modal="true"
-          aria-label={
-            isLiveLocked
-              ? "ยืนยันการแก้ไขแผนที่ใช้งานจริง (LIVE)"
-              : "ยืนยันการเข้าสู่โหมดแก้ไข"
-          }
+          aria-labelledby="edit-confirm-modal-title"
         >
           <div
-            className="relative w-full max-w-[400px] rounded-2xl bg-[#FAFBFD] p-6 shadow-[0_20px_50px_-12px_rgba(15,23,42,0.18)] border border-slate-200/90"
+            className={`relative ${CONFIRM_DIALOG_CLASSES.panel} max-h-[90vh] overflow-y-auto`}
             onClick={(e) => e.stopPropagation()}
           >
             <button
@@ -10643,31 +10796,38 @@ export default function AdminMapPage() {
                 if (!isVersionBusy) setEditConfirmModalOpen(false);
               }}
               aria-label="ปิดหน้าต่าง"
-              className="absolute top-4 right-4 w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center transition-colors cursor-pointer"
+              className="absolute top-4 right-4 w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
 
             {isLiveLocked ? (
               <div>
-                <div className="w-10 h-10 rounded-xl bg-amber-100/75 border border-amber-200/70 flex items-center justify-center">
-                  <ShieldAlert className="w-5 h-5 text-amber-700" />
+                <div className={`${CONFIRM_DIALOG_CLASSES.headerRow} pr-8`}>
+                  <div
+                    className={`${CONFIRM_DIALOG_CLASSES.iconBox} bg-amber-50 border-amber-200 text-amber-600`}
+                  >
+                    <ShieldAlert className="w-5 h-5" strokeWidth={2} />
+                  </div>
+
+                  <h3
+                    id="edit-confirm-modal-title"
+                    className={CONFIRM_DIALOG_CLASSES.title}
+                  >
+                    แก้ไขแผนที่ใช้งานจริง?
+                  </h3>
                 </div>
 
-                <h3 className="mt-3.5 pr-8 font-heading text-[17px] leading-snug font-semibold tracking-[-0.01em] text-slate-900">
-                  แก้ไขแผนที่ใช้งานจริง?
-                </h3>
-
-                <div className="mt-3 flex items-center gap-2 rounded-xl bg-slate-100/80 border border-slate-200/70 px-3 py-2.5 min-w-0">
-                  <span className="w-2 h-2 rounded-full bg-emerald-600 shrink-0" />
+                <div className="mt-4 flex items-center gap-2 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 min-w-0">
+                  <span className="w-2.5 h-2.5 rounded-full bg-emerald-600 shrink-0" />
                   <span
-                    className="min-w-0 truncate text-[13.5px] leading-normal font-medium text-slate-800"
+                    className="min-w-0 truncate text-[15px] leading-normal font-semibold text-[#15221E]"
                     title={activeVersion.name}
                   >
                     {formatLiveVersionDisplayName(activeVersion.name)}
                   </span>
                   <span className="text-slate-300 shrink-0">•</span>
-                  <span className="shrink-0 text-[12.5px] font-medium text-slate-600">
+                  <span className="shrink-0 text-[13px] font-medium text-[#475569]">
                     กำลังแสดงหน้าผู้ใช้
                   </span>
                 </div>
@@ -10677,7 +10837,7 @@ export default function AdminMapPage() {
                     type="button"
                     disabled={isVersionBusy}
                     onClick={() => void handleQuickCreateDraftFromLive()}
-                    className="w-full h-11 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 disabled:pointer-events-none text-white text-[14px] font-semibold shadow-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    className="w-full min-h-[42px] px-5 py-2.5 rounded-xl bg-[#0D665F] hover:bg-[#0A524C] disabled:opacity-60 disabled:pointer-events-none text-white text-[15px] font-semibold shadow-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
                     {isVersionBusy ? (
                       <Loader2 className="w-4 h-4 animate-spin shrink-0" />
@@ -10685,7 +10845,7 @@ export default function AdminMapPage() {
                       <Copy className="w-4 h-4 shrink-0" />
                     )}
                     <span>สร้างฉบับร่างเพื่อแก้ไข</span>
-                    <span className="bg-white/20 text-[11.5px] font-semibold px-2 py-0.5 rounded-full">
+                    <span className="bg-white/20 text-[12px] font-semibold px-2 py-0.5 rounded-full">
                       แนะนำ
                     </span>
                   </button>
@@ -10699,7 +10859,7 @@ export default function AdminMapPage() {
                       setLiveWarningDismissed(false);
                       setWorkspaceMode("edit");
                     }}
-                    className="w-full h-11 rounded-xl border border-amber-200/90 bg-amber-50/50 hover:bg-amber-50 hover:border-amber-300 disabled:opacity-60 disabled:pointer-events-none text-amber-800 text-[14px] font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                    className="w-full min-h-[42px] px-5 py-2.5 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100/80 disabled:opacity-60 disabled:pointer-events-none text-amber-800 text-[15px] font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
                   >
                     <Unlock className="w-4 h-4 shrink-0" />
                     <span>แก้ไขแมพจริง (LIVE)</span>
@@ -10709,7 +10869,7 @@ export default function AdminMapPage() {
                     type="button"
                     disabled={isVersionBusy}
                     onClick={() => setEditConfirmModalOpen(false)}
-                    className="w-full h-10 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 disabled:opacity-50 disabled:pointer-events-none text-[14px] font-medium transition-colors cursor-pointer"
+                    className={`w-full ${CONFIRM_DIALOG_CLASSES.cancelButton}`}
                   >
                     ยกเลิก
                   </button>
@@ -10717,17 +10877,24 @@ export default function AdminMapPage() {
               </div>
             ) : (
               <div>
-                <div className="w-10 h-10 rounded-xl bg-teal-50 border border-teal-200/70 flex items-center justify-center">
-                  <Pencil className="w-5 h-5 text-[#0F766E]" />
+                <div className={`${CONFIRM_DIALOG_CLASSES.headerRow} pr-8`}>
+                  <div
+                    className={`${CONFIRM_DIALOG_CLASSES.iconBox} bg-[#E6F3EF] border-[#BFE0D7] text-[#0D665F]`}
+                  >
+                    <Pencil className="w-5 h-5" strokeWidth={2} />
+                  </div>
+
+                  <h3
+                    id="edit-confirm-modal-title"
+                    className={CONFIRM_DIALOG_CLASSES.title}
+                  >
+                    เข้าสู่โหมดแก้ไข?
+                  </h3>
                 </div>
 
-                <h3 className="mt-3.5 pr-8 font-heading text-[17px] leading-snug font-semibold tracking-[-0.01em] text-slate-900">
-                  เข้าสู่โหมดแก้ไข?
-                </h3>
-
-                <div className="mt-3 flex items-center gap-2.5 rounded-xl bg-slate-100/80 border border-slate-200/70 px-3 py-2.5 min-w-0">
+                <div className="mt-4 flex items-center gap-2.5 rounded-xl bg-slate-50 border border-slate-200 px-3.5 py-2.5 min-w-0">
                   <span
-                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[12px] font-semibold shrink-0 ${
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[12.5px] font-semibold shrink-0 ${
                       activeVersion.is_live
                         ? "bg-emerald-100/80 text-emerald-900 border border-emerald-200"
                         : "bg-amber-100/80 text-amber-900 border border-amber-200"
@@ -10736,19 +10903,19 @@ export default function AdminMapPage() {
                     {activeVersion.is_live ? "LIVE" : "ฉบับร่าง"}
                   </span>
                   <span
-                    className="min-w-0 truncate text-[13.5px] leading-normal font-medium text-slate-800"
+                    className="min-w-0 truncate text-[15px] leading-normal font-semibold text-[#15221E]"
                     title={activeVersion.name}
                   >
                     {formatLiveVersionDisplayName(activeVersion.name)}
                   </span>
                 </div>
 
-                <div className="mt-6 grid grid-cols-2 gap-2.5">
+                <div className={CONFIRM_DIALOG_CLASSES.footer}>
                   <button
                     type="button"
                     disabled={isVersionBusy}
                     onClick={() => setEditConfirmModalOpen(false)}
-                    className="h-11 rounded-xl border border-slate-200/80 bg-slate-100 hover:bg-slate-200/80 disabled:opacity-50 disabled:pointer-events-none text-slate-700 text-[14px] font-semibold transition-colors cursor-pointer"
+                    className={CONFIRM_DIALOG_CLASSES.cancelButton}
                   >
                     ยกเลิก
                   </button>
@@ -10759,7 +10926,7 @@ export default function AdminMapPage() {
                       setEditConfirmModalOpen(false);
                       setWorkspaceMode("edit");
                     }}
-                    className="h-11 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 disabled:pointer-events-none text-white text-[14px] font-semibold shadow-xs transition-colors cursor-pointer"
+                    className={`${CONFIRM_DIALOG_CLASSES.confirmButtonBase} bg-[#0D665F] hover:bg-[#0A524C]`}
                   >
                     ยืนยันเข้าแก้ไข
                   </button>

@@ -84,6 +84,10 @@ export interface MapEditorToolbarProps {
 
   // Mode & tool states
   mode: AdminEditorMode;
+  selectToggleActive: boolean;
+  onToggleSelectOverride: () => void;
+  onClearSelectOverride: () => void;
+  onExitToolPanel: () => void;
   routeOnlyMode: boolean;
   onToggleRouteOnlyMode: () => void;
   isDrawingWalkway: boolean;
@@ -215,6 +219,10 @@ export default function MapEditorToolbar({
   onSaveAllPending,
   onRevert3D,
   mode,
+  selectToggleActive,
+  onToggleSelectOverride,
+  onClearSelectOverride,
+  onExitToolPanel,
   routeOnlyMode,
   onToggleRouteOnlyMode,
   isDrawingWalkway,
@@ -326,7 +334,16 @@ export default function MapEditorToolbar({
   })();
 
   const handleSelectPrimaryMode = (next: PrimaryEditorMode) => {
+    if (next === "select") {
+      onToggleSelectOverride();
+      return;
+    }
     if (next === "place_building") {
+      if (isPlacingDBBuilding && selectToggleActive) {
+        onClearSelectOverride();
+        return;
+      }
+      onClearSelectOverride();
       onCancelPlacingArrival();
       onTogglePlaceDBBuilding();
       return;
@@ -334,12 +351,8 @@ export default function MapEditorToolbar({
     if (isPlacingDBBuilding) {
       onTogglePlaceDBBuilding();
     }
-    if (next === "select") {
-      onCancelPlacingArrival();
-      onModeChange("select");
-      return;
-    }
     if (next === "routing") {
+      onClearSelectOverride();
       onCancelPlacingArrival();
       if (!ROUTING_SUB_MODES.has(mode) || mode === "toggle_edge") {
         onModeChange("draw_path");
@@ -347,6 +360,11 @@ export default function MapEditorToolbar({
       return;
     }
     if (next === "model_3d") {
+      if (primaryMode === "model_3d" && selectToggleActive) {
+        onClearSelectOverride();
+        return;
+      }
+      onClearSelectOverride();
       onCancelPlacingArrival();
       if (mode === "customize_3d" && !isDrawingWalkway) {
         onToggle3DPanel();
@@ -355,6 +373,30 @@ export default function MapEditorToolbar({
       }
     }
   };
+
+  const selectOverrideNotice = selectToggleActive ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="w-full rounded-lg bg-blue-50 border border-blue-200 px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900"
+    >
+      <span className="inline-flex items-center gap-1.5 font-bold">
+        <MousePointer2 className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+        <span>
+          {editingRoads
+            ? "กำลังใช้โหมดเลือกเส้นถนน — คลิกเส้นถนนเพื่อเลือก/ดัดแนว หรือกด 'เลือก' อีกครั้งเพื่อกลับไปทำต่อ"
+            : "กำลังใช้โหมดเลือก — กดปุ่ม 'เลือก' อีกครั้งเพื่อกลับไปทำต่อ"}
+        </span>
+      </span>
+      <button
+        type="button"
+        onClick={onClearSelectOverride}
+        className="h-6 px-2 rounded-md border border-blue-300 bg-white hover:bg-blue-100 text-blue-700 text-[11px] font-bold cursor-pointer shrink-0 transition-colors"
+      >
+        กลับไปทำต่อ
+      </button>
+    </div>
+  ) : null;
 
   return (
     <div className="flex flex-col gap-1.5 w-full pointer-events-none">
@@ -582,17 +624,22 @@ export default function MapEditorToolbar({
                 aria-label="โหมดการทำงานหลัก"
                 className="flex items-center gap-1 p-0.5 rounded-xl bg-slate-100/90 border border-slate-200/80 shrink-0"
               >
-                {/* Mode 1: เลือก */}
+                {/* Mode 1: เลือก (Non-Destructive Toggle Override) */}
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={primaryMode === "select"}
+                  aria-pressed={selectToggleActive || primaryMode === "select"}
                   onClick={() => handleSelectPrimaryMode("select")}
-                  title="โหมดเลือก: คลิกเลือก/แก้ไขอำนวยความสะดวกได้ทั้งอาคาร 3D จุด และเส้นทาง (V)"
+                  title={
+                    primaryMode !== "select"
+                      ? "เปิดโหมดเลือก (ไม่ปิดแผงอื่น) — กดซ้ำเพื่อหยุดใช้งาน"
+                      : "โหมดเลือก: คลิกเลือก/แก้ไขได้ทั้งอาคาร 3D จุด และเส้นทาง (V)"
+                  }
                   className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
-                    primaryMode === "select"
-                      ? "bg-slate-800 text-white shadow-xs"
-                      : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
+                    selectToggleActive
+                      ? "bg-blue-600 text-white shadow-sm ring-2 ring-blue-500/35 border border-blue-700"
+                      : primaryMode === "select"
+                        ? "bg-slate-800 text-white shadow-xs"
+                        : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
                   }`}
                 >
                   <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
@@ -921,11 +968,13 @@ export default function MapEditorToolbar({
               : placingArrivalBuilding
                 ? "bg-orange-50/95 border-orange-300"
                 : mode === "place_node" ||
-                    (editingRoads && roadStudio.tool === "add_bend")
+                    (editingRoads && roadStudio.tool === "place_point")
                   ? "bg-sky-50/95 border-sky-300"
                   : "bg-white/95 border-blue-200"
           }`}
         >
+          {selectOverrideNotice}
+
           {/* Routing and visual road tabs */}
           <div className="flex flex-wrap items-center gap-2">
             <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100/90 border border-slate-200/80">
@@ -933,6 +982,7 @@ export default function MapEditorToolbar({
                 type="button"
                 aria-pressed={editingWalkingPath}
                 onClick={() => {
+                  onClearSelectOverride();
                   if (!editingWalkingPath) {
                     onCancelPlacingArrival();
                     onModeChange(lastWalkingMode.current);
@@ -952,6 +1002,7 @@ export default function MapEditorToolbar({
                 disabled={!canOpenRoads}
                 aria-pressed={editingRoads}
                 onClick={() => {
+                  onClearSelectOverride();
                   if (!editingRoads) onModeChange("edit_roads");
                 }}
                 title={
@@ -978,7 +1029,7 @@ export default function MapEditorToolbar({
 
             <button
               type="button"
-              onClick={() => handleSelectPrimaryMode("select")}
+              onClick={onExitToolPanel}
               title="กลับไปโหมดเลือก (Esc)"
               className="ml-auto h-7 px-2 rounded-lg border border-slate-200 bg-white/80 hover:bg-slate-100 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
             >
@@ -994,8 +1045,10 @@ export default function MapEditorToolbar({
                   type="button"
                   aria-pressed={roadStudio.tool === "draw"}
                   onClick={() => {
+                    onClearSelectOverride();
                     if (roadStudio.tool !== "draw") roadStudio.open("draw", null);
                   }}
+                  title="คลิกวางจุดเพื่อวาดเส้นถนนต่อเนื่อง หรือชี้ใกล้จุด/แนวถนนเดิมเพื่อต่อเส้น"
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                     roadStudio.tool === "draw"
                       ? "bg-blue-600 text-white shadow-xs"
@@ -1008,43 +1061,48 @@ export default function MapEditorToolbar({
 
                 <button
                   type="button"
-                  aria-pressed={roadStudio.tool === "select"}
+                  aria-pressed={roadStudio.tool === "connect"}
                   onClick={() => {
-                    if (roadStudio.tool !== "select") roadStudio.open("select");
+                    onClearSelectOverride();
+                    if (roadStudio.tool !== "connect") roadStudio.open("connect", null);
                   }}
+                  title="คลิกจุดหรือกลางช่วงถนนที่ 1 แล้วคลิกจุดหรือกลางช่วงถนนที่ 2 เพื่อเชื่อมติดเป็นจุดเชื่อมร่วมอัตโนมัติ"
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    roadStudio.tool === "select"
+                    roadStudio.tool === "connect"
                       ? "bg-blue-600 text-white shadow-xs"
                       : "text-slate-600 hover:text-slate-900 hover:bg-white"
                   }`}
                 >
-                  <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>เลือก/ดัดแนว</span>
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                  <span>เชื่อม 2 จุด</span>
                 </button>
 
                 <button
                   type="button"
-                  aria-pressed={roadStudio.tool === "add_bend"}
+                  aria-pressed={roadStudio.tool === "place_point"}
                   onClick={() => {
-                    if (roadStudio.tool !== "add_bend") roadStudio.open("add_bend");
+                    onClearSelectOverride();
+                    if (roadStudio.tool !== "place_point") roadStudio.open("place_point");
                   }}
-                  title="คลิกลงบนเส้นถนนใดก็ได้เพื่อแทรกจุดหักเลี้ยวทันที (ไม่มีข้อมูลโหนด) แล้วลากดัดแนวได้ทันที"
+                  title="ลากจุดเดิมเพื่อดัดแนว (จุดเชื่อมสีเขียวขยับทุกเส้นที่ติดกันพร้อมกัน) หรือคลิกบนแนวถนนเพื่อแทรกจุดใหม่"
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                    roadStudio.tool === "add_bend"
+                    roadStudio.tool === "place_point"
                       ? "bg-sky-600 text-white shadow-xs"
                       : "text-slate-600 hover:text-sky-700 hover:bg-white"
                   }`}
                 >
                   <MapPinPlus className="w-3.5 h-3.5 shrink-0" />
-                  <span>เพิ่มจุดหักเลี้ยว</span>
+                  <span>วางจุด</span>
                 </button>
 
                 <button
                   type="button"
                   aria-pressed={roadStudio.tool === "remove"}
                   onClick={() => {
+                    onClearSelectOverride();
                     if (roadStudio.tool !== "remove") roadStudio.open("remove");
                   }}
+                  title="ชี้จุดเพื่อลบจุดหักเลี้ยว/จุดเชื่อมร่วม หรือชี้ช่วงเส้นเพื่อลบเฉพาะช่วง (Ctrl+Z ย้อนกลับได้)"
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                     roadStudio.tool === "remove"
                       ? "bg-[#BE123C] text-white shadow-xs"
@@ -1052,7 +1110,7 @@ export default function MapEditorToolbar({
                   }`}
                 >
                   <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                  <span>ลบ/ซ่อนถนน</span>
+                  <span>ลบจุด/เส้น</span>
                 </button>
               </div>
             ) : (
@@ -1060,8 +1118,11 @@ export default function MapEditorToolbar({
                 <button
                   type="button"
                   onClick={() => {
-                    onCancelPlacingArrival();
-                    onModeChange("draw_path");
+                    onClearSelectOverride();
+                    if (mode !== "draw_path" || placingArrivalBuilding) {
+                      onCancelPlacingArrival();
+                      onModeChange("draw_path");
+                    }
                   }}
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                     mode === "draw_path" && !placingArrivalBuilding
@@ -1076,8 +1137,11 @@ export default function MapEditorToolbar({
                 <button
                   type="button"
                   onClick={() => {
-                    onCancelPlacingArrival();
-                    onModeChange("connect_edge");
+                    onClearSelectOverride();
+                    if (mode !== "connect_edge" || placingArrivalBuilding) {
+                      onCancelPlacingArrival();
+                      onModeChange("connect_edge");
+                    }
                   }}
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                     mode === "connect_edge" && !placingArrivalBuilding
@@ -1092,8 +1156,11 @@ export default function MapEditorToolbar({
                 <button
                   type="button"
                   onClick={() => {
-                    onCancelPlacingArrival();
-                    onModeChange("place_node");
+                    onClearSelectOverride();
+                    if (mode !== "place_node" || placingArrivalBuilding) {
+                      onCancelPlacingArrival();
+                      onModeChange("place_node");
+                    }
                   }}
                   title="คลิกจุดเดิมเพื่อแก้ไข, คลิกเส้นทางสีฟ้าเพื่อแทรกจุดและแบ่งเส้น, คลิกพื้นที่ว่างเพื่อวางจุดใหม่"
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
@@ -1109,8 +1176,11 @@ export default function MapEditorToolbar({
                 <button
                   type="button"
                   onClick={() => {
-                    onCancelPlacingArrival();
-                    onModeChange("delete");
+                    onClearSelectOverride();
+                    if (mode !== "delete" || placingArrivalBuilding) {
+                      onCancelPlacingArrival();
+                      onModeChange("delete");
+                    }
                   }}
                   className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
                     mode === "delete"
@@ -1127,23 +1197,31 @@ export default function MapEditorToolbar({
             {/* Clear Step-by-Step Guidance */}
             <div className="flex items-center gap-2 text-xs min-w-0">
               {editingRoads ? (
-                roadStudio.tool === "draw" ? (
-                  <span className="font-medium text-slate-600">
-                    คลิกแผนที่วางจุดหักเลี้ยว ({roadStudio.points.length} จุด) • 2 จุดขึ้นไปบันทึกเป็นเส้นถนน • ดับเบิลคลิกหรือกด Enter เพื่อบันทึก
-                  </span>
-                ) : roadStudio.tool === "select" ? (
-                  <span className="font-semibold text-blue-700">
+                selectToggleActive ? (
+                  <span className="font-medium text-blue-800">
                     {roadStudio.selected
-                      ? "ลากจุดหักเลี้ยวเพื่อดัดแนว • คลิกจุดกลางเพื่อแทรกจุด • กด Delete เพื่อลบจุดที่เลือก"
-                      : "คลิกเลือกเส้นถนนบนแผนที่เพื่อดัดแนว ปรับประเภทถนน หรือความกว้าง"}
+                      ? "ลากจุดหักเลี้ยวหรือจุดเชื่อมสีเขียวเพื่อดัดทุกเส้นพร้อมกัน • คลิกจุดกลางเพื่อแทรกจุด • ปรับประเภท/ความกว้างด้านล่าง"
+                      : "คลิกเส้นถนนเพื่อเลือก หรือลากจุดเชื่อมสีเขียวเพื่อยืดทุกเส้นพร้อมกัน (เส้นทางเดินและโหนดถูกล็อกเป็นสีเทา)"}
                   </span>
-                ) : roadStudio.tool === "add_bend" ? (
+                ) : roadStudio.tool === "draw" ? (
+                  <span className="font-medium text-slate-600">
+                    คลิกแผนที่วางจุด หรือชี้ใกล้จุด/แนวถนนเดิมเพื่อต่อจุดเชื่อมร่วม ({roadStudio.points.length} จุด) • 2 จุดขึ้นไปบันทึกเป็นเส้นถนน • กด Enter เพื่อบันทึก
+                  </span>
+                ) : roadStudio.tool === "connect" ? (
+                  <span className="font-semibold text-blue-700">
+                    {roadStudio.connectSource
+                      ? "เลือกจุดต้นทางแล้ว → คลิกจุดหรือกลางช่วงถนนปลายทางเพื่อสร้างจุดเชื่อมร่วม (Esc ยกเลิก)"
+                      : "คลิกจุดหรือกลางช่วงถนนที่ 1 → คลิกจุดหรือกลางช่วงถนนที่ 2 เพื่อเชื่อมติดเป็นจุดเชื่อมร่วม"}
+                  </span>
+                ) : roadStudio.tool === "place_point" ? (
                   <span className="font-medium text-sky-950/90">
-                    คลิกลงบนเส้นถนนใดก็ได้เพื่อแทรกจุดหักเลี้ยวทันที (ไม่มีข้อมูลโหนด) • ลากจุดที่เพิ่มเพื่อดัดแนวได้ทันที
+                    {roadStudio.selected
+                      ? "ลากจุดเชื่อมสีเขียวเพื่อยืดทุกเส้นพร้อมกัน • คลิกจุดกลางหรือแนวถนนเพื่อแทรกจุด • กด Delete เพื่อลบจุดที่เลือก"
+                      : "ลากจุดเดิมเพื่อดัดแนว (จุดเชื่อมสีเขียวขยับทุกเส้นพร้อมกัน) • คลิกบนแนวเส้นถนนเพื่อแทรกจุดใหม่ทันที"}
                   </span>
                 ) : roadStudio.tool === "remove" ? (
                   <span className="font-semibold text-rose-800">
-                    โหมดลบ: คลิกเส้นถนนเพื่อลบ/ซ่อน หรือคลิกจุดหักเลี้ยวสีแดงของเส้นที่เลือกเพื่อลบจุด (กด Esc เพื่อออก)
+                    โหมดลบ: ชี้จุดเพื่อลบจุด/จุดเชื่อมร่วม หรือชี้ช่วงเส้นเพื่อลบเฉพาะช่วง (Ctrl+Z ย้อนกลับได้ • Esc ออก)
                   </span>
                 ) : null
               ) : placingArrivalBuilding ? (
@@ -1320,130 +1398,150 @@ export default function MapEditorToolbar({
 
       {/* ==================== CONTEXTUAL SUB-BAR: MODE 3 (วางตึก 3D — DB Building) ==================== */}
       {!isViewerMode && !isReadOnly && primaryMode === "place_building" && (
-        <div className="pointer-events-auto self-start max-w-full bg-emerald-50/95 backdrop-blur-md border border-emerald-300 shadow-md rounded-xl px-3 py-2 flex flex-wrap items-center gap-2.5">
-          <span className="text-xs font-bold text-emerald-800 inline-flex items-center gap-1.5">
-            <Plus className="w-3.5 h-3.5 shrink-0" />
-            <span>โหมดวางตึก 3D (ผูกฐานข้อมูลตึก)</span>
-          </span>
-          <span className="w-px h-4 bg-emerald-200" />
-          <span className="text-xs font-medium text-emerald-900">
-            คลิกบนแผนที่เพื่อวางตำแหน่งตึก 3D (กด Esc เพื่อยกเลิก)
-          </span>
-          <button
-            type="button"
-            onClick={() => handleSelectPrimaryMode("select")}
-            className="ml-auto h-7 px-2 rounded-lg border border-emerald-200 bg-white hover:bg-emerald-100/70 text-emerald-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
-          >
-            <X className="w-3 h-3" />
-            <span>ออก (Esc)</span>
-          </button>
+        <div className="pointer-events-auto self-start max-w-full bg-emerald-50/95 backdrop-blur-md border border-emerald-300 shadow-md rounded-xl px-3 py-2 flex flex-col gap-2">
+          {selectOverrideNotice}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-bold text-emerald-800 inline-flex items-center gap-1.5">
+              <Plus className="w-3.5 h-3.5 shrink-0" />
+              <span>โหมดวางตึก 3D (ผูกฐานข้อมูลตึก)</span>
+            </span>
+            <span className="w-px h-4 bg-emerald-200" />
+            <span className="text-xs font-medium text-emerald-900">
+              คลิกบนแผนที่เพื่อวางตำแหน่งตึก 3D (กด Esc เพื่อยกเลิก)
+            </span>
+            <button
+              type="button"
+              onClick={onExitToolPanel}
+              className="ml-auto h-7 px-2 rounded-lg border border-emerald-200 bg-white hover:bg-emerald-100/70 text-emerald-800 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <X className="w-3 h-3" />
+              <span>ออก (Esc)</span>
+            </button>
+          </div>
         </div>
       )}
 
       {/* ==================== CONTEXTUAL SUB-BAR: MODE 4 (โมเดล 3D — Freeform Teal Accent) ==================== */}
       {!isViewerMode && !isReadOnly && primaryMode === "model_3d" && (
-        <div className="pointer-events-auto self-start max-w-full bg-white/95 backdrop-blur-md border border-teal-200 shadow-md rounded-xl px-3 py-1.5 flex flex-wrap items-center gap-2">
-          <span className="text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5">
-            <Box className="w-3.5 h-3.5 shrink-0" />
-            <span>เครื่องมือโมเดล 3D</span>
-          </span>
-
-          <span className="w-px h-4 bg-slate-200" />
-
-          <button
-            type="button"
-            onClick={onActivateFreeformBlock3D}
-            title="วางบล็อก 3D อิสระแบบไม่ผูกฐานข้อมูลตึก (ไม่มีจุดสีเขียว)"
-            className={`h-7 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-              clickToPlace3D
-                ? "bg-[#0F766E] text-white shadow-xs"
-                : "border border-teal-200 bg-teal-50/70 hover:bg-teal-100 text-[#0F766E]"
-            }`}
-          >
-            <Building2 className="w-3.5 h-3.5 shrink-0" />
-            <span>วางบล็อก 3D อิสระ</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onToggleDrawCoveredWalkway}
-            title="วาดหลังคาทางเดิน 3D (โครงสร้างประดับแผนที่ — คีย์ลัด W)"
-            className={`h-7 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-              isDrawingWalkway
-                ? "bg-[#0F766E] text-white shadow-xs ring-2 ring-teal-500/30"
-                : "border border-teal-200 bg-teal-50/70 hover:bg-teal-100 text-[#0F766E]"
-            }`}
-          >
-            <Umbrella className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              {isDrawingWalkway
-                ? "กำลังวาดหลังคาทางเดิน 3D..."
-                : "วาดหลังคาทางเดิน 3D"}
+        <div className="pointer-events-auto self-start max-w-full bg-white/95 backdrop-blur-md border border-teal-200 shadow-md rounded-xl px-3 py-1.5 flex flex-col gap-1.5">
+          {selectOverrideNotice}
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5">
+              <Box className="w-3.5 h-3.5 shrink-0" />
+              <span>เครื่องมือโมเดล 3D</span>
             </span>
-          </button>
 
-          <button
-            type="button"
-            onClick={onToggle3DPanel}
-            className="h-7 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
-            <span>{panel3DCollapsed ? "เปิดแผง 3D Studio" : "พับแผง 3D Studio"}</span>
-          </button>
+            <span className="w-px h-4 bg-slate-200" />
 
-          {multiSelectedCount >= 2 && onGroupSelected && (
             <button
               type="button"
-              onClick={onGroupSelected}
-              title="รวมชิ้นส่วนที่เลือกเป็นกลุ่มเดียว (Ctrl+G)"
-              className="h-7 px-2.5 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              onClick={() => {
+                if (clickToPlace3D && selectToggleActive) {
+                  onClearSelectOverride();
+                  return;
+                }
+                onClearSelectOverride();
+                onActivateFreeformBlock3D();
+              }}
+              title="วางบล็อก 3D อิสระแบบไม่ผูกฐานข้อมูลตึก (ไม่มีจุดสีเขียว)"
+              className={`h-7 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                clickToPlace3D
+                  ? "bg-[#0F766E] text-white shadow-xs"
+                  : "border border-teal-200 bg-teal-50/70 hover:bg-teal-100 text-[#0F766E]"
+              }`}
             >
-              <Group className="w-3.5 h-3.5 shrink-0" />
-              <span>รวมกลุ่ม {multiSelectedCount} ชิ้น (Ctrl+G)</span>
+              <Building2 className="w-3.5 h-3.5 shrink-0" />
+              <span>วางบล็อก 3D อิสระ</span>
             </button>
-          )}
 
-          {selectedGroupId && !editingGroupChild && onUngroupSelected && (
             <button
               type="button"
-              onClick={onUngroupSelected}
-              title="แยกกลุ่มกลับเป็นชิ้นอิสระโดยคงตำแหน่งล่าสุดไว้ (Ctrl+Shift+G)"
-              className="h-7 px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              onClick={() => {
+                if (isDrawingWalkway && selectToggleActive) {
+                  onClearSelectOverride();
+                  return;
+                }
+                onClearSelectOverride();
+                onToggleDrawCoveredWalkway();
+              }}
+              title="วาดหลังคาทางเดิน 3D (โครงสร้างประดับแผนที่ — คีย์ลัด W)"
+              className={`h-7 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                isDrawingWalkway
+                  ? "bg-[#0F766E] text-white shadow-xs ring-2 ring-teal-500/30"
+                  : "border border-teal-200 bg-teal-50/70 hover:bg-teal-100 text-[#0F766E]"
+              }`}
             >
-              <Ungroup className="w-3.5 h-3.5 shrink-0" />
-              <span>แยกกลุ่ม (Ctrl+Shift+G)</span>
-            </button>
-          )}
-
-          {selectedGroupId && editingGroupChild && onReturnToParentGroup && (
-            <button
-              type="button"
-              onClick={onReturnToParentGroup}
-              title="ออกจากโหมดแก้ชิ้นส่วนย่อยเพื่อกลับไปควบคุมทั้งกลุ่ม (Esc)"
-              className="h-7 px-2.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-            >
-              <Group className="w-3.5 h-3.5 shrink-0" />
+              <Umbrella className="w-3.5 h-3.5 shrink-0" />
               <span>
-                กลับไปทั้งกลุ่ม{selectedGroupName ? `: ${selectedGroupName}` : ""} (Esc)
+                {isDrawingWalkway
+                  ? "กำลังวาดหลังคาทางเดิน 3D..."
+                  : "วาดหลังคาทางเดิน 3D"}
               </span>
             </button>
-          )}
 
-          <span className="text-[11px] font-medium text-slate-500 hidden lg:inline">
-            {isDrawingWalkway
-              ? "คลิกวางแนวหลังคา 3D บนแผนที่ (ไม่เกี่ยวกับเส้นนำทางสีฟ้า)"
-              : "คลิกเลือกบล็อก · Shift+คลิก หลายชิ้นเพื่อรวมกลุ่ม (Ctrl+G) · ดับเบิลคลิกกลุ่มเพื่อแก้เฉพาะชั้น"}
-          </span>
+            <button
+              type="button"
+              onClick={onToggle3DPanel}
+              className="h-7 px-2.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 shrink-0" />
+              <span>{panel3DCollapsed ? "เปิดแผง 3D Studio" : "พับแผง 3D Studio"}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => handleSelectPrimaryMode("select")}
-            title="กลับไปโหมดเลือก (Esc)"
-            className="ml-auto h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
-          >
-            <X className="w-3 h-3" />
-            <span>ออก (Esc)</span>
-          </button>
+            {multiSelectedCount >= 2 && onGroupSelected && (
+              <button
+                type="button"
+                onClick={onGroupSelected}
+                title="รวมชิ้นส่วนที่เลือกเป็นกลุ่มเดียว (Ctrl+G)"
+                className="h-7 px-2.5 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer"
+              >
+                <Group className="w-3.5 h-3.5 shrink-0" />
+                <span>รวมกลุ่ม {multiSelectedCount} ชิ้น (Ctrl+G)</span>
+              </button>
+            )}
+
+            {selectedGroupId && !editingGroupChild && onUngroupSelected && (
+              <button
+                type="button"
+                onClick={onUngroupSelected}
+                title="แยกกลุ่มกลับเป็นชิ้นอิสระโดยคงตำแหน่งล่าสุดไว้ (Ctrl+Shift+G)"
+                className="h-7 px-2.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Ungroup className="w-3.5 h-3.5 shrink-0" />
+                <span>แยกกลุ่ม (Ctrl+Shift+G)</span>
+              </button>
+            )}
+
+            {selectedGroupId && editingGroupChild && onReturnToParentGroup && (
+              <button
+                type="button"
+                onClick={onReturnToParentGroup}
+                title="ออกจากโหมดแก้ชิ้นส่วนย่อยเพื่อกลับไปควบคุมทั้งกลุ่ม (Esc)"
+                className="h-7 px-2.5 rounded-lg border border-sky-300 bg-sky-50 hover:bg-sky-100 text-sky-900 text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+              >
+                <Group className="w-3.5 h-3.5 shrink-0" />
+                <span>
+                  กลับไปทั้งกลุ่ม{selectedGroupName ? `: ${selectedGroupName}` : ""} (Esc)
+                </span>
+              </button>
+            )}
+
+            <span className="text-[11px] font-medium text-slate-500 hidden lg:inline">
+              {isDrawingWalkway
+                ? "คลิกวางแนวหลังคา 3D บนแผนที่ (ไม่เกี่ยวกับเส้นนำทางสีฟ้า)"
+                : "คลิกเลือกบล็อก · Shift+คลิก หลายชิ้นเพื่อรวมกลุ่ม (Ctrl+G) · ดับเบิลคลิกกลุ่มเพื่อแก้เฉพาะชั้น"}
+            </span>
+
+            <button
+              type="button"
+              onClick={onExitToolPanel}
+              title="กลับไปโหมดเลือก (Esc)"
+              className="ml-auto h-7 px-2 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+            >
+              <X className="w-3 h-3" />
+              <span>ออก (Esc)</span>
+            </button>
+          </div>
         </div>
       )}
 

@@ -5,8 +5,8 @@ import {
   Check,
   Eye,
   EyeOff,
+  GitBranch,
   MapPinPlus,
-  MousePointer2,
   PenTool,
   Road,
   Save,
@@ -16,19 +16,38 @@ import {
 } from "lucide-react";
 import {
   ROAD_TYPE_DEFAULT_WIDTH,
+  approxRoadDistanceMeters,
   changeRoad,
+  connectRoadsWithJunctions,
+  createDrawnRoadWithJunctions,
+  deleteRoadSegment,
+  deleteRoadVertexOrJunction,
+  findNearestRoadSegment,
   insertRoadBendPoint,
   mergeVisualRoads,
+  moveSharedJunctionInEdits,
   toggleRoad,
   validRoadLine,
   type RoadCollection,
+  type RoadDraftPoint,
   type RoadEdits,
   type RoadOverride,
   type RoadPoint,
+  type RoadSnapTarget,
   type RoadType,
+  type RoadVertexRef,
 } from "@/lib/visualRoads";
 
-export type RoadTool = "draw" | "select" | "add_bend" | "remove" | null;
+export type RoadTool = "draw" | "connect" | "place_point" | "remove" | null;
+export type EffectiveRoadTool = RoadTool | "select";
+
+export interface RoadConnectAnchor {
+  point: RoadPoint;
+  roadId?: string;
+  vertexIndex?: number;
+  kind: "vertex" | "segment";
+  snap: Extract<RoadSnapTarget, { kind: "vertex" | "segment" }>;
+}
 
 export const ROAD_TYPE_LABELS: Record<RoadType, string> = {
   main: "ถนนหลัก",
@@ -41,26 +60,51 @@ const button =
 const field =
   "mt-1 w-full rounded-lg border border-slate-200 bg-white p-2 text-xs";
 
+function makeCustomRoadId(): string {
+  return (
+    "custom-road-" +
+    (crypto.randomUUID?.() ??
+      crypto.getRandomValues(new Uint32Array(4)).join("-"))
+  );
+}
+
 export function useRoadStudio(
   base: RoadCollection | undefined,
   edits: RoadEdits,
   enabled: boolean,
   commit: (update: (prev: RoadEdits) => RoadEdits) => void,
   exit: () => void,
-  warn: (message: string) => void
+  warn: (message: string) => void,
+  selectOverride = false
 ) {
   const [tool, setTool] = useState<RoadTool>(null);
   const [id, setId] = useState<string | null>(null);
   const [vertex, setVertex] = useState<number | null>(null);
-  const [points, setPoints] = useState<RoadPoint[]>([]);
-  const draft = useRef<RoadPoint[]>([]);
-  const [redoPoints, setRedoPoints] = useState<RoadPoint[]>([]);
+  const [draftEntries, setDraftEntries] = useState<RoadDraftPoint[]>([]);
+  const draft = useRef<RoadDraftPoint[]>([]);
+  const [redoEntries, setRedoEntries] = useState<RoadDraftPoint[]>([]);
+  const points = useMemo(() => draftEntries.map((d) => d.point), [draftEntries]);
+  const redoPoints = useMemo(() => redoEntries.map((d) => d.point), [redoEntries]);
+  const [connectSource, setConnectSource] = useState<RoadConnectAnchor | null>(
+    null
+  );
   const [draftRoadType, setDraftRoadTypeState] = useState<RoadType>("internal");
   const [draftRoadWidth, setDraftRoadWidth] = useState<number>(
     ROAD_TYPE_DEFAULT_WIDTH.internal
   );
 
   const active = enabled && !!tool;
+  const effectiveTool: EffectiveRoadTool =
+    active && selectOverride ? "select" : tool;
+  const prevSelectOverrideRef = useRef(selectOverride);
+  useEffect(() => {
+    const wasOverride = prevSelectOverrideRef.current;
+    prevSelectOverrideRef.current = selectOverride;
+    if (wasOverride && !selectOverride && (tool === "draw" || tool === "connect")) {
+      setId(null);
+      setVertex(null);
+    }
+  }, [selectOverride, tool]);
   const all = useMemo(
     () =>
       base
@@ -68,7 +112,14 @@ export function useRoadStudio(
         : [],
     [base, edits]
   );
-  const hidden = new Set(edits.hidden_road_ids);
+  const hidden = useMemo(
+    () => new Set(edits.hidden_road_ids),
+    [edits.hidden_road_ids]
+  );
+  const visibleRoads = useMemo(
+    () => all.filter((f) => !hidden.has(f.properties.id)),
+    [all, hidden]
+  );
   const selected =
     active && id && !hidden.has(id)
       ? all.find((f) => f.properties.id === id)
@@ -83,22 +134,37 @@ export function useRoadStudio(
     setDraftRoadWidth(ROAD_TYPE_DEFAULT_WIDTH[nextType]);
   }
 
-  function draftPoints(next: RoadPoint[]) {
-    setRedoPoints([]);
+  function setDraftList(next: RoadDraftPoint[]) {
+    setRedoEntries([]);
     draft.current = next;
-    setPoints(next);
+    setDraftEntries(next);
   }
 
   function clearDraft() {
-    draftPoints([]);
+    setDraftList([]);
+  }
+
+  function clearConnectSource() {
+    setConnectSource(null);
+  }
+
+  function clearSelection() {
+    setId(null);
+    setVertex(null);
+  }
+
+  function selectRoadVertex(roadId: string | null, vertexIndex: number | null) {
+    setId(roadId);
+    setVertex(vertexIndex);
   }
 
   function open(next: RoadTool, selectedId?: string | null) {
-    draftPoints([]);
+    setDraftList([]);
+    setConnectSource(null);
     setTool(next);
     if (selectedId !== undefined) {
       setId(selectedId);
-    } else if (next === "draw" || next === null) {
+    } else if (next === "draw" || next === "connect" || next === null) {
       setId(null);
     }
     setVertex(null);
@@ -108,8 +174,9 @@ export function useRoadStudio(
   useEffect(() => {
     if (!enabled && tool) {
       draft.current = [];
-      setPoints([]);
-      setRedoPoints([]);
+      setDraftEntries([]);
+      setRedoEntries([]);
+      setConnectSource(null);
       setTool(null);
       setId(null);
       setVertex(null);
@@ -136,52 +203,243 @@ export function useRoadStudio(
     return true;
   }
 
-  function click(point: RoadPoint, hit: string | null) {
+  function moveSharedJunction(
+    attachedRefs: readonly RoadVertexRef[],
+    nextPoint: RoadPoint,
+    dropSnap?: RoadSnapTarget | null
+  ): boolean {
+    if (!active || !base || !attachedRefs.length) return false;
+    let movedOk = false;
+    let collapseBlocked = false;
+    commit((prev) => {
+      const res = moveSharedJunctionInEdits(
+        prev,
+        base,
+        attachedRefs,
+        nextPoint,
+        dropSnap
+      );
+      if (!res.moved) {
+        if (res.reason === "collapse_prevented") collapseBlocked = true;
+        return prev;
+      }
+      movedOk = true;
+      return res.edits;
+    });
+    if (collapseBlocked) {
+      warn("ไม่สามารถลากจุดทับจุดข้างเคียงของเส้นถนนเดิมได้");
+    }
+    return movedOk;
+  }
+
+  function deleteSegment(roadId: string, segmentIndex: number) {
+    if (!active || !base || hidden.has(roadId)) return;
+    let removedId: string | null = null;
+    commit((prev) => {
+      const res = deleteRoadSegment(
+        prev,
+        base,
+        roadId,
+        segmentIndex,
+        makeCustomRoadId
+      );
+      if (!res.deleted) return prev;
+      removedId = res.removedRoadId;
+      return res.edits;
+    });
+    if (roadId === id) {
+      setVertex(null);
+      if (removedId === id) setId(null);
+    }
+  }
+
+  function deleteVertexOrJunction(originPoint: RoadPoint) {
+    if (!active || !base) return;
+    let removedIds: string[] = [];
+    commit((prev) => {
+      const res = deleteRoadVertexOrJunction(
+        prev,
+        base,
+        originPoint,
+        makeCustomRoadId
+      );
+      if (!res.deleted) return prev;
+      removedIds = res.removedRoadIds;
+      return res.edits;
+    });
+    setVertex(null);
+    if (id && removedIds.includes(id)) {
+      setId(null);
+    }
+  }
+
+  function removeVertexFromRoad(targetId: string, index: number) {
+    if (!active || hidden.has(targetId)) return;
+    const target = all.find((f) => f.properties.id === targetId);
+    if (!target) return;
+    const targetCoords = target.geometry.coordinates as RoadPoint[];
+    if (index < 0 || index >= targetCoords.length) return;
+    deleteVertexOrJunction(targetCoords[index]);
+  }
+
+  function click(
+    point: RoadPoint,
+    hit: string | null,
+    snap?: RoadSnapTarget | null
+  ) {
     if (!active) return;
-    if (tool === "select") return open("select", hit);
-    if (tool === "add_bend") {
-      if (hit && !hidden.has(hit)) addBendPoint(hit, point);
+
+    if (effectiveTool === "select") {
+      if (snap?.kind === "vertex" && !hidden.has(snap.roadId)) {
+        setId(snap.roadId);
+        setVertex(snap.vertexIndex);
+        return;
+      }
+      if (hit && !hidden.has(hit)) {
+        setId(hit);
+        setVertex(null);
+        return;
+      }
+      if (snap?.kind === "segment" && !hidden.has(snap.roadId)) {
+        setId(snap.roadId);
+        setVertex(null);
+        return;
+      }
+      setId(null);
+      setVertex(null);
       return;
     }
-    if (tool === "remove") {
-      if (hit && !hidden.has(hit)) toggle(hit);
+
+    if (effectiveTool === "connect") {
+      if (!snap || snap.kind === "free") {
+        return;
+      }
+      if (!connectSource) {
+        setConnectSource({
+          point: snap.point,
+          roadId: snap.roadId,
+          vertexIndex: snap.kind === "vertex" ? snap.vertexIndex : undefined,
+          kind: snap.kind,
+          snap,
+        });
+        return;
+      }
+      if (approxRoadDistanceMeters(connectSource.point, snap.point) < 0.25) {
+        setConnectSource(null);
+        return;
+      }
+      if (!base) {
+        setConnectSource(null);
+        return;
+      }
+      const width =
+        Number.isFinite(draftRoadWidth) && draftRoadWidth > 0
+          ? draftRoadWidth
+          : ROAD_TYPE_DEFAULT_WIDTH[draftRoadType];
+      const newId = makeCustomRoadId();
+      const sourceSnap = connectSource.snap;
+      commit((prev) => {
+        const res = connectRoadsWithJunctions(prev, base, sourceSnap, snap, {
+          id: newId,
+          road_type: draftRoadType,
+          width,
+          name: "ถนนเชื่อมต่อ",
+        });
+        return res.created ? res.edits : prev;
+      });
+      setConnectSource(null);
       return;
     }
+
+    if (effectiveTool === "place_point") {
+      if (snap?.kind === "vertex" && !hidden.has(snap.roadId)) {
+        setId(snap.roadId);
+        setVertex(snap.vertexIndex);
+        return;
+      }
+      if (hit && !hidden.has(hit)) {
+        addBendPoint(hit, snap?.kind === "segment" ? snap.point : point);
+        return;
+      }
+      if (snap?.kind === "segment" && !hidden.has(snap.roadId)) {
+        addBendPoint(snap.roadId, snap.point);
+        return;
+      }
+      setId(null);
+      setVertex(null);
+      return;
+    }
+
+    if (effectiveTool === "remove") {
+      if (snap?.kind === "vertex" && !hidden.has(snap.roadId)) {
+        deleteVertexOrJunction(snap.point);
+        return;
+      }
+      if (snap?.kind === "segment" && !hidden.has(snap.roadId)) {
+        deleteSegment(snap.roadId, snap.segmentIndex);
+        return;
+      }
+      if (hit && !hidden.has(hit)) {
+        const feature = visibleRoads.find((f) => f.properties.id === hit);
+        const roadCoords = feature?.geometry.coordinates as
+          | RoadPoint[]
+          | undefined;
+        const match = roadCoords
+          ? findNearestRoadSegment(roadCoords, point)
+          : null;
+        if (match) {
+          deleteSegment(hit, match.segmentIndex);
+        } else {
+          toggle(hit);
+        }
+      }
+      return;
+    }
+
+    // tool === "draw" (supports snapping to existing road vertices/segments for real shared junctions)
+    const targetPoint = snap ? snap.point : point;
     const prev = draft.current;
-    const last = prev.at(-1);
-    if (!last || last[0] !== point[0] || last[1] !== point[1]) {
-      draftPoints([...prev, point]);
+    const last = prev.at(-1)?.point;
+    if (!last || last[0] !== targetPoint[0] || last[1] !== targetPoint[1]) {
+      setDraftList([
+        ...prev,
+        {
+          point: targetPoint,
+          snap: snap && snap.kind !== "free" ? snap : null,
+        },
+      ]);
     }
   }
 
   function finish() {
-    if (!active || tool !== "draw") return;
-    const coordinates = draft.current;
+    if (!active || effectiveTool !== "draw") return;
+    const entries = draft.current;
+    const coordinates = entries.map((d) => d.point);
     if (!validRoadLine(coordinates)) {
       return warn("กรุณาวางอย่างน้อย 2 จุดที่ต่างกัน");
     }
+    if (!base) return;
     const width =
       Number.isFinite(draftRoadWidth) && draftRoadWidth > 0
         ? draftRoadWidth
         : ROAD_TYPE_DEFAULT_WIDTH[draftRoadType];
-    const newId =
-      "custom-road-" +
-      (crypto.randomUUID?.() ??
-        crypto.getRandomValues(new Uint32Array(4)).join("-"));
-    commit((prev) => ({
-      ...prev,
-      custom_roads: [
-        ...(prev.custom_roads ?? []),
-        {
-          id: newId,
-          name: "ถนนใหม่",
-          width,
-          coordinates,
-          road_type: draftRoadType,
-        },
-      ],
-    }));
-    open("select", newId);
+    const newId = makeCustomRoadId();
+    let created = false;
+    commit((prev) => {
+      const res = createDrawnRoadWithJunctions(prev, base, entries, {
+        id: newId,
+        road_type: draftRoadType,
+        width,
+        name: "ถนนใหม่",
+      });
+      if (!res.created) return prev;
+      created = true;
+      return res.edits;
+    });
+    if (!created) {
+      return warn("ความยาวถนนสั้นเกินไป กรุณาวางจุดให้ห่างกันมากขึ้น");
+    }
+    open("place_point", newId);
   }
 
   function update(change: RoadOverride) {
@@ -207,14 +465,8 @@ export function useRoadStudio(
   }
 
   function removeVertexAt(index: number) {
-    if (!active || !selected || !id || !coords) return;
-    if (coords.length <= 2) {
-      warn("ไม่สามารถลบจุดได้ ถนนต้องมีอย่างน้อย 2 จุด");
-      return;
-    }
-    if (index < 0 || index >= coords.length) return;
-    update({ coordinates: coords.filter((_, i) => i !== index) });
-    setVertex(null);
+    if (!active || !selected || !id) return;
+    removeVertexFromRoad(id, index);
   }
 
   function removeVertex() {
@@ -225,17 +477,17 @@ export function useRoadStudio(
   function back() {
     const last = draft.current.at(-1);
     if (!last) return;
-    setRedoPoints((prev) => [...prev, last]);
+    setRedoEntries((prev) => [...prev, last]);
     draft.current = draft.current.slice(0, -1);
-    setPoints(draft.current);
+    setDraftEntries(draft.current);
   }
 
   function redoPoint() {
-    const next = redoPoints.at(-1);
+    const next = redoEntries.at(-1);
     if (!next) return;
-    setRedoPoints(redoPoints.slice(0, -1));
+    setRedoEntries(redoEntries.slice(0, -1));
     draft.current = [...draft.current, next];
-    setPoints(draft.current);
+    setDraftEntries(draft.current);
   }
 
   useEffect(() => {
@@ -245,10 +497,40 @@ export function useRoadStudio(
       if (target?.closest("input, textarea, select, [contenteditable=true]")) {
         return;
       }
-      if (e.key === "Escape") open(tool === "draw" ? "select" : null, null);
-      else if (e.key === "Enter" && tool === "draw") finish();
-      else if (e.key === "Delete" || e.key === "Backspace") removeVertex();
-      else return;
+      if (selectOverride) {
+        if (e.key === "Escape") {
+          if (id !== null) {
+            clearSelection();
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+          return;
+        }
+        if (e.key === "Delete" || e.key === "Backspace") {
+          if (selected && vertex !== null) {
+            removeVertex();
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+          return;
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        if (tool === "connect" && connectSource) {
+          setConnectSource(null);
+        } else if (tool === "draw" && draft.current.length > 0) {
+          clearDraft();
+        } else {
+          open(null, null);
+        }
+      } else if (e.key === "Enter" && tool === "draw") {
+        finish();
+      } else if (e.key === "Delete" || e.key === "Backspace") {
+        removeVertex();
+      } else {
+        return;
+      }
       e.preventDefault();
       e.stopImmediatePropagation();
     };
@@ -259,10 +541,17 @@ export function useRoadStudio(
   return {
     active,
     tool,
+    effectiveTool,
+    selectOverride,
+    clearSelection,
+    selectRoadVertex,
     open,
     click,
     finish,
     update,
+    moveSharedJunction,
+    deleteSegment,
+    deleteVertexOrJunction,
     toggle,
     selected,
     custom,
@@ -272,17 +561,21 @@ export function useRoadStudio(
     setVertex,
     removeVertex,
     removeVertexAt,
+    removeVertexFromRoad,
     addBendPoint,
     points,
     back,
     clearDraft,
     redoPoint,
     redoPoints,
+    connectSource,
+    clearConnectSource,
     draftRoadType,
     setDraftRoadType,
     draftRoadWidth,
     setDraftRoadWidth,
     all,
+    visibleRoads,
     hidden,
   };
 }
@@ -291,11 +584,12 @@ export type RoadStudio = ReturnType<typeof useRoadStudio>;
 
 export function RoadControls({ studio: s }: { studio: RoadStudio }) {
   const p = s.selected?.properties;
+  const activeTool = s.effectiveTool;
   const control =
     "h-8 rounded-lg bg-white border border-slate-200 px-2 text-xs text-[#0F172A] focus:outline-none focus:border-blue-500";
   return (
     <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-100 text-xs text-slate-700">
-      {s.tool === "draw" && (
+      {activeTool === "draw" && (
         <>
           <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
             <span>ประเภทถนน</span>
@@ -367,7 +661,61 @@ export function RoadControls({ studio: s }: { studio: RoadStudio }) {
         </>
       )}
 
-      {s.tool === "select" &&
+      {activeTool === "connect" && (
+        <>
+          <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+            <span>ประเภทถนน</span>
+            <select
+              aria-label="ประเภทถนนเชื่อม"
+              className={control}
+              value={s.draftRoadType}
+              onChange={(e) => s.setDraftRoadType(e.target.value as RoadType)}
+            >
+              {Object.entries(ROAD_TYPE_LABELS).map(([key, label]) => (
+                <option key={key} value={key}>
+                  {label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
+            <span>ความกว้าง (px)</span>
+            <input
+              aria-label="ความกว้างถนนเชื่อม (px)"
+              key={`connect-w-${s.draftRoadType}-${s.draftRoadWidth}`}
+              type="number"
+              min="1"
+              max="30"
+              step="0.5"
+              className={control + " w-20"}
+              defaultValue={s.draftRoadWidth}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") e.currentTarget.blur();
+              }}
+              onBlur={(e) => {
+                const width = e.currentTarget.valueAsNumber;
+                if (Number.isFinite(width) && width > 0) {
+                  s.setDraftRoadWidth(width);
+                } else {
+                  e.currentTarget.value = String(s.draftRoadWidth);
+                }
+              }}
+            />
+          </label>
+          {s.connectSource && (
+            <button
+              type="button"
+              onClick={s.clearConnectSource}
+              className="h-8 px-2.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-bold text-[#BE123C] inline-flex items-center gap-1 cursor-pointer ml-auto"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>ยกเลิกจุดต้นทาง</span>
+            </button>
+          )}
+        </>
+      )}
+
+      {(activeTool === "place_point" || activeTool === "select") &&
         (p ? (
           <>
             <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700">
@@ -422,50 +770,36 @@ export function RoadControls({ studio: s }: { studio: RoadStudio }) {
                 }}
               />
             </label>
-            <span className="px-2 py-1 rounded-md bg-slate-100 text-[11px] font-semibold text-slate-600 tabular-nums">
-              {s.coords?.length ?? 0} จุดหักเลี้ยว
+            <span className="px-2 py-1 rounded-md bg-sky-100/80 border border-sky-200 text-[11px] font-bold text-sky-900 tabular-nums">
+              {p.name || p.id} • {s.coords?.length ?? 0} จุด
             </span>
             <button
               type="button"
               className="h-8 px-2.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-40 text-xs font-bold text-[#BE123C] inline-flex items-center gap-1 cursor-pointer ml-auto"
-              disabled={s.vertex === null || (s.coords?.length ?? 0) <= 2}
+              disabled={s.vertex === null}
               onClick={s.removeVertex}
             >
               <Trash2 className="w-3.5 h-3.5" />
-              <span>ลบจุดที่เลือก</span>
+              <span>{activeTool === "select" ? "ลบจุดที่เลือก" : "ลบจุดที่เลือก"}</span>
             </button>
           </>
         ) : (
-          <span className="text-slate-500">
-            คลิกเลือกเส้นถนนบนแผนที่เพื่อดัดแนว ปรับประเภทถนน หรือความกว้าง
+          <span className="text-sky-900/90 font-medium">
+            {activeTool === "select"
+              ? "คลิกเส้นถนนเพื่อเลือก หรือลากจุดเชื่อมสีเขียวเพื่อดัดทุกเส้นที่ติดกันพร้อมกัน"
+              : "ลากจุดเดิมเพื่อดัดแนว (จุดเชื่อมสีเขียวขยับทุกเส้นพร้อมกัน) • คลิกบนแนวเส้นถนนเพื่อแทรกจุดใหม่ทันที"}
           </span>
         ))}
 
-      {s.tool === "add_bend" && (
-        <div className="flex flex-wrap items-center gap-2 w-full">
-          {p ? (
-            <span className="px-2 py-1 rounded-md bg-sky-100/80 border border-sky-200 text-[11px] font-bold text-sky-900 tabular-nums">
-              {p.name || p.id} • {s.coords?.length ?? 0} จุดหักเลี้ยว
-            </span>
-          ) : null}
-          <span className="text-sky-900/90 font-medium">
-            {p
-              ? "ลากจุดที่เพิ่งเพิ่มเพื่อดัดแนวได้ทันที หรือคลิกเส้นถนนอื่นเพื่อเพิ่มจุดหักเลี้ยวต่อ"
-              : "เลื่อนเมาส์ชี้บนเส้นถนนเพื่อดูพรีวิว แล้วคลิกเพื่อแทรกจุดหักเลี้ยวทันที (ไม่มีข้อมูลโหนด)"}
-          </span>
-        </div>
-      )}
-
-      {s.tool === "remove" && (
+      {activeTool === "remove" && (
         <div className="flex flex-wrap items-center gap-2 w-full">
           {p ? (
             <span className="px-2 py-1 rounded-md bg-rose-100/80 border border-rose-200 text-[11px] font-bold text-rose-900 tabular-nums">
-              เส้นที่เลือก: {p.name || p.id} ({s.coords?.length ?? 0} จุด)
-              {(s.coords?.length ?? 0) <= 2 ? " • ขั้นต่ำ 2 จุด" : " • คลิกจุดสีแดงเพื่อลบจุด"}
+              เส้นที่เลือก: {p.name || p.id} ({s.coords?.length ?? 0} จุด) • คลิกจุดสีแดงเพื่อลบจุด/จุดเชื่อม หรือคลิกช่วงเส้นเพื่อลบเฉพาะช่วง
             </span>
           ) : (
             <span className="text-rose-800/90 font-medium">
-              คลิกเส้นถนนเพื่อลบ/ซ่อน หรือเลือกเส้นก่อนเพื่อลบเฉพาะจุดหักเลี้ยว
+              ชี้จุดสีแดงเพื่อลบจุด/จุดเชื่อมร่วม หรือชี้ช่วงเส้นถนนสีแดงเพื่อลบเฉพาะช่วงนั้น (Ctrl+Z กู้คืนได้ทันที)
             </span>
           )}
           <label className="inline-flex items-center gap-1.5 ml-auto font-semibold text-slate-700">
@@ -560,9 +894,16 @@ export function RoadLayers({
   );
 }
 
-export function RoadProperties({ studio: s }: { studio: RoadStudio }) {
+export function RoadProperties({
+  studio: s,
+  onResumeFromSelectOverride,
+}: {
+  studio: RoadStudio;
+  onResumeFromSelectOverride?: () => void;
+}) {
   const p = s.selected?.properties;
-  const drawing = s.tool === "draw";
+  const activeTool = s.effectiveTool;
+  const drawing = activeTool === "draw";
   return (
     <section className="space-y-3 text-xs text-slate-700">
       <div className="flex items-center gap-2 text-sm font-bold">
@@ -571,7 +912,10 @@ export function RoadProperties({ studio: s }: { studio: RoadStudio }) {
           type="button"
           title="ออกจากเครื่องมือถนน"
           className="ml-auto cursor-pointer p-1"
-          onClick={() => s.open(null, null)}
+          onClick={() => {
+            onResumeFromSelectOverride?.();
+            s.open(null, null);
+          }}
         >
           <X size={16} />
         </button>
@@ -585,36 +929,45 @@ export function RoadProperties({ studio: s }: { studio: RoadStudio }) {
               ? " border-blue-600 bg-blue-600 text-white"
               : " border-slate-200 hover:bg-slate-50")
           }
-          onClick={() => s.open("draw", null)}
+          onClick={() => {
+            onResumeFromSelectOverride?.();
+            if (s.tool !== "draw") s.open("draw", null);
+          }}
         >
           <PenTool size={14} />
-          วาดต่อเนื่อง
+          วาดเส้นต่อเนื่อง
         </button>
         <button
           type="button"
           className={
             button +
-            (s.tool === "select"
+            (s.tool === "connect"
               ? " border-blue-600 bg-blue-600 text-white"
               : " border-slate-200 hover:bg-slate-50")
           }
-          onClick={() => s.open("select")}
+          onClick={() => {
+            onResumeFromSelectOverride?.();
+            if (s.tool !== "connect") s.open("connect", null);
+          }}
         >
-          <MousePointer2 size={14} />
-          เลือก/ดัดแนว
+          <GitBranch size={14} />
+          เชื่อม 2 จุด
         </button>
         <button
           type="button"
           className={
             button +
-            (s.tool === "add_bend"
+            (s.tool === "place_point"
               ? " border-sky-600 bg-sky-600 text-white"
               : " border-slate-200 hover:bg-slate-50")
           }
-          onClick={() => s.open("add_bend")}
+          onClick={() => {
+            onResumeFromSelectOverride?.();
+            if (s.tool !== "place_point") s.open("place_point");
+          }}
         >
           <MapPinPlus size={14} />
-          เพิ่มจุดหักเลี้ยว
+          วางจุด
         </button>
         <button
           type="button"
@@ -624,16 +977,19 @@ export function RoadProperties({ studio: s }: { studio: RoadStudio }) {
               ? " border-[#BE123C] bg-[#BE123C] text-white"
               : " border-slate-200 hover:bg-rose-50 hover:text-[#BE123C]")
           }
-          onClick={() => s.open("remove")}
+          onClick={() => {
+            onResumeFromSelectOverride?.();
+            if (s.tool !== "remove") s.open("remove");
+          }}
         >
           <Trash2 size={14} />
-          ลบ/ซ่อนถนน
+          ลบจุด/เส้น
         </button>
       </div>
       {drawing ? (
         <>
           <p className="leading-relaxed">
-            คลิกวางจุดหักเลี้ยวบนแผนที่ · วางแล้ว {s.points.length} จุด
+            คลิกวางจุดบนแผนที่ หรือชี้ใกล้จุด/แนวถนนเดิมเพื่อต่อเส้น · วางแล้ว {s.points.length} จุด
             <br />
             ดับเบิลคลิกหรือกด Enter เพื่อบันทึกเส้นถนน กด Esc เพื่อยกเลิก
           </p>
@@ -659,22 +1015,28 @@ export function RoadProperties({ studio: s }: { studio: RoadStudio }) {
             <button
               type="button"
               className={button + " border-slate-200"}
-              onClick={() => s.open("select")}
+              onClick={() => s.open("place_point")}
             >
               ยกเลิก
             </button>
           </div>
         </>
-      ) : s.tool === "remove" ? (
+      ) : activeTool === "connect" ? (
         <p className="leading-relaxed">
-          คลิกถนนเพื่อซ่อนถนนฐานหรือลบถนนที่วาดเพิ่ม หรือคลิกจุดหักเลี้ยวสีแดงของเส้นที่เลือกเพื่อลบจุด (ต้องเหลืออย่างน้อย 2 จุด)
+          {s.connectSource
+            ? "เลือกจุดต้นทางแล้ว · คลิกจุดหรือแนวถนนปลายทางเพื่อสร้างเส้นเชื่อม (กด Esc เพื่อยกเลิกจุดต้นทาง)"
+            : "คลิกจุดหรือแนวเส้นถนนที่ 1 → คลิกจุดหรือแนวเส้นถนนที่ 2 เพื่อเชื่อม/ต่อเส้นถนน"}
         </p>
-      ) : s.tool === "add_bend" && !p ? (
+      ) : activeTool === "remove" ? (
         <p className="leading-relaxed">
-          คลิกลงบนเส้นถนนใดก็ได้เพื่อแทรกจุดหักเลี้ยวทันที (ไม่มีข้อมูลโหนด) แล้วลากดัดตำแหน่งได้ทันที
+          ชี้ที่จุดสีแดงเพื่อลบจุดหักเลี้ยวหรือจุดเชื่อมร่วม (พร้อมช่วงที่ต่ออยู่) หรือชี้ที่ช่วงเส้นสีแดงเพื่อลบเฉพาะช่วงเส้นนั้น (Ctrl+Z กู้คืนได้ทันที)
         </p>
       ) : !p ? (
-        <p>คลิกถนนบนแผนที่ หรือเลือกจากแท็บเลเยอร์</p>
+        <p className="leading-relaxed">
+          {activeTool === "select"
+            ? "คลิกเส้นถนนเพื่อเลือก หรือลากจุดเชื่อมสีเขียวเพื่อยืดทุกเส้นที่ติดกันพร้อมกัน (กดปุ่ม 'เลือก' อีกครั้งเพื่อกลับไปทำต่อ)"
+            : "ลากจุดเพื่อดัดแนว (จุดเชื่อมสีเขียวขยับทุกเส้นที่ติดกันพร้อมกัน) หรือคลิกลงบนแนวเส้นถนนเพื่อแทรกจุดใหม่ทันที"}
+        </p>
       ) : (
         <div key={p.id} className="space-y-3">
           <p className="truncate text-slate-500" title={p.id}>
@@ -770,14 +1132,14 @@ export function RoadProperties({ studio: s }: { studio: RoadStudio }) {
             ))}
           </div>
           <p className="leading-relaxed">
-            ลากจุดเพื่อดัดแนว คลิกจุดกลางหรือใช้ &ldquo;เพิ่มจุดหักเลี้ยว&rdquo; เพื่อแทรกจุด
+            ลากจุดเพื่อดัดแนว คลิกจุดกลางหรือคลิกบนแนวเส้นถนนเพื่อแทรกจุดใหม่
             <br />
             เลือกจุดแล้วกด Delete เพื่อลบ · {s.coords?.length} จุด
           </p>
           <button
             type="button"
             className={button + " border-slate-200"}
-            disabled={s.vertex === null || (s.coords?.length ?? 0) <= 2}
+            disabled={s.vertex === null}
             onClick={s.removeVertex}
           >
             <Trash2 size={14} />

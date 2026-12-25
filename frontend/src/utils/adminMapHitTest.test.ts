@@ -536,4 +536,21 @@ describe("adminMapHitTest — mutual focus-mode dimming & locking (edit_roads vs
       assert.deepEqual(cfg.nodeOpacity, ["coalesce", ["get", "opacity"], 1]);
     }
   });
+
+  it("keeps walkways dimmed gray and 100% locked during Context-Aware Select Override in roads scope, while unlocking walkways scope", () => {
+    const roadsOverrideCfg = getWalkwayOverlayFocusConfig("edit_roads", "roads");
+    assert.equal(roadsOverrideCfg.isRoadFocusMode, true);
+    assert.equal(roadsOverrideCfg.lockWalkwaysAndNodes, true);
+    assert.equal(roadsOverrideCfg.showNodeHalos, false);
+    assert.equal(roadsOverrideCfg.showHitboxLayers, false);
+    assert.equal(roadsOverrideCfg.edgeActiveColor, "#94A3B8");
+    assert.equal(roadsOverrideCfg.nodeFillColor, "#CBD5E1");
+
+    const walkwaysOverrideCfg = getWalkwayOverlayFocusConfig("select", "walkways");
+    assert.equal(walkwaysOverrideCfg.isRoadFocusMode, false);
+    assert.equal(walkwaysOverrideCfg.lockWalkwaysAndNodes, false);
+    assert.equal(walkwaysOverrideCfg.showNodeHalos, true);
+    assert.equal(walkwaysOverrideCfg.showHitboxLayers, true);
+    assert.equal(walkwaysOverrideCfg.edgeActiveColor, "#0EA5E9");
+  });
 });

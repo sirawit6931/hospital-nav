@@ -6,13 +6,28 @@ import {
   DEFAULT_ROAD_CASING_OPACITY,
   ROAD_EDIT_CASING_COLOR,
   ROAD_EDIT_CASING_OPACITY,
+  SHARED_JUNCTION_TOLERANCE_METERS,
   addBendPointToRoad,
+  applyLiveJunctionDragToFeatures,
   canEditVisualRoads,
   changeRoad,
+  collectRoadVerticesWithJunctionInfo,
+  collectVisibleRoadVertices,
+  computeRoadDeletePreview,
+  connectRoadsWithJunctions,
+  createConnectedRoad,
+  createDrawnRoadWithJunctions,
+  deleteRoadSegment,
+  deleteRoadVertexOrJunction,
   findNearestRoadSegment,
+  findNearestRoadVertex,
+  findRoadVerticesAtPoint,
   getRoadCasingPaint,
   insertRoadBendPoint,
   mergeVisualRoads,
+  moveSharedJunctionInEdits,
+  resolveDragDropSnapTarget,
+  resolveRoadSnapTarget,
   roadFields,
   roadSaveState,
   roadStyle,
@@ -24,6 +39,7 @@ import {
   type RoadCollection,
   type RoadEdits,
   type RoadPoint,
+  type RoadSnapTarget,
 } from "../lib/visualRoads";
 
 const base: RoadCollection = JSON.parse(readFileSync(
@@ -232,5 +248,610 @@ describe("Visual roads", () => {
     const resHidden = addBendPointToRoad(hiddenEdits, base, id, mid);
     assert.equal(resHidden.inserted, false);
     assert.equal(resHidden.reason, "road_not_found");
+  });
+  it("collects visible road vertices and snaps to nearest vertex, segment, or free point", () => {
+    const roadA: CustomRoad = {
+      id: "snap-a",
+      width: 6,
+      coordinates: [
+        [104.158, 17.164],
+        [104.1585, 17.164],
+        [104.159, 17.164],
+      ],
+      road_type: "internal",
+      name: "ถนน A",
+    };
+    const roadB: CustomRoad = {
+      id: "snap-b",
+      width: 6,
+      coordinates: [
+        [104.159, 17.165],
+        [104.159, 17.166],
+      ],
+      road_type: "internal",
+      name: "ถนน B",
+    };
+    const merged = mergeVisualRoads(
+      { type: "FeatureCollection", features: [] },
+      { custom_roads: [roadA, roadB] }
+    );
+
+    const vertices = collectVisibleRoadVertices(merged.features);
+    assert.equal(vertices.length, 5);
+    assert.equal(vertices.filter((v) => v.isEndpoint).length, 4);
+    assert.equal(vertices.find((v) => v.roadId === "snap-a" && v.vertexIndex === 1)?.isEndpoint, false);
+    assert.equal(vertices.find((v) => v.roadId === "snap-a")?.vertexCount, 3);
+
+    // Snaps to nearest vertex within threshold
+    const vHit = findNearestRoadVertex(merged.features, [104.15801, 17.16401], {
+      maxDistanceMeters: 5,
+    });
+    assert.ok(vHit);
+    assert.equal(vHit.roadId, "snap-a");
+    assert.equal(vHit.vertexIndex, 0);
+    assert.equal(vHit.isEndpoint, true);
+    assert.deepEqual(vHit.point, [104.158, 17.164]);
+
+    // Returns null when outside threshold
+    assert.equal(
+      findNearestRoadVertex(merged.features, [104.165, 17.17], { maxDistanceMeters: 5 }),
+      null
+    );
+
+    // Unified resolver: vertex > segment > free
+    const snapVertex = resolveRoadSnapTarget(merged.features, [104.15801, 17.16401], {
+      vertexSnapMeters: 6,
+      segmentSnapMeters: 5,
+      allowFreePoint: true,
+    });
+    assert.equal(snapVertex?.kind, "vertex");
+
+    const snapSegment = resolveRoadSnapTarget(merged.features, [104.15825, 17.16401], {
+      vertexSnapMeters: 4,
+      segmentSnapMeters: 6,
+      allowFreePoint: false,
+    });
+    assert.equal(snapSegment?.kind, "segment");
+    if (snapSegment?.kind === "segment") {
+      assert.equal(snapSegment.roadId, "snap-a");
+      assert.ok(Math.abs(snapSegment.point[1] - 17.164) < 1e-6);
+    }
+
+    const snapNone = resolveRoadSnapTarget(merged.features, [104.165, 17.17], {
+      vertexSnapMeters: 6,
+      segmentSnapMeters: 5,
+      allowFreePoint: false,
+    });
+    assert.equal(snapNone, null);
+
+    const snapFree = resolveRoadSnapTarget(merged.features, [104.165, 17.17], {
+      vertexSnapMeters: 6,
+      segmentSnapMeters: 5,
+      allowFreePoint: true,
+    });
+    assert.deepEqual(snapFree, { kind: "free", point: [104.165, 17.17] });
+  });
+  it("creates a connected custom road between two points without mutating existing roads", () => {
+    const initial: RoadEdits = { custom_roads: [custom] };
+    const snapshot = structuredClone(initial);
+
+    // Rejects identical or too-short points
+    const sameRes = createConnectedRoad(initial, [104.158, 17.164], [104.158, 17.164], {
+      id: "conn-dup",
+    });
+    assert.equal(sameRes.created, false);
+    assert.equal(sameRes.reason, "invalid_line");
+
+    const shortRes = createConnectedRoad(initial, [104.158, 17.164], [104.1580005, 17.164], {
+      id: "conn-short",
+    });
+    assert.equal(shortRes.created, false);
+    assert.equal(shortRes.reason, "too_short");
+
+    // Creates a valid connecting road with default width for road_type when width omitted
+    const okRes = createConnectedRoad(initial, [104.159, 17.164], [104.159, 17.165], {
+      id: "conn-1",
+      road_type: "main",
+    });
+    assert.equal(okRes.created, true);
+    assert.ok(okRes.road);
+    assert.equal(okRes.road.width, 9);
+    assert.equal(okRes.road.road_type, "main");
+    assert.deepEqual(okRes.road.coordinates, [
+      [104.159, 17.164],
+      [104.159, 17.165],
+    ]);
+    assert.equal(okRes.edits.custom_roads?.length, 2);
+    assert.deepEqual(okRes.edits.custom_roads?.[0], custom);
+    assert.deepEqual(initial, snapshot);
+  });
+
+  it("connects roads with exact shared coordinates and auto-inserts T-junction vertices on both custom and base roads", () => {
+    const emptyBase: RoadCollection = { type: "FeatureCollection", features: [] };
+    const roadA: CustomRoad = {
+      id: "top-a",
+      width: 6,
+      road_type: "internal",
+      name: "ถนน A",
+      coordinates: [
+        [104.158, 17.164],
+        [104.159, 17.164],
+      ],
+    };
+    const roadB: CustomRoad = {
+      id: "top-b",
+      width: 6,
+      road_type: "internal",
+      name: "ถนน B",
+      coordinates: [
+        [104.1585, 17.165],
+        [104.1595, 17.165],
+      ],
+    };
+
+    // 1. Connect endpoint of roadB to the middle of roadA (T-junction)
+    const startSnap: RoadSnapTarget = {
+      kind: "vertex",
+      roadId: "top-b",
+      vertexIndex: 0,
+      point: [104.1585, 17.165],
+      isEndpoint: true,
+      vertexCount: 2,
+      distanceMeters: 0,
+    };
+    const endSnap: RoadSnapTarget = {
+      kind: "segment",
+      roadId: "top-a",
+      segmentIndex: 0,
+      insertIndex: 1,
+      point: [104.1585, 17.164],
+      distanceMeters: 0.1,
+      tooCloseToVertex: false,
+    };
+    const conn = connectRoadsWithJunctions(
+      { custom_roads: [roadA, roadB] },
+      emptyBase,
+      startSnap,
+      endSnap,
+      { id: "top-conn", road_type: "internal", width: 6 }
+    );
+    assert.equal(conn.created, true);
+    assert.deepEqual(conn.insertedJunctionRoadIds, ["top-a"]);
+    const updatedA = conn.edits.custom_roads!.find((r) => r.id === "top-a")!;
+    const newConn = conn.edits.custom_roads!.find((r) => r.id === "top-conn")!;
+    assert.equal(updatedA.coordinates.length, 3);
+    assert.deepEqual(updatedA.coordinates[1], newConn.coordinates[1]);
+    assert.deepEqual(roadB.coordinates[0], newConn.coordinates[0]);
+
+    // Verify junction index recognizes both junctions as shared (attachedRoadCount === 2)
+    const merged = mergeVisualRoads(emptyBase, conn.edits);
+    const j1 = findRoadVerticesAtPoint(merged.features, newConn.coordinates[1]);
+    assert.equal(j1.length, 2);
+    const displayVerts = collectRoadVerticesWithJunctionInfo(merged.features);
+    assert.equal(displayVerts.filter((v) => v.isJunction).length, 2);
+
+    // 2. Connect to a base road middle segment -> creates road_override without losing road_type/width
+    const baseRoad = base.features.find((f) => f.properties.id === id)!;
+    const [b0, b1] = baseRoad.geometry.coordinates as RoadPoint[];
+    const midBase: RoadPoint = [(b0[0] + b1[0]) / 2, (b0[1] + b1[1]) / 2];
+    const baseSegSnap: RoadSnapTarget = {
+      kind: "segment",
+      roadId: id,
+      segmentIndex: 0,
+      insertIndex: 1,
+      point: midBase,
+      distanceMeters: 0,
+      tooCloseToVertex: false,
+    };
+    const baseConn = connectRoadsWithJunctions(
+      { custom_roads: [roadA] },
+      base,
+      {
+        kind: "vertex",
+        roadId: "top-a",
+        vertexIndex: 0,
+        point: roadA.coordinates[0],
+        isEndpoint: true,
+        vertexCount: 2,
+        distanceMeters: 0,
+      },
+      baseSegSnap,
+      { id: "conn-to-base", road_type: "internal", width: 6 }
+    );
+    assert.equal(baseConn.created, true);
+    assert.equal(
+      baseConn.edits.road_overrides?.[id]?.coordinates?.length,
+      baseRoad.geometry.coordinates.length + 1
+    );
+    assert.equal(baseConn.edits.road_overrides?.[id]?.width, undefined);
+    assert.equal(baseConn.edits.road_overrides?.[id]?.road_type, undefined);
+
+    // 3. Draw polyline touching the SAME road twice (recomputes latest coords cleanly)
+    const drawn = createDrawnRoadWithJunctions(
+      { custom_roads: [roadA] },
+      emptyBase,
+      [
+        {
+          point: [104.1582, 17.164],
+          snap: {
+            kind: "segment",
+            roadId: "top-a",
+            segmentIndex: 0,
+            insertIndex: 1,
+            point: [104.1582, 17.164],
+            distanceMeters: 0,
+            tooCloseToVertex: false,
+          },
+        },
+        { point: [104.1585, 17.1644], snap: null },
+        {
+          point: [104.1588, 17.164],
+          snap: {
+            kind: "segment",
+            roadId: "top-a",
+            segmentIndex: 0,
+            insertIndex: 1,
+            point: [104.1588, 17.164],
+            distanceMeters: 0,
+            tooCloseToVertex: false,
+          },
+        },
+      ],
+      { id: "drawn-loop", road_type: "internal", width: 6 }
+    );
+    assert.equal(drawn.created, true);
+    const updatedAfterDraw = drawn.edits.custom_roads!.find((r) => r.id === "top-a")!;
+    assert.equal(updatedAfterDraw.coordinates.length, 4);
+    assert.ok(updatedAfterDraw.coordinates[1][0] < updatedAfterDraw.coordinates[2][0]);
+  });
+
+  it("drags shared junctions across multiple custom/base roads together, snaps on drop, and prevents road collapse", () => {
+    const baseRoad = base.features.find((f) => f.properties.id === id)!;
+    const baseEnd = baseRoad.geometry.coordinates[0] as RoadPoint;
+    // Simulate a legacy custom road placed ~0.18m from baseEnd (within 0.35m tolerance)
+    const nearBaseEnd: RoadPoint = [baseEnd[0] + 0.0000012, baseEnd[1]];
+    const branch1: CustomRoad = {
+      id: "drag-b1",
+      width: 6,
+      road_type: "internal",
+      coordinates: [nearBaseEnd, [baseEnd[0] + 0.0006, baseEnd[1]]],
+    };
+    const branch2: CustomRoad = {
+      id: "drag-b2",
+      width: 6,
+      road_type: "internal",
+      coordinates: [
+        [baseEnd[0], baseEnd[1] - 0.0006],
+        [baseEnd[0], baseEnd[1]],
+        [baseEnd[0] - 0.0005, baseEnd[1] + 0.0004],
+      ],
+    };
+    const otherRoad: CustomRoad = {
+      id: "drag-target",
+      width: 6,
+      road_type: "internal",
+      coordinates: [
+        [baseEnd[0] + 0.0002, baseEnd[1] + 0.0008],
+        [baseEnd[0] + 0.0008, baseEnd[1] + 0.0008],
+      ],
+    };
+
+    const initial: RoadEdits = { custom_roads: [branch1, branch2, otherRoad] };
+    const baseAttachedCount = findRoadVerticesAtPoint(
+      base.features,
+      baseEnd,
+      SHARED_JUNCTION_TOLERANCE_METERS
+    ).length;
+    const merged = mergeVisualRoads(base, initial);
+    const attached = findRoadVerticesAtPoint(
+      merged.features,
+      baseEnd,
+      SHARED_JUNCTION_TOLERANCE_METERS
+    );
+    assert.equal(attached.length, baseAttachedCount + 2);
+
+    // 1. 60 FPS live preview updates all attached roads without mutating input
+    const nextPt: RoadPoint = [baseEnd[0] + 0.00015, baseEnd[1] + 0.00015];
+    const snapshot = structuredClone(merged.features);
+    const live = applyLiveJunctionDragToFeatures(merged.features, attached, nextPt);
+    assert.deepEqual(merged.features, snapshot);
+    for (const ref of attached) {
+      const f = live.find((feat) => feat.properties.id === ref.roadId)!;
+      assert.deepEqual(f.geometry.coordinates[ref.vertexIndex], nextPt);
+    }
+
+    // 2. Atomic commit moves all attached roads and leaves untouched vertices unchanged
+    const movedRes = moveSharedJunctionInEdits(initial, base, attached, nextPt, null);
+    assert.equal(movedRes.moved, true);
+    assert.equal(movedRes.movedRoadIds.length, baseAttachedCount + 2);
+    const movedMerged = mergeVisualRoads(base, movedRes.edits);
+    for (const ref of attached) {
+      const f = movedMerged.features.find((feat) => feat.properties.id === ref.roadId)!;
+      assert.deepEqual(f.geometry.coordinates[ref.vertexIndex], movedRes.finalPoint);
+    }
+    const movedB1 = movedRes.edits.custom_roads!.find((r) => r.id === "drag-b1")!;
+    assert.deepEqual(movedB1.coordinates[1], branch1.coordinates[1]);
+
+    // 3. Snap-on-drop onto another road's segment inserts T-junction vertex in same atomic step
+    const dropPoint: RoadPoint = [baseEnd[0] + 0.0005, baseEnd[1] + 0.0008];
+    const dropSnap = resolveDragDropSnapTarget(
+      movedMerged.features,
+      dropPoint,
+      findRoadVerticesAtPoint(movedMerged.features, movedRes.finalPoint),
+      { vertexSnapMeters: 5, segmentSnapMeters: 5 }
+    );
+    assert.equal(dropSnap?.kind, "segment");
+    if (dropSnap?.kind === "segment") {
+      assert.equal(dropSnap.roadId, "drag-target");
+    }
+    const snappedMove = moveSharedJunctionInEdits(
+      movedRes.edits,
+      base,
+      findRoadVerticesAtPoint(movedMerged.features, movedRes.finalPoint),
+      dropPoint,
+      dropSnap
+    );
+    assert.equal(snappedMove.moved, true);
+    const targetAfterSnap = snappedMove.edits.custom_roads!.find(
+      (r) => r.id === "drag-target"
+    )!;
+    assert.equal(targetAfterSnap.coordinates.length, 3);
+
+    // 4. Collapse prevention: dragging an endpoint onto its own adjacent neighbor is blocked
+    const soloRoad: CustomRoad = {
+      id: "solo-collapse",
+      width: 6,
+      road_type: "internal",
+      coordinates: [
+        [104.158, 17.164],
+        [104.1585, 17.164],
+      ],
+    };
+    const soloMerged = mergeVisualRoads(
+      { type: "FeatureCollection", features: [] },
+      { custom_roads: [soloRoad] }
+    );
+    const soloRefs = findRoadVerticesAtPoint(soloMerged.features, [104.158, 17.164]);
+    // resolveDragDropSnapTarget must NOT snap to its own adjacent vertex [104.1585, 17.164]
+    const selfSnap = resolveDragDropSnapTarget(
+      soloMerged.features,
+      [104.1585, 17.164],
+      soloRefs,
+      { vertexSnapMeters: 10, segmentSnapMeters: 10 }
+    );
+    assert.equal(selfSnap, null);
+    // moveSharedJunctionInEdits must reject collapsing the 2-point road to length 0
+    const blocked = moveSharedJunctionInEdits(
+      { custom_roads: [soloRoad] },
+      { type: "FeatureCollection", features: [] },
+      soloRefs,
+      [104.1585, 17.164],
+      null
+    );
+    assert.equal(blocked.moved, false);
+    assert.equal(blocked.reason, "collapse_prevented");
+  });
+
+  it("deletes middle segments by splitting into 2 intact roads and deletes vertices/shared junctions cleanly", () => {
+    let idSeq = 1;
+    const makeId = () => `split-${idSeq++}`;
+    const emptyBase: RoadCollection = { type: "FeatureCollection", features: [] };
+
+    const longRoad: CustomRoad = {
+      id: "long-1",
+      width: 8,
+      road_type: "main",
+      name: "ถนนยาว",
+      coordinates: [
+        [104.158, 17.164],
+        [104.1583, 17.164],
+        [104.1586, 17.164],
+        [104.1589, 17.164],
+      ],
+    };
+
+    // 1. Delete middle segment (index 1) -> splits into 2 valid roads with inherited style
+    const splitRes = deleteRoadSegment(
+      { custom_roads: [longRoad] },
+      emptyBase,
+      "long-1",
+      1,
+      makeId
+    );
+    assert.equal(splitRes.deleted, true);
+    assert.ok(splitRes.splitCreatedRoadId);
+    assert.equal(splitRes.edits.custom_roads?.length, 2);
+    const leftPart = splitRes.edits.custom_roads!.find((r) => r.id === "long-1")!;
+    const rightPart = splitRes.edits.custom_roads!.find(
+      (r) => r.id === splitRes.splitCreatedRoadId
+    )!;
+    assert.equal(leftPart.coordinates.length, 2);
+    assert.equal(rightPart.coordinates.length, 2);
+    assert.equal(rightPart.width, 8);
+    assert.equal(rightPart.road_type, "main");
+    assert.equal(rightPart.name, "ถนนยาว");
+
+    // 2. Delete first segment of a base road with >= 3 points -> stays in road_overrides[id] directly
+    const multiBase = base.features.find((f) => f.geometry.coordinates.length >= 3)!;
+    const baseDelFirst = deleteRoadSegment(
+      {},
+      base,
+      multiBase.properties.id,
+      0,
+      makeId
+    );
+    assert.equal(baseDelFirst.deleted, true);
+    assert.equal(baseDelFirst.splitCreatedRoadId, null);
+    assert.equal(baseDelFirst.edits.hidden_road_ids?.includes(multiBase.properties.id), false);
+    assert.equal(baseDelFirst.edits.custom_roads?.length, 0);
+    assert.equal(
+      baseDelFirst.edits.road_overrides?.[multiBase.properties.id]?.coordinates?.length,
+      multiBase.geometry.coordinates.length - 1
+    );
+
+    // 3. Delete single interior bend vertex -> straightens cleanly
+    const bendRoad: CustomRoad = {
+      id: "bend-1",
+      width: 6,
+      road_type: "internal",
+      coordinates: [
+        [104.158, 17.164],
+        [104.1585, 17.1645],
+        [104.159, 17.164],
+      ],
+    };
+    const bendDel = deleteRoadVertexOrJunction(
+      { custom_roads: [bendRoad] },
+      emptyBase,
+      [104.1585, 17.1645],
+      makeId
+    );
+    assert.equal(bendDel.deleted, true);
+    assert.equal(bendDel.mode, "bend_removed");
+    assert.equal(bendDel.edits.custom_roads![0].coordinates.length, 2);
+
+    // 4. Delete endpoint of a 2-point road -> removes road cleanly (no 1-point road)
+    const twoPt: CustomRoad = {
+      id: "two-pt",
+      width: 6,
+      road_type: "internal",
+      coordinates: [
+        [104.158, 17.164],
+        [104.1585, 17.164],
+      ],
+    };
+    const twoPtDel = deleteRoadVertexOrJunction(
+      { custom_roads: [twoPt] },
+      emptyBase,
+      [104.158, 17.164],
+      makeId
+    );
+    assert.equal(twoPtDel.deleted, true);
+    assert.equal(twoPtDel.mode, "road_removed");
+    assert.equal(twoPtDel.edits.custom_roads?.length, 0);
+
+    // 5. Delete shared junction where a 3-point road [A, J, B] meets a 2-point branch [J, C]
+    //    -> both roads have 0 surviving runs >= 2 points, so BOTH are cleanly deleted!
+    const J: RoadPoint = [104.1585, 17.164];
+    const threePtThru: CustomRoad = {
+      id: "thru-3",
+      width: 6,
+      road_type: "internal",
+      coordinates: [[104.158, 17.164], J, [104.159, 17.164]],
+    };
+    const branch2Pt: CustomRoad = {
+      id: "branch-2",
+      width: 6,
+      road_type: "internal",
+      coordinates: [J, [104.1585, 17.1648]],
+    };
+    const jPreview = computeRoadDeletePreview(
+      mergeVisualRoads(emptyBase, { custom_roads: [threePtThru, branch2Pt] }).features,
+      { kind: "vertex", point: J }
+    );
+    assert.equal(jPreview?.kind, "junction");
+    assert.equal(jPreview?.segments.length, 3);
+
+    const jDel = deleteRoadVertexOrJunction(
+      { custom_roads: [threePtThru, branch2Pt] },
+      emptyBase,
+      J,
+      makeId
+    );
+    assert.equal(jDel.deleted, true);
+    assert.equal(jDel.mode, "junction_deleted");
+    assert.equal(jDel.edits.custom_roads?.length, 0);
+  });
+
+  it("restores all affected roads in 1 atomic Undo/Redo step after shared junction drag and deletion", () => {
+    const emptyBase: RoadCollection = { type: "FeatureCollection", features: [] };
+    const J: RoadPoint = [104.1585, 17.164];
+    const initial: RoadEdits = roadFields({
+      custom_roads: [
+        {
+          id: "u-1",
+          width: 6,
+          road_type: "internal",
+          coordinates: [
+            [104.158, 17.164],
+            [104.1582, 17.164],
+            J,
+            [104.1588, 17.164],
+            [104.159, 17.164],
+          ],
+        },
+        {
+          id: "u-2",
+          width: 6,
+          road_type: "internal",
+          coordinates: [J, [104.1585, 17.165]],
+        },
+      ],
+    });
+
+    // Simulate page.tsx commitRoads / stepRoadHistory atomic stack
+    let state = initial;
+    let undoStack: RoadEdits[] = [];
+    let redoStack: RoadEdits[] = [];
+    const apply = (next: RoadEdits) => {
+      if (sameRoads(state, next)) return;
+      undoStack = [...undoStack, roadFields(state)];
+      redoStack = [];
+      state = roadFields(next);
+    };
+    const undo = () => {
+      const snap = undoStack.at(-1);
+      if (!snap) return;
+      undoStack = undoStack.slice(0, -1);
+      redoStack = [...redoStack, roadFields(state)];
+      state = snap;
+    };
+    const redo = () => {
+      const snap = redoStack.at(-1);
+      if (!snap) return;
+      redoStack = redoStack.slice(0, -1);
+      undoStack = [...undoStack, roadFields(state)];
+      state = snap;
+    };
+
+    // Action 1: Drag shared junction J -> moves both u-1 and u-2 in 1 atomic step
+    const merged1 = mergeVisualRoads(emptyBase, state);
+    const dragged = moveSharedJunctionInEdits(
+      state,
+      emptyBase,
+      findRoadVerticesAtPoint(merged1.features, J),
+      [104.1585, 17.1643],
+      null
+    );
+    assert.equal(dragged.moved, true);
+    apply(dragged.edits);
+    assert.equal(undoStack.length, 1);
+
+    // Undo 1x -> restores BOTH roads to exact initial state
+    undo();
+    assert.equal(sameRoads(state, initial), true);
+    // Redo 1x -> restores BOTH roads to dragged state
+    redo();
+    assert.equal(sameRoads(state, dragged.edits), true);
+
+    // Action 2: Delete shared junction at moved point -> splits u-1 into 2 intact roads and removes u-2
+    let seq = 1;
+    const deleted = deleteRoadVertexOrJunction(
+      state,
+      emptyBase,
+      [104.1585, 17.1643],
+      () => `undo-split-${seq++}`
+    );
+    assert.equal(deleted.deleted, true);
+    assert.equal(deleted.edits.custom_roads?.length, 2); // left & right of u-1; u-2 removed
+    apply(deleted.edits);
+    assert.equal(undoStack.length, 2);
+
+    // Undo 1x -> restores u-1 intact AND u-2 intact simultaneously
+    undo();
+    assert.equal(sameRoads(state, dragged.edits), true);
+    // Undo 2x -> restores original initial state
+    undo();
+    assert.equal(sameRoads(state, initial), true);
   });
 });

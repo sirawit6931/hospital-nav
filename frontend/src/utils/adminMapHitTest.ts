@@ -7,6 +7,7 @@
  */
 
 import type { AdminEditorMode } from "@/components/maps/AdminMapEditor";
+import type { SelectOverrideScope } from "@/utils/selectOverride";
 
 export type WorkspaceMode = "viewer" | "edit";
 
@@ -521,9 +522,10 @@ export interface WalkwayOverlayFocusConfig {
  *   interactivity so no gray state ever lingers.
  */
 export function getWalkwayOverlayFocusConfig(
-  mode: AdminEditorMode
+  mode: AdminEditorMode,
+  selectOverrideScope?: SelectOverrideScope
 ): WalkwayOverlayFocusConfig {
-  if (mode === "edit_roads") {
+  if (mode === "edit_roads" || selectOverrideScope === "roads") {
     return {
       isRoadFocusMode: true,
       lockWalkwaysAndNodes: true,

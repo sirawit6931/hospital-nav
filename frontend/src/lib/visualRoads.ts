@@ -122,6 +122,49 @@ export interface AddBendPointToRoadResult {
   reason?: "road_not_found" | "invalid_line" | "duplicate_vertex";
 }
 
+export interface RoadVertexInfo {
+  roadId: string;
+  vertexIndex: number;
+  point: RoadPoint;
+  isEndpoint: boolean;
+  vertexCount: number;
+}
+
+export interface NearestRoadVertexMatch extends RoadVertexInfo {
+  distanceMeters: number;
+}
+
+export type RoadSnapTarget =
+  | {
+      kind: "vertex";
+      roadId: string;
+      vertexIndex: number;
+      point: RoadPoint;
+      isEndpoint: boolean;
+      vertexCount: number;
+      distanceMeters: number;
+    }
+  | {
+      kind: "segment";
+      roadId: string;
+      segmentIndex: number;
+      insertIndex: number;
+      point: RoadPoint;
+      distanceMeters: number;
+      tooCloseToVertex: boolean;
+    }
+  | {
+      kind: "free";
+      point: RoadPoint;
+    };
+
+export interface CreateConnectedRoadResult {
+  edits: RoadEdits;
+  road: CustomRoad | null;
+  created: boolean;
+  reason?: "invalid_line" | "too_short";
+}
+
 export function validRoadLine(points: readonly (readonly number[])[]): points is RoadPoint[] {
   return Array.isArray(points) && points.length >= 2 &&
     points.every(p => Array.isArray(p) && p.length === 2 &&
@@ -130,12 +173,236 @@ export function validRoadLine(points: readonly (readonly number[])[]): points is
     points.some(p => p[0] !== points[0][0] || p[1] !== points[0][1]);
 }
 
-function approxDistanceMeters(a: RoadPoint, b: RoadPoint): number {
+export function approxRoadDistanceMeters(a: RoadPoint, b: RoadPoint): number {
   const meanLatRad = (((a[1] + b[1]) / 2) * Math.PI) / 180;
   const metersPerDegLng = Math.max(1e-6, 111320 * Math.cos(meanLatRad));
   const dx = (b[0] - a[0]) * metersPerDegLng;
   const dy = (b[1] - a[1]) * 111320;
   return Math.hypot(dx, dy);
+}
+
+/**
+ * Collects all vertices across visible road features for GPU vertex rendering
+ * and snapping/connecting interactions.
+ */
+export function collectVisibleRoadVertices(
+  features: readonly RoadFeature[]
+): RoadVertexInfo[] {
+  const result: RoadVertexInfo[] = [];
+  for (const feature of features) {
+    const roadId = feature.properties?.id;
+    const coords = feature.geometry?.coordinates as RoadPoint[] | undefined;
+    if (!roadId || !coords || !validRoadLine(coords)) continue;
+    const count = coords.length;
+    for (let i = 0; i < count; i++) {
+      result.push({
+        roadId,
+        vertexIndex: i,
+        point: [coords[i][0], coords[i][1]],
+        isEndpoint: i === 0 || i === count - 1,
+        vertexCount: count,
+      });
+    }
+  }
+  return result;
+}
+
+/**
+ * Finds the nearest existing road vertex within `maxDistanceMeters`.
+ * Slightly prefers road endpoints when two candidates are nearly coincident.
+ */
+export function findNearestRoadVertex(
+  features: readonly RoadFeature[],
+  clickPoint: RoadPoint,
+  options?: { maxDistanceMeters?: number; preferEndpoints?: boolean }
+): NearestRoadVertexMatch | null {
+  if (
+    !Array.isArray(clickPoint) ||
+    clickPoint.length !== 2 ||
+    !Number.isFinite(clickPoint[0]) ||
+    !Number.isFinite(clickPoint[1])
+  ) {
+    return null;
+  }
+
+  const maxDist = options?.maxDistanceMeters ?? 8;
+  const preferEndpoints = options?.preferEndpoints !== false;
+  let best: NearestRoadVertexMatch | null = null;
+
+  for (const feature of features) {
+    const roadId = feature.properties?.id;
+    const coords = feature.geometry?.coordinates as RoadPoint[] | undefined;
+    if (!roadId || !coords || !validRoadLine(coords)) continue;
+    const count = coords.length;
+    for (let i = 0; i < count; i++) {
+      const pt = coords[i];
+      const dist = approxRoadDistanceMeters(clickPoint, pt);
+      if (dist > maxDist) continue;
+      const isEndpoint = i === 0 || i === count - 1;
+      if (
+        !best ||
+        dist < best.distanceMeters - 0.25 ||
+        (preferEndpoints &&
+          isEndpoint &&
+          !best.isEndpoint &&
+          Math.abs(dist - best.distanceMeters) <= 0.5)
+      ) {
+        best = {
+          roadId,
+          vertexIndex: i,
+          point: [pt[0], pt[1]],
+          isEndpoint,
+          vertexCount: count,
+          distanceMeters: dist,
+        };
+      }
+    }
+  }
+
+  return best;
+}
+
+/**
+ * Unified snap target resolver for road drawing, 2-point connecting, and point placement.
+ * Priority: existing road vertex > projected point on nearest road segment > free ground point.
+ */
+export function resolveRoadSnapTarget(
+  features: readonly RoadFeature[],
+  clickPoint: RoadPoint,
+  options?: {
+    vertexSnapMeters?: number;
+    segmentSnapMeters?: number;
+    allowSegmentSnap?: boolean;
+    allowFreePoint?: boolean;
+    minVertexDistanceMeters?: number;
+  }
+): RoadSnapTarget | null {
+  if (
+    !Array.isArray(clickPoint) ||
+    clickPoint.length !== 2 ||
+    !Number.isFinite(clickPoint[0]) ||
+    !Number.isFinite(clickPoint[1])
+  ) {
+    return null;
+  }
+
+  const vertexSnapMeters = options?.vertexSnapMeters ?? 6;
+  const segmentSnapMeters = options?.segmentSnapMeters ?? 4.5;
+  const allowSegmentSnap = options?.allowSegmentSnap !== false;
+
+  const vertexHit = findNearestRoadVertex(features, clickPoint, {
+    maxDistanceMeters: vertexSnapMeters,
+  });
+  if (vertexHit) {
+    return {
+      kind: "vertex",
+      ...vertexHit,
+    };
+  }
+
+  if (allowSegmentSnap) {
+    let bestSeg: Extract<RoadSnapTarget, { kind: "segment" }> | null = null;
+    for (const feature of features) {
+      const roadId = feature.properties?.id;
+      const coords = feature.geometry?.coordinates as RoadPoint[] | undefined;
+      if (!roadId || !coords || !validRoadLine(coords)) continue;
+      const match = findNearestRoadSegment(coords, clickPoint, {
+        minVertexDistanceMeters: options?.minVertexDistanceMeters,
+      });
+      if (!match || match.distanceMeters > segmentSnapMeters) continue;
+      if (!bestSeg || match.distanceMeters < bestSeg.distanceMeters) {
+        bestSeg = {
+          kind: "segment",
+          roadId,
+          segmentIndex: match.segmentIndex,
+          insertIndex: match.insertIndex,
+          point: match.point,
+          distanceMeters: match.distanceMeters,
+          tooCloseToVertex: match.tooCloseToVertex,
+        };
+      }
+    }
+    if (bestSeg) {
+      return bestSeg;
+    }
+  }
+
+  if (options?.allowFreePoint) {
+    return {
+      kind: "free",
+      point: [
+        Number(clickPoint[0].toFixed(7)),
+        Number(clickPoint[1].toFixed(7)),
+      ],
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Creates a new custom road connecting `startPoint` to `endPoint` without mutating
+ * `data` or modifying/hiding any existing base or custom road.
+ */
+export function createConnectedRoad(
+  data: RoadEdits,
+  startPoint: RoadPoint,
+  endPoint: RoadPoint,
+  options: {
+    id: string;
+    road_type?: RoadType;
+    width?: number;
+    name?: string;
+    minLengthMeters?: number;
+  }
+): CreateConnectedRoadResult {
+  const roads = roadFields(data);
+  const coordinates: RoadPoint[] = [
+    [startPoint[0], startPoint[1]],
+    [endPoint[0], endPoint[1]],
+  ];
+  if (!validRoadLine(coordinates)) {
+    return {
+      edits: roads,
+      road: null,
+      created: false,
+      reason: "invalid_line",
+    };
+  }
+  const minLen = options.minLengthMeters ?? 0.25;
+  if (approxRoadDistanceMeters(coordinates[0], coordinates[1]) < minLen) {
+    return {
+      edits: roads,
+      road: null,
+      created: false,
+      reason: "too_short",
+    };
+  }
+
+  const roadType: RoadType = options.road_type ?? "internal";
+  const width =
+    options.width !== undefined &&
+    Number.isFinite(options.width) &&
+    options.width > 0
+      ? options.width
+      : ROAD_TYPE_DEFAULT_WIDTH[roadType];
+
+  const road: CustomRoad = {
+    id: options.id,
+    name: options.name ?? "ถนนเชื่อมต่อ",
+    width,
+    road_type: roadType,
+    coordinates,
+  };
+
+  return {
+    edits: {
+      ...roads,
+      custom_roads: [...roads.custom_roads, road],
+    },
+    road,
+    created: true,
+  };
 }
 
 /**
@@ -183,8 +450,8 @@ export function findNearestRoadSegment(
 
     if (!best || distM < best.distanceMeters) {
       const tooCloseToVertex =
-        approxDistanceMeters(projPoint, a) < minVertexDist ||
-        approxDistanceMeters(projPoint, b) < minVertexDist;
+        approxRoadDistanceMeters(projPoint, a) < minVertexDist ||
+        approxRoadDistanceMeters(projPoint, b) < minVertexDist;
       best = {
         segmentIndex: i,
         insertIndex: i + 1,
@@ -391,3 +658,5 @@ for (const group of ["external", "internal"]) {
   }
 }
 export const visualRoadLayerIds = visualRoadLayers.map(l => l.id);
+
+export * from "./roadTopology";
