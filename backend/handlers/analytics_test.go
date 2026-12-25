@@ -340,7 +340,7 @@ func TestAnalyticsRetentionCutoffAndRateLimiter(t *testing.T) {
 	reqIgnore.RemoteAddr = "127.0.0.1:12345"
 	wIgnore := httptest.NewRecorder()
 	r.ServeHTTP(wIgnore, reqIgnore)
-	if wIgnore.Code != http.StatusAccepted {
-		t.Fatalf("expected 202 for ignored blank search with unknown field, got %d", wIgnore.Code)
+	if wIgnore.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for ignored legacy search_no_result with unknown field, got %d", wIgnore.Code)
 	}
 }

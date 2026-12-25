@@ -71,6 +71,11 @@ type AnalyticsEventInput struct {
 	TargetNodeID   *uint  `json:"target_node_id"`
 	OriginNodeID   *uint  `json:"origin_node_id"`
 	SearchQuery    string `json:"search_query"`
+	QueryText      string `json:"query_text"`
+	MatchedCount   int    `json:"matched_count"`
+	TargetType     string `json:"target_type"`
+	TargetID       *uint  `json:"target_id"`
+	TargetLabel    string `json:"target_label"`
 	DeviceOS       string `json:"device_os"`
 	BrowserContext string `json:"browser_context"`
 	MapViewMode    string `json:"map_view_mode"`
@@ -273,6 +278,31 @@ func RecordAnalyticsEvent(c *gin.Context) {
 		return
 	}
 
+	eventType := strings.ToLower(strings.TrimSpace(input.EventType))
+	switch eventType {
+	case "search_submit", "search_select":
+		searchEvt, shouldPersist := normalizeSearchEvent(input, time.Now().UTC())
+		if !shouldPersist {
+			c.Status(http.StatusNoContent)
+			return
+		}
+		if config.DB == nil {
+			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
+			return
+		}
+		if err := config.DB.Create(&searchEvt).Error; err != nil {
+			log.Printf("[Analytics] Failed to insert search event (%s): %v", searchEvt.EventType, err)
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to record event"})
+			return
+		}
+		c.JSON(http.StatusAccepted, gin.H{"status": "accepted"})
+		return
+	case "search_no_result":
+		// Legacy debounced search_no_result events are silently ignored to stop noise ingestion.
+		c.Status(http.StatusNoContent)
+		return
+	}
+
 	evt, shouldPersist, err := normalizeAnalyticsEvent(input, time.Now().UTC())
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
@@ -363,18 +393,20 @@ type AnalyticsSystemStatus struct {
 }
 
 type AnalyticsSummaryResponse struct {
-	Range                 string                      `json:"range"`
-	Timezone              string                      `json:"timezone"`
-	GeneratedAt           string                      `json:"generated_at"`
-	RetentionDays         int                         `json:"retention_days"`
-	KPIs                  AnalyticsKPIs               `json:"kpis"`
-	DailyTrend            []AnalyticsDailyPoint       `json:"daily_trend"`
-	PeakHours             []AnalyticsHourlyPoint      `json:"peak_hours"`
-	TopDestinations       []AnalyticsTopDestination   `json:"top_destinations"`
-	TopQROrigins          []AnalyticsTopQROrigin      `json:"top_qr_origins"`
-	TopZeroResultSearches []AnalyticsZeroResultSearch `json:"top_zero_result_searches"`
-	Breakdowns            AnalyticsBreakdowns         `json:"breakdowns"`
-	SystemStatus          AnalyticsSystemStatus       `json:"system_status"`
+	Range                 string                          `json:"range"`
+	Timezone              string                          `json:"timezone"`
+	GeneratedAt           string                          `json:"generated_at"`
+	RetentionDays         int                             `json:"retention_days"`
+	KPIs                  AnalyticsKPIs                   `json:"kpis"`
+	DailyTrend            []AnalyticsDailyPoint           `json:"daily_trend"`
+	PeakHours             []AnalyticsHourlyPoint          `json:"peak_hours"`
+	TopDestinations       []AnalyticsTopDestination       `json:"top_destinations"`
+	TopQROrigins          []AnalyticsTopQROrigin          `json:"top_qr_origins"`
+	TopZeroResultSearches []AnalyticsZeroResultSearch     `json:"top_zero_result_searches"`
+	TopSelectedSearches   []AnalyticsTopSelectedSearch    `json:"top_selected_searches"`
+	ZeroResultSearches    []AnalyticsZeroResultSearchItem `json:"zero_result_searches"`
+	Breakdowns            AnalyticsBreakdowns             `json:"breakdowns"`
+	SystemStatus          AnalyticsSystemStatus           `json:"system_status"`
 }
 
 func startOfBangkokDay(t time.Time) time.Time {
@@ -709,6 +741,8 @@ func (a *analyticsAccumulator) finalize(
 		TopDestinations:       topDests,
 		TopQROrigins:          topQR,
 		TopZeroResultSearches: topSearches,
+		TopSelectedSearches:   make([]AnalyticsTopSelectedSearch, 0),
+		ZeroResultSearches:    make([]AnalyticsZeroResultSearchItem, 0),
 		Breakdowns:            breakdowns,
 		SystemStatus:          sysStatus,
 	}
@@ -835,6 +869,13 @@ func GetAnalyticsSummary(c *gin.Context) {
 	backfillMissingNodeNames(nodeNames, neededIDs)
 
 	resp := acc.finalize(rangeKey, now, startDay, endDay, nodeNames, sysStatus)
+	topSelected, zeroResults, searchErr := aggregateSearchSummary(config.DB, since)
+	if searchErr != nil {
+		log.Printf("[Analytics] Warning: failed to aggregate search_events summary: %v", searchErr)
+	} else {
+		resp.TopSelectedSearches = topSelected
+		resp.ZeroResultSearches = zeroResults
+	}
 	c.JSON(http.StatusOK, resp)
 }
 

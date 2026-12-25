@@ -24,6 +24,7 @@ import {
   QrCode,
   RefreshCw,
   Satellite,
+  Search,
   SearchX,
   ShieldCheck,
   Smartphone,
@@ -38,6 +39,11 @@ import type {
   AnalyticsSummaryResponse,
 } from "@/lib/analytics";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
+import {
+  formatSearchTargetTypeLabel,
+  getSearchCardTabMeta,
+  type SearchCardTab,
+} from "@/lib/dashboardSearchCard";
 import { isDaytimePeakHour } from "@/utils/adminHelpers";
 
 const RANGE_OPTIONS: { value: AnalyticsRangeKey; label: string }[] = [
@@ -533,6 +539,7 @@ function DashboardSkeleton() {
 export default function AdminDashboardPage() {
   const { showToast } = useAdminToast();
   const [range, setRange] = useState<AnalyticsRangeKey>("7d");
+  const [searchTab, setSearchTab] = useState<SearchCardTab>("popular");
   const [summary, setSummary] = useState<AnalyticsSummaryResponse | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
   const [refreshing, setRefreshing] = useState<boolean>(false);
@@ -605,6 +612,10 @@ export default function AdminDashboardPage() {
   );
   const topQrMax = useMemo(
     () => Math.max(1, ...(summary?.top_qr_origins.map((q) => q.scans) ?? [0])),
+    [summary]
+  );
+  const searchCardMeta = useMemo(
+    () => getSearchCardTabMeta(summary),
     [summary]
   );
 
@@ -952,13 +963,13 @@ export default function AdminDashboardPage() {
                 )}
               </div>
 
-              {/* Zero-Result Searches */}
+              {/* User Searches (2 Tabs: Popular Selected & Zero-Result Submitted) */}
               <div className="bg-white border border-slate-200/80 rounded-xl p-5 flex flex-col gap-3">
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-2 min-w-0">
-                    <SearchX className="w-4 h-4 text-rose-600 shrink-0" />
+                    <Search className="w-4 h-4 text-teal-700 shrink-0" />
                     <h2 className="text-sm font-semibold text-slate-900 truncate">
-                      คำค้นหาที่ไม่พบผลลัพธ์
+                      คำค้นหาจากผู้ใช้
                     </h2>
                   </div>
                   <Link
@@ -969,23 +980,109 @@ export default function AdminDashboardPage() {
                     <ArrowUpRight className="w-3 h-3" />
                   </Link>
                 </div>
-                {summary.top_zero_result_searches.length === 0 ? (
+
+                {/* Compact 2-Tab Switcher */}
+                <div
+                  role="tablist"
+                  aria-label="มุมมองคำค้นหาจากผู้ใช้"
+                  className="grid grid-cols-2 p-0.5 rounded-lg bg-slate-100 border border-slate-200/80"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={searchTab === "popular"}
+                    onClick={() => setSearchTab("popular")}
+                    className={`h-7 px-2 rounded-md text-[11px] font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                      searchTab === "popular"
+                        ? "bg-white text-teal-800 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <span>ค้นหายอดนิยม</span>
+                    {searchCardMeta.popularCount > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-teal-50 text-teal-700 text-[10px] tabular-nums">
+                        {formatNumber(searchCardMeta.popularCount)}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={searchTab === "zero_result"}
+                    onClick={() => setSearchTab("zero_result")}
+                    className={`h-7 px-2 rounded-md text-[11px] font-semibold transition-colors cursor-pointer flex items-center justify-center gap-1.5 ${
+                      searchTab === "zero_result"
+                        ? "bg-white text-rose-700 shadow-2xs"
+                        : "text-slate-600 hover:text-slate-900"
+                    }`}
+                  >
+                    <span>ไม่พบผลลัพธ์</span>
+                    {searchCardMeta.zeroResultCount > 0 && (
+                      <span className="px-1.5 py-0.2 rounded-full bg-rose-50 text-rose-700 text-[10px] tabular-nums">
+                        {formatNumber(searchCardMeta.zeroResultCount)}
+                      </span>
+                    )}
+                  </button>
+                </div>
+
+                {searchTab === "popular" ? (
+                  searchCardMeta.popularItems.length === 0 ? (
+                    <div className="py-8 flex flex-col items-center justify-center text-center gap-1.5">
+                      <Search className="w-6 h-6 text-slate-300" />
+                      <p className="text-xs text-slate-400">{EMPTY_STATE_TEXT}</p>
+                    </div>
+                  ) : (
+                    <ol className="divide-y divide-slate-100">
+                      {searchCardMeta.popularItems.map((item, idx) => (
+                        <li
+                          key={`${item.target_type}-${item.label}`}
+                          className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2"
+                        >
+                          <div className="flex items-start gap-2 min-w-0">
+                            <span className="w-5 h-5 mt-0.5 rounded-md bg-teal-50 text-teal-700 text-[10px] font-semibold flex items-center justify-center shrink-0 tabular-nums">
+                              {idx + 1}
+                            </span>
+                            <div className="min-w-0">
+                              <p className="text-xs font-medium text-slate-800 truncate" title={item.label}>
+                                {item.label}
+                              </p>
+                              <div className="flex items-center gap-1.5 mt-0.5">
+                                <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-600 text-[10px] font-medium">
+                                  {formatSearchTargetTypeLabel(item.target_type)}
+                                </span>
+                                <span className="text-[10px] text-slate-400 truncate">
+                                  ล่าสุด {formatThaiTimestamp(item.last_seen_at)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                          <span className="px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200/80 text-[11px] font-semibold text-teal-700 tabular-nums shrink-0">
+                            {formatNumber(item.count)}
+                          </span>
+                        </li>
+                      ))}
+                    </ol>
+                  )
+                ) : searchCardMeta.zeroResultItems.length === 0 ? (
                   <div className="py-8 flex flex-col items-center justify-center text-center gap-1.5">
                     <CheckCircle2 className="w-6 h-6 text-emerald-500" />
                     <p className="text-xs text-slate-500">ไม่มีคำค้นหาที่ตกหล่นในช่วงเวลานี้</p>
                   </div>
                 ) : (
                   <ul className="divide-y divide-slate-100">
-                    {summary.top_zero_result_searches.map((item) => (
+                    {searchCardMeta.zeroResultItems.map((item) => (
                       <li
-                        key={item.search_query}
+                        key={item.query}
                         className="py-2 first:pt-0 last:pb-0 flex items-center justify-between gap-2"
                       >
                         <div className="min-w-0">
-                          <p className="text-xs font-medium text-slate-800 truncate" title={item.search_query}>
-                            {item.search_query}
-                          </p>
-                          <p className="text-[10px] text-slate-400">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            <SearchX className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                            <p className="text-xs font-medium text-slate-800 truncate" title={item.query}>
+                              {item.query}
+                            </p>
+                          </div>
+                          <p className="text-[10px] text-slate-400 mt-0.5">
                             ล่าสุด {formatThaiTimestamp(item.last_seen_at)}
                           </p>
                         </div>

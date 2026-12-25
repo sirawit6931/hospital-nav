@@ -59,11 +59,12 @@ import {
 import type { MapViewMode } from "@/lib/hospital3d";
 import {
   getOrCreateAnalyticsSessionId,
-  normalizeSearchQuery,
   shouldRecordPageView,
   shouldRecordQrScan,
   shouldTrackAnalyticsContext,
   trackAnalyticsEvent,
+  trackSearchSelect,
+  trackSearchSubmit,
 } from "@/lib/analytics";
 import {
   buildActiveNavigationSteps,
@@ -537,7 +538,6 @@ function HomePageContent() {
   const isMockWalkingRef = useRef<boolean>(false);
   const mapViewModeRef = useRef<MapViewMode>("3d");
   const qrScanTrackedRef = useRef<boolean>(false);
-  const trackedZeroSearchesRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     isNavigatingRef.current = isNavigating;
@@ -4239,7 +4239,10 @@ function HomePageContent() {
     [allBuildings, buildings, handleSelectRoute]
   );
 
-  const handleSearchSubmit = (query: string) => {
+  const handleSearchSubmit = (
+    query: string,
+    options?: { fromQuickChip?: boolean }
+  ) => {
     const trimmed = query.trim();
     setAppliedQuery(trimmed);
     setActiveChipId(null);
@@ -4247,6 +4250,16 @@ function HomePageContent() {
       setActiveFilter("all");
       setPanelView("buildings");
       setSheetDetent("half");
+      if (!options?.fromQuickChip) {
+        const sourceList = allBuildings.length > 0 ? allBuildings : buildings;
+        const matchedCount =
+          sourceList.length > 0
+            ? rankBuildingsByQuery(sourceList, trimmed, categories).length
+            : 0;
+        trackSearchSubmit(trimmed, matchedCount, {
+          isMockGps: mockGpsEnabledRef.current,
+        });
+      }
     }
     if (allBuildings.length === 0) {
       void fetchBuildings(trimmed);
@@ -4268,6 +4281,16 @@ function HomePageContent() {
     fillText: string,
     matchedDepartment?: Department | null
   ) => {
+    const typedQuery = searchInput;
+    trackSearchSelect(
+      {
+        targetType: matchedDepartment ? "department" : "building",
+        targetId: matchedDepartment ? matchedDepartment.id : building.id,
+        targetLabel: fillText,
+        queryText: typedQuery,
+      },
+      { isMockGps: mockGpsEnabledRef.current }
+    );
     setSearchInput(fillText);
     setAppliedQuery(fillText);
     setActiveFilter("all");
@@ -4559,35 +4582,6 @@ function HomePageContent() {
         : null,
     [qrOriginNode, originMode, originBuildingId]
   );
-
-  // Debounced zero-result search tracking (800ms, deduplicated per normalized query per session)
-  useEffect(() => {
-    if (isLoadingBuildings) return;
-    if (allBuildings.length === 0 && buildings.length === 0) return;
-    const normalized = normalizeSearchQuery(searchInput);
-    if (normalized.length < 2 || filteredBuildings.length > 0) return;
-    if (trackedZeroSearchesRef.current.has(normalized)) return;
-
-    const timer = window.setTimeout(() => {
-      if (trackedZeroSearchesRef.current.has(normalized)) return;
-      trackedZeroSearchesRef.current.add(normalized);
-      trackAnalyticsEvent(
-        {
-          event_type: "search_no_result",
-          search_query: normalized,
-        },
-        { isMockGps: mockGpsEnabledRef.current }
-      );
-    }, 800);
-    return () => window.clearTimeout(timer);
-  }, [
-    isLoadingBuildings,
-    allBuildings.length,
-    buildings.length,
-    searchInput,
-    filteredBuildings.length,
-    mockGpsEnabled,
-  ]);
 
   const handleFocusQrStartNode = useCallback(() => {
     if (!activeQrStartNode) return;

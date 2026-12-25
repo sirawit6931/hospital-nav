@@ -125,7 +125,7 @@ interface FloatingSearchOverlayProps {
   activeChipId: string | null;
   gpsStatus: "idle" | "locating" | "ready" | "fallback";
   onChange: (nextValue: string) => void;
-  onSubmit: (query: string) => void;
+  onSubmit: (query: string, options?: { fromQuickChip?: boolean }) => void;
   onClear: () => void;
   onFocusSearch?: () => void;
   onSelectSuggestion: (
@@ -354,7 +354,8 @@ export default function FloatingSearchOverlay({
           <Search className="w-4 h-4 text-[#52635D] shrink-0 mr-1.5 pointer-events-none" />
 
           <input
-            type="text"
+            type="search"
+            enterKeyHint="search"
             value={value}
             suppressHydrationWarning
             onFocus={() => {
@@ -380,7 +381,7 @@ export default function FloatingSearchOverlay({
             aria-expanded={dropdownOpen}
             aria-autocomplete="list"
             autoComplete="off"
-            className="flex-1 min-w-0 bg-transparent text-[16px] sm:text-sm leading-relaxed font-medium text-[#1A2421] placeholder:text-[#52635D] focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-[16px] sm:text-sm leading-relaxed font-medium text-[#1A2421] placeholder:text-[#52635D] focus:outline-none [&::-webkit-search-cancel-button]:appearance-none"
           />
 
           {value ? (
@@ -455,7 +456,7 @@ export default function FloatingSearchOverlay({
                         type="button"
                         onClick={() => {
                           onChange(displayTerm);
-                          onSubmit(displayTerm);
+                          onSubmit(displayTerm, { fromQuickChip: true });
                           setDropdownOpen(false);
                         }}
                         className="h-8 px-3 rounded-full bg-slate-100/90 hover:bg-teal-50 text-[13px] font-semibold text-[#2D3B37] hover:text-[#0F766E] transition-colors cursor-pointer whitespace-nowrap"

@@ -596,6 +596,7 @@ func MigrateAndSeedAdminTables() error {
 		&models.Announcement{},
 		&models.AuditLog{},
 		&models.AnalyticsEvent{},
+		&models.SearchEvent{},
 		&models.UserFeedback{},
 	); err != nil {
 		return fmt.Errorf("failed to auto-migrate admin tables: %w", err)
@@ -603,6 +604,10 @@ func MigrateAndSeedAdminTables() error {
 
 	if err := DB.Exec(`CREATE INDEX IF NOT EXISTS idx_analytics_events_created_type ON analytics_events (created_at, event_type)`).Error; err != nil {
 		return fmt.Errorf("failed to create analytics composite index: %w", err)
+	}
+
+	if err := DB.Exec(`CREATE INDEX IF NOT EXISTS idx_search_events_created_type ON search_events (created_at, event_type)`).Error; err != nil {
+		return fmt.Errorf("failed to create search_events composite index: %w", err)
 	}
 
 	if err := DB.Exec(`CREATE INDEX IF NOT EXISTS idx_user_feedbacks_created_status ON user_feedbacks (created_at DESC, status)`).Error; err != nil {
@@ -1533,9 +1538,61 @@ func PruneStaleAdminSessions() (int64, error) {
 // AnalyticsRetentionDays defines how many days raw anonymous analytics events are retained.
 const AnalyticsRetentionDays = 180
 
+// SearchEventRetentionDays defines how many days intentional user search events are retained.
+const SearchEventRetentionDays = 90
+
+// SearchEventMaxRows defines the hard row cap for the search_events table.
+const SearchEventMaxRows = 20000
+
 // AnalyticsRetentionCutoff returns the timestamp before which analytics_events rows are eligible for pruning.
 func AnalyticsRetentionCutoff(now time.Time) time.Time {
 	return now.UTC().AddDate(0, 0, -AnalyticsRetentionDays)
+}
+
+// SearchEventRetentionCutoff returns the timestamp before which search_events rows are eligible for pruning.
+func SearchEventRetentionCutoff(now time.Time) time.Time {
+	return now.UTC().AddDate(0, 0, -SearchEventRetentionDays)
+}
+
+// PruneSearchEvents deletes search_events older than 90 days and trims oldest rows above maxRows.
+func PruneSearchEvents(db *gorm.DB, maxRows int, nowOverride ...time.Time) (int64, int64, error) {
+	if db == nil {
+		return 0, 0, errors.New("database connection is not initialized")
+	}
+	now := time.Now().UTC()
+	if len(nowOverride) > 0 && !nowOverride[0].IsZero() {
+		now = nowOverride[0].UTC()
+	}
+	cutoff := SearchEventRetentionCutoff(now)
+
+	ageRes := db.Exec(`DELETE FROM search_events WHERE created_at < ?`, cutoff)
+	if ageRes.Error != nil {
+		return 0, 0, fmt.Errorf("failed to prune search_events older than %d days: %w", SearchEventRetentionDays, ageRes.Error)
+	}
+	deletedByAge := ageRes.RowsAffected
+
+	var deletedByCap int64
+	if maxRows > 0 {
+		capRes := db.Exec(`
+			DELETE FROM search_events
+			WHERE id IN (
+				SELECT id
+				FROM search_events
+				ORDER BY created_at DESC, id DESC
+				OFFSET ?
+			)
+		`, maxRows)
+		if capRes.Error != nil {
+			return deletedByAge, 0, fmt.Errorf("failed to enforce search_events row cap (%d): %w", maxRows, capRes.Error)
+		}
+		deletedByCap = capRes.RowsAffected
+	}
+
+	if deletedByAge > 0 || deletedByCap > 0 {
+		log.Printf("[Retention] Cleaned up search_events: %d older than %d days, %d over %d-row cap",
+			deletedByAge, SearchEventRetentionDays, deletedByCap, maxRows)
+	}
+	return deletedByAge, deletedByCap, nil
 }
 
 // PruneOldAnalyticsEvents deletes raw analytics_events rows older than 180 days.
@@ -1575,10 +1632,14 @@ func StartAnalyticsRetentionWorker(ctx context.Context, interval time.Duration) 
 		if _, err := PruneOldAnalyticsEvents(); err != nil {
 			log.Printf("[Retention] Warning: analytics cleanup failed: %v", err)
 		}
+		if _, _, err := PruneSearchEvents(DB, SearchEventMaxRows); err != nil {
+			log.Printf("[Retention] Warning: search_events cleanup failed: %v", err)
+		}
 	}
 
 	go func() {
-		log.Printf("[Retention] Analytics retention worker started (cutoff: %d days, interval: %s)", AnalyticsRetentionDays, interval)
+		log.Printf("[Retention] Analytics retention worker started (analytics: %d days, search_events: %d days / max %d rows, interval: %s)",
+			AnalyticsRetentionDays, SearchEventRetentionDays, SearchEventMaxRows, interval)
 		runOnce()
 
 		ticker := time.NewTicker(interval)

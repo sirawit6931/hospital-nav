@@ -103,7 +103,8 @@ export default function BuildingSearchBar({
         <div className="relative flex-1 min-w-0">
           <Search className="w-5 h-5 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
-            type="text"
+            type="search"
+            enterKeyHint="search"
             value={value}
             onFocus={() => setIsOpen(true)}
             onChange={(e) => {
@@ -119,7 +120,7 @@ export default function BuildingSearchBar({
             aria-expanded={isOpen}
             aria-autocomplete="list"
             autoComplete="off"
-            className="w-full min-h-[48px] pl-11 pr-10 rounded-xl bg-white border border-slate-200 text-sm text-[#0F172A] placeholder:text-slate-400 focus:outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-teal-600/15"
+            className="w-full min-h-[48px] pl-11 pr-10 rounded-xl bg-white border border-slate-200 text-sm text-[#0F172A] placeholder:text-slate-400 focus:outline-none focus:border-[#0F766E] focus:ring-2 focus:ring-teal-600/15 [&::-webkit-search-cancel-button]:appearance-none"
           />
           {value && (
             <button

@@ -2,6 +2,8 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
   PAGE_VIEW_DEDUP_MS,
+  SEARCH_EVENT_DEDUP_MS,
+  containsClientPDPAIdentifierDigits,
   detectBrowserContext,
   detectDeviceOs,
   getOrCreateAnalyticsSessionId,
@@ -9,8 +11,11 @@ import {
   normalizeMapViewMode,
   normalizeSearchQuery,
   resolveAnalyticsEndpoint,
+  sanitizeClientSearchQuery,
+  sanitizeClientTargetLabel,
   shouldRecordPageView,
   shouldRecordQrScan,
+  shouldRecordSearchEvent,
   shouldTrackAnalyticsContext,
   type StorageLike,
 } from "../lib/analytics";
@@ -141,10 +146,58 @@ describe("analytics helpers", () => {
     );
   });
 
-  it("normalizes search queries with trim, whitespace collapse, lowercase, and 120-char cap", () => {
+  it("normalizes search queries with trim, whitespace collapse, lowercase, and 80-char cap", () => {
     assert.equal(normalizeSearchQuery("   "), "");
     assert.equal(normalizeSearchQuery("  CT   Scan  2F "), "ct scan 2f");
-    assert.equal(normalizeSearchQuery("ก".repeat(150)).length, 120);
+    assert.equal(normalizeSearchQuery("ก".repeat(150)).length, 80);
+  });
+
+  it("filters noise and PDPA-sensitive identifiers on client search queries", () => {
+    assert.equal(sanitizeClientSearchQuery("ก"), "");
+    assert.equal(sanitizeClientSearchQuery("a"), "");
+    assert.equal(sanitizeClientSearchQuery("กขคง".repeat(20) + "จ"), "");
+    assert.equal(sanitizeClientSearchQuery("กขคง".repeat(20)).length, 80);
+    assert.equal(sanitizeClientSearchQuery("งงงงงงง"), "");
+    assert.equal(sanitizeClientSearchQuery("aaaaa"), "");
+    assert.equal(sanitizeClientSearchQuery("aaaa"), "aaaa");
+    assert.equal(sanitizeClientSearchQuery("--- ???"), "");
+    assert.equal(sanitizeClientSearchQuery("0812345678"), "");
+    assert.equal(sanitizeClientSearchQuery("081-234-5678"), "");
+    assert.equal(sanitizeClientSearchQuery("081 234 5678"), "");
+    assert.equal(sanitizeClientSearchQuery("081.234.5678"), "");
+    assert.equal(sanitizeClientSearchQuery("08/123/4567"), "");
+    assert.equal(sanitizeClientSearchQuery("HN 1234567"), "");
+    assert.equal(sanitizeClientSearchQuery("๐๘๑-๒๓๔-๕๖๗๘"), "");
+    assert.equal(containsClientPDPAIdentifierDigits("ตึก 10 ชั้น"), false);
+    assert.equal(sanitizeClientSearchQuery("  ตึก   10  ชั้น "), "ตึก 10 ชั้น");
+    assert.equal(sanitizeClientSearchQuery("  MRI   Center "), "mri center");
+    assert.equal(sanitizeClientTargetLabel("อาคารร่มเย็น (ตึก 10 ชั้น)"), "อาคารร่มเย็น (ตึก 10 ชั้น)");
+    assert.equal(sanitizeClientTargetLabel("081-234-5678"), "");
+  });
+
+  it("deduplicates identical search events within 30 seconds per session", () => {
+    const storage = createMemoryStorage();
+    const t0 = 1_700_000_000_000;
+
+    assert.equal(shouldRecordSearchEvent("submit:รังสี", t0, storage), true);
+    assert.equal(shouldRecordSearchEvent("submit:รังสี", t0 + 1_000, storage), false);
+    assert.equal(
+      shouldRecordSearchEvent("submit:รังสี", t0 + SEARCH_EVENT_DEDUP_MS - 1, storage),
+      false
+    );
+    assert.equal(
+      shouldRecordSearchEvent("submit:รังสี", t0 + SEARCH_EVENT_DEDUP_MS, storage),
+      true
+    );
+    // Different key is not blocked by previous key
+    assert.equal(
+      shouldRecordSearchEvent("select:building:12:ตึกร่มเย็น", t0 + 5_000, storage),
+      true
+    );
+    assert.equal(
+      shouldRecordSearchEvent("select:building:12:ตึกร่มเย็น", t0 + 10_000, storage),
+      false
+    );
   });
 
   it("normalizes map view mode (including street -> road)", () => {

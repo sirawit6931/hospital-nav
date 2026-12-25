@@ -324,6 +324,24 @@ func (AnalyticsEvent) TableName() string {
 	return "analytics_events"
 }
 
+// SearchEvent stores anonymous, PDPA-safe intentional user search actions
+// ('search_submit' and 'search_select') in the `search_events` table.
+// Never stores IP addresses, GPS coordinates, User-Agent, or personal identifiers.
+type SearchEvent struct {
+	ID           uint      `gorm:"primaryKey;column:id" json:"id"`
+	EventType    string    `gorm:"column:event_type;type:varchar(24);not null;index;index:idx_search_events_created_type,priority:2" json:"event_type"`
+	QueryText    string    `gorm:"column:query_text;type:varchar(80);not null;default:''" json:"query_text,omitempty"`
+	MatchedCount int       `gorm:"column:matched_count;not null;default:0" json:"matched_count"`
+	TargetType   string    `gorm:"column:target_type;type:varchar(24);not null;default:''" json:"target_type,omitempty"`
+	TargetID     *uint     `gorm:"column:target_id" json:"target_id,omitempty"`
+	TargetLabel  string    `gorm:"column:target_label;type:varchar(160);not null;default:''" json:"target_label,omitempty"`
+	CreatedAt    time.Time `gorm:"column:created_at;autoCreateTime;index;index:idx_search_events_created_type,priority:1" json:"created_at"`
+}
+
+func (SearchEvent) TableName() string {
+	return "search_events"
+}
+
 // UserFeedback stores anonymous, PDPA-safe user feedback and issue reports
 // in the `user_feedbacks` table. Never stores IP addresses, GPS coordinates, or User-Agent.
 type UserFeedback struct {

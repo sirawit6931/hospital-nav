@@ -5,8 +5,11 @@ export const ANALYTICS_ENDPOINT = "/api/analytics/event";
 export const ANALYTICS_SESSION_ID_KEY = "hospital-nav:analytics-session-id:v1";
 export const ANALYTICS_LAST_PAGE_VIEW_KEY = "hospital-nav:analytics-last-pv:v1";
 export const ANALYTICS_QR_SCANS_KEY = "hospital-nav:analytics-qr-scans:v1";
+export const ANALYTICS_SEARCH_DEDUP_KEY = "hospital-nav:analytics-search-dedup:v1";
 export const PAGE_VIEW_DEDUP_MS = 30 * 60 * 1000; // 30 minutes
-export const MAX_SEARCH_QUERY_LENGTH = 120;
+export const SEARCH_EVENT_DEDUP_MS = 30 * 1000; // 30 seconds
+export const MAX_SEARCH_QUERY_LENGTH = 80;
+export const MIN_SEARCH_QUERY_LENGTH = 2;
 
 export type AnalyticsEventType =
   | "page_view"
@@ -15,7 +18,11 @@ export type AnalyticsEventType =
   | "nav_start"
   | "nav_sim_start"
   | "manual_step_mode"
-  | "search_no_result";
+  | "search_no_result"
+  | "search_submit"
+  | "search_select";
+
+export type SearchTargetType = "building" | "department" | "service";
 
 export type AnalyticsDeviceOs = "android" | "ios" | "desktop" | "other";
 
@@ -35,6 +42,11 @@ export interface TrackAnalyticsEventInput {
   target_node_id?: number | null;
   origin_node_id?: number | null;
   search_query?: string | null;
+  query_text?: string | null;
+  matched_count?: number | null;
+  target_type?: SearchTargetType | null;
+  target_id?: number | null;
+  target_label?: string | null;
   map_view_mode?: string | null;
 }
 
@@ -97,6 +109,19 @@ export interface AnalyticsZeroResultSearch {
   last_seen_at: string;
 }
 
+export interface AnalyticsTopSelectedSearch {
+  label: string;
+  target_type: SearchTargetType | string;
+  count: number;
+  last_seen_at: string;
+}
+
+export interface AnalyticsZeroResultSearchItem {
+  query: string;
+  count: number;
+  last_seen_at: string;
+}
+
 export interface AnalyticsBreakdownItem {
   key: string;
   count: number;
@@ -127,6 +152,8 @@ export interface AnalyticsSummaryResponse {
   top_destinations: AnalyticsTopDestination[];
   top_qr_origins: AnalyticsTopQROrigin[];
   top_zero_result_searches: AnalyticsZeroResultSearch[];
+  top_selected_searches: AnalyticsTopSelectedSearch[];
+  zero_result_searches: AnalyticsZeroResultSearchItem[];
   breakdowns: AnalyticsBreakdowns;
   system_status: AnalyticsSystemStatus;
 }
@@ -241,6 +268,145 @@ export function normalizeSearchQuery(query: string): string {
   return chars.length <= MAX_SEARCH_QUERY_LENGTH
     ? collapsed
     : chars.slice(0, MAX_SEARCH_QUERY_LENGTH).join("");
+}
+
+const DIGIT_REGEX = /[0-9\u0E50-\u0E59]/;
+const PDPA_SEP_REGEX = /[\s./-]/;
+const LETTER_OR_DIGIT_REGEX = /[\p{L}\p{N}]/u;
+
+/**
+ * Returns true if input contains 7 or more consecutive digits (ASCII or Thai digits),
+ * allowing '-', '.', '/', or whitespace separators between digits (phone/HN/ID numbers).
+ */
+export function containsClientPDPAIdentifierDigits(input: string): boolean {
+  if (!input || typeof input !== "string") return false;
+  let streak = 0;
+  for (const ch of Array.from(input)) {
+    if (DIGIT_REGEX.test(ch)) {
+      streak += 1;
+      if (streak >= 7) return true;
+    } else if (streak > 0 && PDPA_SEP_REGEX.test(ch)) {
+      continue;
+    } else {
+      streak = 0;
+    }
+  }
+  return false;
+}
+
+function hasExcessiveRepeatedChars(input: string, maxStreak = 4): boolean {
+  let prev = "";
+  let streak = 0;
+  for (const ch of Array.from(input)) {
+    const norm = ch.toLowerCase();
+    if (streak > 0 && norm === prev) {
+      streak += 1;
+      if (streak > maxStreak) return true;
+    } else {
+      prev = norm;
+      streak = 1;
+    }
+  }
+  return false;
+}
+
+/**
+ * Client-side pre-filter mirroring backend sanitization & PDPA rules.
+ * Returns empty string when the query should be rejected (noise or PII).
+ */
+export function sanitizeClientSearchQuery(raw: string): string {
+  if (!raw || typeof raw !== "string") return "";
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (!collapsed) return "";
+  const chars = Array.from(collapsed);
+  if (
+    chars.length < MIN_SEARCH_QUERY_LENGTH ||
+    chars.length > MAX_SEARCH_QUERY_LENGTH
+  ) {
+    return "";
+  }
+  if (!LETTER_OR_DIGIT_REGEX.test(collapsed)) return "";
+  if (hasExcessiveRepeatedChars(collapsed, 4)) return "";
+  if (containsClientPDPAIdentifierDigits(collapsed)) return "";
+  return collapsed.toLowerCase();
+}
+
+export function sanitizeClientTargetLabel(raw: string): string {
+  if (!raw || typeof raw !== "string") return "";
+  const collapsed = raw.trim().replace(/\s+/g, " ");
+  if (!collapsed) return "";
+  const chars = Array.from(collapsed);
+  if (chars.length < MIN_SEARCH_QUERY_LENGTH || chars.length > 160) return "";
+  if (!LETTER_OR_DIGIT_REGEX.test(collapsed)) return "";
+  if (containsClientPDPAIdentifierDigits(collapsed)) return "";
+  return collapsed;
+}
+
+const inMemorySearchDedup = new Map<string, number>();
+const MAX_STORED_SEARCH_DEDUP_KEYS = 40;
+
+/**
+ * Deduplicates identical search events within a 30-second window per session.
+ */
+export function shouldRecordSearchEvent(
+  dedupKey: string,
+  nowMs: number = Date.now(),
+  storageOverride?: StorageLike | null
+): boolean {
+  const key = typeof dedupKey === "string" ? dedupKey.trim() : "";
+  if (!key || !Number.isFinite(nowMs)) return false;
+
+  const storage = getSafeSessionStorage(storageOverride);
+  if (storage) {
+    try {
+      const raw = storage.getItem(ANALYTICS_SEARCH_DEDUP_KEY);
+      let entries: Record<string, number> = {};
+      if (raw) {
+        const parsed: unknown = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          entries = parsed as Record<string, number>;
+        }
+      }
+      const lastMs = entries[key];
+      if (
+        typeof lastMs === "number" &&
+        Number.isFinite(lastMs) &&
+        nowMs - lastMs < SEARCH_EVENT_DEDUP_MS
+      ) {
+        return false;
+      }
+      // Prune expired entries and cap size
+      const nextEntries: Record<string, number> = {};
+      const validPairs = Object.entries(entries).filter(
+        ([, ts]) =>
+          typeof ts === "number" &&
+          Number.isFinite(ts) &&
+          nowMs - ts < SEARCH_EVENT_DEDUP_MS
+      );
+      for (const [k, ts] of validPairs.slice(-(MAX_STORED_SEARCH_DEDUP_KEYS - 1))) {
+        nextEntries[k] = ts;
+      }
+      nextEntries[key] = nowMs;
+      storage.setItem(ANALYTICS_SEARCH_DEDUP_KEY, JSON.stringify(nextEntries));
+      return true;
+    } catch {
+      // Fall through to in-memory dedup
+    }
+  }
+
+  const memLast = inMemorySearchDedup.get(key);
+  if (memLast !== undefined && nowMs - memLast < SEARCH_EVENT_DEDUP_MS) {
+    return false;
+  }
+  inMemorySearchDedup.set(key, nowMs);
+  if (inMemorySearchDedup.size > MAX_STORED_SEARCH_DEDUP_KEYS) {
+    for (const [k, ts] of inMemorySearchDedup.entries()) {
+      if (nowMs - ts >= SEARCH_EVENT_DEDUP_MS) {
+        inMemorySearchDedup.delete(k);
+      }
+    }
+  }
+  return true;
 }
 
 /**
@@ -429,6 +595,27 @@ export function trackAnalyticsEvent(
       wirePayload.search_query = normalizedQuery;
     }
 
+    if (typeof payload.query_text === "string" && payload.query_text.trim()) {
+      wirePayload.query_text = payload.query_text.trim();
+    }
+    if (
+      typeof payload.matched_count === "number" &&
+      Number.isFinite(payload.matched_count) &&
+      payload.matched_count >= 0
+    ) {
+      wirePayload.matched_count = Math.floor(payload.matched_count);
+    }
+    if (payload.target_type) {
+      wirePayload.target_type = payload.target_type;
+    }
+    const searchTargetId = toPositiveInt(payload.target_id);
+    if (searchTargetId !== undefined) {
+      wirePayload.target_id = searchTargetId;
+    }
+    if (typeof payload.target_label === "string" && payload.target_label.trim()) {
+      wirePayload.target_label = payload.target_label.trim();
+    }
+
     const mode = normalizeMapViewMode(payload.map_view_mode);
     if (mode !== undefined) wirePayload.map_view_mode = mode;
 
@@ -470,4 +657,65 @@ export function trackAnalyticsEvent(
     // Fail silently — never disrupt navigation
   }
   return false;
+}
+
+/**
+ * Type 1 intentional search event: user pressed Enter or tapped Search on mobile keyboard.
+ * Pre-filtered for noise/PDPA and deduplicated for 30 seconds per session.
+ */
+export function trackSearchSubmit(
+  queryText: string,
+  matchedCount: number,
+  options?: TrackAnalyticsOptions
+): boolean {
+  const cleanQuery = sanitizeClientSearchQuery(queryText);
+  if (!cleanQuery) return false;
+  const dedupKey = `submit:${cleanQuery}`;
+  if (!shouldRecordSearchEvent(dedupKey)) return false;
+
+  return trackAnalyticsEvent(
+    {
+      event_type: "search_submit",
+      query_text: cleanQuery,
+      matched_count: Math.max(0, Math.floor(matchedCount)),
+    },
+    options
+  );
+}
+
+export interface TrackSearchSelectInput {
+  targetType: SearchTargetType;
+  targetId?: number | null;
+  targetLabel: string;
+  queryText?: string | null;
+}
+
+/**
+ * Type 2 intentional search event: user clicked a suggestion item from the dropdown.
+ * Deduplicated for 30 seconds per session; invalid query_text is stripped while preserving target_label.
+ */
+export function trackSearchSelect(
+  input: TrackSearchSelectInput,
+  options?: TrackAnalyticsOptions
+): boolean {
+  const cleanLabel = sanitizeClientTargetLabel(input.targetLabel);
+  if (!cleanLabel) return false;
+  const targetId = toPositiveInt(input.targetId);
+  const dedupKey = `select:${input.targetType}:${targetId ?? ""}:${cleanLabel.toLowerCase()}`;
+  if (!shouldRecordSearchEvent(dedupKey)) return false;
+
+  const cleanQuery = input.queryText
+    ? sanitizeClientSearchQuery(input.queryText)
+    : "";
+
+  return trackAnalyticsEvent(
+    {
+      event_type: "search_select",
+      target_type: input.targetType,
+      target_id: targetId ?? null,
+      target_label: cleanLabel,
+      query_text: cleanQuery || undefined,
+    },
+    options
+  );
 }
