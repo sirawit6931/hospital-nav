@@ -195,6 +195,9 @@ type WalkwayLineOverride struct {
 
 // Map3DOverridesPayload stores all admin 3D building edits, added wings, campus elements, groups, and walkway lines.
 type Map3DOverridesPayload struct {
+	HiddenRoadIDs        []string                      `json:"hidden_road_ids,omitempty"`
+	RoadOverrides        map[string]RoadOverride       `json:"road_overrides,omitempty"`
+	CustomRoads          []CustomRoad                  `json:"custom_roads,omitempty"`
 	Overrides            map[string]Building3DOverride `json:"overrides"`
 	CustomParts          []Custom3DPart                `json:"custom_parts"`
 	CustomElements       []CustomMapElement            `json:"custom_elements,omitempty"`
@@ -305,6 +308,9 @@ func validateFiniteRange(val, minVal, maxVal float64, label string) error {
 // validateMap3DPayloadDimensions rejects clearly corrupted values (NaN, Inf, negative heights,
 // or extreme dimensions) while safely allowing 0-height/flat and legacy items.
 func validateMap3DPayloadDimensions(payload Map3DOverridesPayload) error {
+	if err := validateVisualRoads(payload); err != nil {
+		return err
+	}
 	for id, ov := range payload.Overrides {
 		if err := validateFiniteRange(ov.Height, 0, maxMap3DHeightM, fmt.Sprintf("ความสูงของตึก %s", id)); err != nil {
 			return err
@@ -1082,6 +1088,9 @@ func cloneMap3DOverridesFile(srcVersionID, dstVersionID uint, oldToNewNodeID map
 
 	return writeMap3DPayloadUnlocked(map3DVersionFilePath(dstVersionID), Map3DOverridesPayload{
 		Overrides:            clonedOverrides,
+		HiddenRoadIDs:        payload.HiddenRoadIDs,
+		RoadOverrides:        payload.RoadOverrides,
+		CustomRoads:          payload.CustomRoads,
 		CustomParts:          clonedParts,
 		CustomElements:       payload.CustomElements,
 		HiddenElementIDs:     payload.HiddenElementIDs,
@@ -1134,6 +1143,57 @@ func GetMap3DOverrides(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, payload)
+}
+
+// Road-only saves must not normalize buildings or enqueue writes to the navigation graph.
+func prepareMap3DSave(previous, payload Map3DOverridesPayload) ([]map3DNodeSync, []map3DNodeCreate, error) {
+	if onlyVisualRoadsChanged(previous, payload) {
+		return nil, nil, nil
+	}
+	nodeUpdates, err := collectMap3DNodeSync(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Normalize optional per-block opacity into safe [0.1, 1.0] range
+	for k, ov := range payload.Overrides {
+		if ov.Opacity != nil {
+			v := *ov.Opacity
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				ov.Opacity = nil
+			} else {
+				if v < 0.1 {
+					v = 0.1
+				} else if v > 1.0 {
+					v = 1.0
+				}
+				v = math.Round(v*100) / 100
+				ov.Opacity = &v
+			}
+			payload.Overrides[k] = ov
+		}
+	}
+	for i := range payload.CustomParts {
+		if payload.CustomParts[i].Opacity != nil {
+			v := *payload.CustomParts[i].Opacity
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				payload.CustomParts[i].Opacity = nil
+			} else {
+				if v < 0.1 {
+					v = 0.1
+				} else if v > 1.0 {
+					v = 1.0
+				}
+				v = math.Round(v*100) / 100
+				payload.CustomParts[i].Opacity = &v
+			}
+		}
+	}
+
+	nodeCreates, err := collectMap3DNodeCreates(payload)
+	if err != nil {
+		return nil, nil, err
+	}
+	return nodeUpdates, nodeCreates, nil
 }
 
 // SaveMap3DOverrides persists admin 3D building customizations & custom extruded wings
@@ -1189,51 +1249,6 @@ func SaveMap3DOverrides(c *gin.Context) {
 		payload.HiddenWalkwayLineIDs = []string{}
 	}
 
-	nodeUpdates, err := collectMap3DNodeSync(payload)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
-	// Normalize optional per-block opacity into safe [0.1, 1.0] range
-	for k, ov := range payload.Overrides {
-		if ov.Opacity != nil {
-			v := *ov.Opacity
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				ov.Opacity = nil
-			} else {
-				if v < 0.1 {
-					v = 0.1
-				} else if v > 1.0 {
-					v = 1.0
-				}
-				v = math.Round(v*100) / 100
-				ov.Opacity = &v
-			}
-			payload.Overrides[k] = ov
-		}
-	}
-	for i := range payload.CustomParts {
-		if payload.CustomParts[i].Opacity != nil {
-			v := *payload.CustomParts[i].Opacity
-			if math.IsNaN(v) || math.IsInf(v, 0) {
-				payload.CustomParts[i].Opacity = nil
-			} else {
-				if v < 0.1 {
-					v = 0.1
-				} else if v > 1.0 {
-					v = 1.0
-				}
-				v = math.Round(v*100) / 100
-				payload.CustomParts[i].Opacity = &v
-			}
-		}
-	}
-
-	nodeCreates, err := collectMap3DNodeCreates(payload)
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
-	}
 	syncLegacyFile := false
 
 	map3DMu.Lock()
@@ -1256,6 +1271,14 @@ func SaveMap3DOverrides(c *gin.Context) {
 		map3DMu.Unlock()
 		log.Printf("[Map3D] Refusing to overwrite unreadable/corrupt 3D overrides for version #%d: %v", versionID, prevReadErr)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "ไฟล์ข้อมูลโมเดล 3D เดิมเสียหายหรือไม่สามารถอ่านได้ จึงระงับการบันทึกเพื่อป้องกันข้อมูลสูญหาย"})
+		return
+	}
+	// Older clients omit these keys. Explicit empty arrays/maps clear saved edits.
+	preserveMissingRoads(&payload, previousPayload)
+	nodeUpdates, nodeCreates, err := prepareMap3DSave(previousPayload, payload)
+	if err != nil {
+		map3DMu.Unlock()
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 	previousFile, previousFileErr := os.ReadFile(versionFilePath)
@@ -1452,13 +1475,14 @@ func SaveMap3DOverrides(c *gin.Context) {
 				BadgeText:   "MAP 3D",
 				TargetTitle: fmt.Sprintf("แผนที่ 3D เวอร์ชัน #%d", versionID),
 				Summary: fmt.Sprintf(
-					"บันทึกโมเดล 3D (rev: %s · ตึกปรับแต่ง %d · ชิ้นส่วนเสริม %d · กลุ่ม %d · องค์ประกอบ %d · ทางเชื่อม %d)",
+					"บันทึกโมเดล 3D (rev: %s · ตึกปรับแต่ง %d · ชิ้นส่วนเสริม %d · กลุ่ม %d · องค์ประกอบ %d · ทางเชื่อม %d · ถนนเปลี่ยน %d)",
 					savedRevision,
 					len(payload.Overrides),
 					len(payload.CustomParts),
 					len(payload.Groups),
 					len(payload.CustomElements),
 					len(payload.WalkwayLines),
+					countRoadChanges(previousPayload, payload),
 				),
 				Before: nil,
 				After: gin.H{
@@ -1469,6 +1493,7 @@ func SaveMap3DOverrides(c *gin.Context) {
 					"groups_count":    len(payload.Groups),
 					"custom_elements": len(payload.CustomElements),
 					"walkway_lines":   len(payload.WalkwayLines),
+					"roads_changed":   countRoadChanges(previousPayload, payload),
 					"synced_nodes":    len(changedNodes),
 					"created_nodes":   len(createdNodes),
 				},

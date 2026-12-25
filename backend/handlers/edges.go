@@ -19,9 +19,23 @@ import (
 // PublicWalkwayEdge is a lightweight read-only representation of an active routing edge
 // for rendering the ground-level hospital walkway/road network on the public map.
 type PublicWalkwayEdge struct {
-	ID   uint       `json:"id"`
-	From [2]float64 `json:"from"`
-	To   [2]float64 `json:"to"`
+	ID           uint       `json:"id"`
+	From         [2]float64 `json:"from"`
+	To           [2]float64 `json:"to"`
+	FromBuilding bool       `json:"from_building,omitempty"`
+	ToBuilding   bool       `json:"to_building,omitempty"`
+	Hidden       bool       `json:"hidden,omitempty"`
+	Indoor       bool       `json:"indoor,omitempty"`
+}
+
+// Only affects drawing. filterEffectiveActiveEdges already pruned closed entrance
+// spurs; remaining entrance nodes can still carry through traffic.
+func hiddenWalkwayNode(n models.MapNode) bool {
+	return !n.IsActive && n.NodeType != "building_entrance"
+}
+
+func indoorWalkwayNode(n models.MapNode) bool {
+	return n.NodeType == "indoor_walkway" || isUpperFloor(n.Floor)
 }
 
 func isValidWalkwayCoord(lat, lng float64) bool {
@@ -61,9 +75,13 @@ func buildPublicWalkwayEdges(allEdges []models.MapEdge, allNodes []models.MapNod
 			continue
 		}
 		result = append(result, PublicWalkwayEdge{
-			ID:   e.ID,
-			From: [2]float64{fromNode.Lat, fromNode.Lng},
-			To:   [2]float64{toNode.Lat, toNode.Lng},
+			ID:           e.ID,
+			From:         [2]float64{fromNode.Lat, fromNode.Lng},
+			To:           [2]float64{toNode.Lat, toNode.Lng},
+			FromBuilding: fromNode.IsBuilding,
+			ToBuilding:   toNode.IsBuilding,
+			Hidden:       hiddenWalkwayNode(fromNode) || hiddenWalkwayNode(toNode),
+			Indoor:       e.IsIndoorPassthrough || indoorWalkwayNode(fromNode) || indoorWalkwayNode(toNode),
 		})
 	}
 	return result
@@ -80,7 +98,7 @@ func GetPublicWalkways(c *gin.Context) {
 
 	var allNodes []models.MapNode
 	if err := config.DB.
-		Select("id, version_id, is_building, is_active, node_type, building_node_id, lat, lng").
+		Select("id, version_id, is_building, is_active, node_type, building_node_id, lat, lng, floor").
 		Where("version_id = ?", versionID).
 		Find(&allNodes).Error; err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
@@ -91,7 +109,7 @@ func GetPublicWalkways(c *gin.Context) {
 
 	var allEdges []models.MapEdge
 	if err := config.DB.
-		Select("id, version_id, from_node, to_node, is_active").
+		Select("id, version_id, from_node, to_node, is_active, is_indoor_passthrough").
 		Where("version_id = ? AND is_active = ?", versionID, true).
 		Order("id ASC").
 		Find(&allEdges).Error; err != nil {

@@ -208,6 +208,7 @@ func main() {
 		api.GET("/quick-menus", handlers.GetPublicQuickMenus)
 		api.GET("/map-legend", handlers.GetMapLegend)
 		api.POST("/analytics/event", handlers.RecordAnalyticsEvent)
+		api.POST("/feedback", handlers.CreateUserFeedback)
 
 		// Public admin authentication & logout
 		api.POST("/admin/login", handlers.AdminLogin)
@@ -310,6 +311,11 @@ func main() {
 			// PDPA-Safe Analytics Dashboard & CSV Export
 			admin.GET("/analytics/summary", handlers.GetAnalyticsSummary)
 			admin.GET("/analytics/export", handlers.ExportAnalyticsCSV)
+
+			// PDPA-Safe User Feedback & Issue Reports
+			admin.GET("/feedback", handlers.GetAdminFeedbacks)
+			admin.PATCH("/feedback/:id", handlers.UpdateAdminFeedback)
+			admin.DELETE("/feedback/:id", handlers.DeleteAdminFeedback)
 		}
 	}
 

@@ -323,3 +323,23 @@ type AnalyticsEvent struct {
 func (AnalyticsEvent) TableName() string {
 	return "analytics_events"
 }
+
+// UserFeedback stores anonymous, PDPA-safe user feedback and issue reports
+// in the `user_feedbacks` table. Never stores IP addresses, GPS coordinates, or User-Agent.
+type UserFeedback struct {
+	ID           uint      `gorm:"primaryKey;column:id" json:"id"`
+	Category     string    `gorm:"column:category;type:varchar(32);not null;index" json:"category"`
+	BuildingID   *uint     `gorm:"column:building_id;index" json:"building_id"`
+	BuildingName string    `gorm:"column:building_name;type:varchar(200);not null;default:''" json:"building_name"`
+	Rating       *int      `gorm:"column:rating" json:"rating"`
+	Message      string    `gorm:"column:message;type:text;not null" json:"message"`
+	Status       string    `gorm:"column:status;type:varchar(24);not null;default:'new';index" json:"status"`
+	AdminNote    string    `gorm:"column:admin_note;type:varchar(500);not null;default:''" json:"admin_note"`
+	Lang         string    `gorm:"column:lang;type:varchar(8);not null;default:'th'" json:"lang"`
+	CreatedAt    time.Time `gorm:"column:created_at;autoCreateTime;index" json:"created_at"`
+	UpdatedAt    time.Time `gorm:"column:updated_at;autoUpdateTime" json:"updated_at"`
+}
+
+func (UserFeedback) TableName() string {
+	return "user_feedbacks"
+}

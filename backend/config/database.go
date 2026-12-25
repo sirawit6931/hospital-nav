@@ -596,12 +596,17 @@ func MigrateAndSeedAdminTables() error {
 		&models.Announcement{},
 		&models.AuditLog{},
 		&models.AnalyticsEvent{},
+		&models.UserFeedback{},
 	); err != nil {
 		return fmt.Errorf("failed to auto-migrate admin tables: %w", err)
 	}
 
 	if err := DB.Exec(`CREATE INDEX IF NOT EXISTS idx_analytics_events_created_type ON analytics_events (created_at, event_type)`).Error; err != nil {
 		return fmt.Errorf("failed to create analytics composite index: %w", err)
+	}
+
+	if err := DB.Exec(`CREATE INDEX IF NOT EXISTS idx_user_feedbacks_created_status ON user_feedbacks (created_at DESC, status)`).Error; err != nil {
+		return fmt.Errorf("failed to create user_feedbacks composite index: %w", err)
 	}
 
 	// Ensure optional announcement attachment & scheduling columns exist safely on existing databases

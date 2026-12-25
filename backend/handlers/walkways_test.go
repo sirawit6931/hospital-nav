@@ -47,3 +47,33 @@ func TestBuildPublicWalkwayEdges_FiltersInactiveOrphanedAndDisabled(t *testing.T
 		t.Errorf("unexpected second edge: %+v", got[1])
 	}
 }
+
+func TestPublicWalkwayDrawingFlagsPreserveRoutingEdges(t *testing.T) {
+	nodes := []models.MapNode{
+		{ID: 1, IsActive: true, Lat: 17, Lng: 104},
+		{ID: 2, NodeType: "building_entrance", Lat: 17.001, Lng: 104},
+		{ID: 3, IsActive: true, IsBuilding: true, Lat: 17.002, Lng: 104},
+		{ID: 4, Lat: 17.003, Lng: 104},
+		{ID: 5, IsActive: true, NodeType: "indoor_walkway", Lat: 17.004, Lng: 104},
+		{ID: 6, IsActive: true, Floor: "2", Lat: 17.005, Lng: 104},
+	}
+	edges := []models.MapEdge{
+		{ID: 1, FromNode: 1, ToNode: 2, IsActive: true, IsCovered: true},
+		{ID: 2, FromNode: 2, ToNode: 3, IsActive: true},
+		{ID: 3, FromNode: 3, ToNode: 1, IsActive: true, IsIndoorPassthrough: true},
+		{ID: 4, FromNode: 1, ToNode: 4, IsActive: true},
+		{ID: 5, FromNode: 5, ToNode: 1, IsActive: true},
+		{ID: 6, FromNode: 6, ToNode: 1, IsActive: true},
+	}
+	got := buildPublicWalkwayEdges(edges, nodes)
+	if len(got) != len(edges) || !got[1].ToBuilding || !got[2].FromBuilding {
+		t.Fatalf("unexpected edges: %+v", got)
+	}
+	for i, e := range got {
+		wantIndoor := e.ID == 3 || e.ID == 5 || e.ID == 6
+		if e.ID != edges[i].ID || e.Hidden != (e.ID == 4) || e.Indoor != wantIndoor ||
+			e.From[0] != nodes[edges[i].FromNode-1].Lat || e.To[0] != nodes[edges[i].ToNode-1].Lat {
+			t.Errorf("unexpected edge: %+v", e)
+		}
+	}
+}

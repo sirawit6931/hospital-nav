@@ -29,6 +29,7 @@ type MapVersionDiffResult struct {
 	Model3DOverridesChange int    `json:"model3d_overrides_changed"`
 	Model3DPartsChange     int    `json:"model3d_parts_changed"`
 	Model3DElementsChange  int    `json:"model3d_elements_changed"`
+	Model3DRoadsChange     int    `json:"model3d_roads_changed"`
 	Model3DWalkwaysChange  int    `json:"model3d_walkways_changed"`
 	SummaryText            string `json:"summary_text"`
 }
@@ -711,7 +712,7 @@ func compareMap3DPayloads(
 // after coordinate/height rounding and order-independent normalization.
 func map3DPayloadsEqual(a, b Map3DOverridesPayload, nodeKeyByID map[uint]string) bool {
 	ov, parts, els, walkways := compareMap3DPayloads(a, b, nodeKeyByID, nodeKeyByID)
-	return ov == 0 && parts == 0 && els == 0 && walkways == 0
+	return ov == 0 && parts == 0 && els == 0 && walkways == 0 && countRoadChanges(a, b) == 0
 }
 
 func buildVersionDiffSummaryText(diff MapVersionDiffResult) string {
@@ -764,7 +765,7 @@ func buildVersionDiffSummaryText(diff MapVersionDiffResult) string {
 		sections = append(sections, fmt.Sprintf("แผนก/คลินิก (%s)", strings.Join(sub, ", ")))
 	}
 
-	model3DTotal := diff.Model3DOverridesChange + diff.Model3DPartsChange + diff.Model3DElementsChange + diff.Model3DWalkwaysChange
+	model3DTotal := diff.Model3DOverridesChange + diff.Model3DPartsChange + diff.Model3DElementsChange + diff.Model3DWalkwaysChange + diff.Model3DRoadsChange
 	if model3DTotal > 0 {
 		sections = append(sections, fmt.Sprintf("โมเดล 3D (%d รายการ)", model3DTotal))
 	}
@@ -807,6 +808,7 @@ func compareMapVersionSnapshotsWithDepartments(
 	res.WaypointsAdded, res.WaypointsRemoved = compareWaypointNodes(oldNodes, newNodes, oldBKeys, newBKeys)
 	res.EdgesAdded, res.EdgesRemoved = compareMapEdges(oldEdges, newEdges, oldNodeMap, newNodeMap)
 	res.DepartmentsAdded, res.DepartmentsRemoved = compareDepartments(oldDepts, newDepts, oldBKeys, newBKeys)
+	res.Model3DRoadsChange = countRoadChanges(old3D, new3D)
 	res.Model3DOverridesChange, res.Model3DPartsChange, res.Model3DElementsChange, res.Model3DWalkwaysChange =
 		compareMap3DPayloads(old3D, new3D, oldBKeys, newBKeys)
 
@@ -822,7 +824,7 @@ func compareMapVersionSnapshotsWithDepartments(
 		res.Model3DOverridesChange > 0 ||
 		res.Model3DPartsChange > 0 ||
 		res.Model3DElementsChange > 0 ||
-		res.Model3DWalkwaysChange > 0
+		res.Model3DWalkwaysChange > 0 || res.Model3DRoadsChange > 0
 
 	if res.HasChanges {
 		res.SummaryText = buildVersionDiffSummaryText(res)
