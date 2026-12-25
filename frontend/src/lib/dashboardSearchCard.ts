@@ -1,16 +1,11 @@
 import type {
   AnalyticsSummaryResponse,
   AnalyticsTopSelectedSearch,
-  AnalyticsZeroResultSearchItem,
 } from "@/lib/analytics";
 
-export type SearchCardTab = "popular" | "zero_result";
-
-export interface SearchCardTabMeta {
+export interface PopularSearchCardMeta {
   popularItems: AnalyticsTopSelectedSearch[];
-  zeroResultItems: AnalyticsZeroResultSearchItem[];
   popularCount: number;
-  zeroResultCount: number;
 }
 
 const TARGET_TYPE_LABELS: Record<string, string> = {
@@ -28,25 +23,17 @@ export function formatSearchTargetTypeLabel(targetType: string): string {
 }
 
 /**
- * Extracts normalized tab lists and counts for the 'คำค้นหาจากผู้ใช้' dashboard card.
+ * Extracts normalized popular selected search items and count for the 'คำค้นหายอดนิยม' dashboard card.
  */
-export function getSearchCardTabMeta(
-  summary?: Pick<
-    AnalyticsSummaryResponse,
-    "top_selected_searches" | "zero_result_searches"
-  > | null
-): SearchCardTabMeta {
+export function getPopularSearchCardMeta(
+  summary?: Pick<AnalyticsSummaryResponse, "top_selected_searches"> | null
+): PopularSearchCardMeta {
   const popularItems = Array.isArray(summary?.top_selected_searches)
     ? summary.top_selected_searches
-    : [];
-  const zeroResultItems = Array.isArray(summary?.zero_result_searches)
-    ? summary.zero_result_searches
     : [];
 
   return {
     popularItems,
-    zeroResultItems,
     popularCount: popularItems.length,
-    zeroResultCount: zeroResultItems.length,
   };
 }

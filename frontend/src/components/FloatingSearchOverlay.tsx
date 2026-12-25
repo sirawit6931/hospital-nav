@@ -125,7 +125,7 @@ interface FloatingSearchOverlayProps {
   activeChipId: string | null;
   gpsStatus: "idle" | "locating" | "ready" | "fallback";
   onChange: (nextValue: string) => void;
-  onSubmit: (query: string, options?: { fromQuickChip?: boolean }) => void;
+  onSubmit: (query: string) => void;
   onClear: () => void;
   onFocusSearch?: () => void;
   onSelectSuggestion: (
@@ -456,7 +456,7 @@ export default function FloatingSearchOverlay({
                         type="button"
                         onClick={() => {
                           onChange(displayTerm);
-                          onSubmit(displayTerm, { fromQuickChip: true });
+                          onSubmit(displayTerm);
                           setDropdownOpen(false);
                         }}
                         className="h-8 px-3 rounded-full bg-slate-100/90 hover:bg-teal-50 text-[13px] font-semibold text-[#2D3B37] hover:text-[#0F766E] transition-colors cursor-pointer whitespace-nowrap"

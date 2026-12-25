@@ -66,42 +66,26 @@ func TestSanitizeSearchQueryNoiseAndPDPA(t *testing.T) {
 	}
 }
 
-func TestNormalizeSearchEventSubmitAndSelect(t *testing.T) {
+func TestNormalizeSearchEventSelectOnly(t *testing.T) {
 	now := time.Date(2026, 12, 25, 4, 30, 0, 0, time.UTC)
 
-	// Type 1: search_submit with 0 results
-	submitEvt, ok := normalizeSearchEvent(AnalyticsEventInput{
-		EventType:    "search_submit",
-		QueryText:    "  ศูนย์ไตเทียมใหม่  ",
-		MatchedCount: 0,
-	}, now)
-	if !ok {
-		t.Fatalf("expected valid search_submit to persist")
-	}
-	if submitEvt.EventType != "search_submit" || submitEvt.QueryText != "ศูนย์ไตเทียมใหม่" || submitEvt.MatchedCount != 0 {
-		t.Fatalf("unexpected submitEvt: %+v", submitEvt)
-	}
-
-	// Negative matched_count clamped to 0
-	submitNeg, ok := normalizeSearchEvent(AnalyticsEventInput{
-		EventType:    "search_submit",
-		QueryText:    "คลินิกตา",
-		MatchedCount: -5,
-	}, now)
-	if !ok || submitNeg.MatchedCount != 0 {
-		t.Fatalf("expected negative matched_count clamped to 0, got %+v (ok=%v)", submitNeg, ok)
-	}
-
-	// Type 1 rejected on PDPA phone number
+	// search_submit must NEVER be persisted (whether matched_count == 0 or > 0)
 	if _, ok := normalizeSearchEvent(AnalyticsEventInput{
 		EventType:    "search_submit",
-		QueryText:    "081-234-5678",
+		QueryText:    "ศูนย์ไตเทียมใหม่",
 		MatchedCount: 0,
 	}, now); ok {
-		t.Fatalf("expected PDPA phone search_submit to be rejected")
+		t.Fatalf("expected search_submit with matched_count=0 to be rejected")
+	}
+	if _, ok := normalizeSearchEvent(AnalyticsEventInput{
+		EventType:    "search_submit",
+		QueryText:    "คลินิกตา",
+		MatchedCount: 5,
+	}, now); ok {
+		t.Fatalf("expected search_submit with matched_count>0 to be rejected")
 	}
 
-	// Type 2: search_select with valid target and valid query_text
+	// search_select with valid target and valid query_text
 	selectEvt, ok := normalizeSearchEvent(AnalyticsEventInput{
 		EventType:   "search_select",
 		TargetType:  "department",
@@ -119,7 +103,7 @@ func TestNormalizeSearchEventSubmitAndSelect(t *testing.T) {
 		t.Fatalf("expected TargetID=15, got %v", selectEvt.TargetID)
 	}
 
-	// Type 2: invalid query_text (PDPA / too short) is stripped while preserving valid target_label
+	// search_select: invalid query_text (PDPA / too short) is stripped while preserving valid target_label
 	selectStripped, ok := normalizeSearchEvent(AnalyticsEventInput{
 		EventType:   "search_select",
 		TargetType:  "building",
@@ -137,13 +121,22 @@ func TestNormalizeSearchEventSubmitAndSelect(t *testing.T) {
 		t.Fatalf("expected TargetLabel preserved, got %q", selectStripped.TargetLabel)
 	}
 
-	// Type 2: invalid target_type rejected
+	// search_select: invalid target_type rejected
 	if _, ok := normalizeSearchEvent(AnalyticsEventInput{
 		EventType:   "search_select",
 		TargetType:  "unknown_type",
 		TargetLabel: "อาคารร่มเย็น",
 	}, now); ok {
 		t.Fatalf("expected invalid target_type to be rejected")
+	}
+
+	// search_select: blank target_label rejected
+	if _, ok := normalizeSearchEvent(AnalyticsEventInput{
+		EventType:   "search_select",
+		TargetType:  "building",
+		TargetLabel: "   ",
+	}, now); ok {
+		t.Fatalf("expected blank target_label to be rejected")
 	}
 }
 
@@ -156,11 +149,12 @@ func TestSearchEventHandlerSilentRejects(t *testing.T) {
 		name string
 		body string
 	}{
+		{"zero_result_submit", `{"event_type":"search_submit","query_text":"ศูนย์ไตเทียมใหม่","matched_count":0}`},
+		{"matched_submit", `{"event_type":"search_submit","query_text":"คลินิกตา","matched_count":3}`},
 		{"pdpa_phone_submit", `{"event_type":"search_submit","query_text":"081-234-5678","matched_count":0}`},
-		{"short_query_submit", `{"event_type":"search_submit","query_text":"ก","matched_count":0}`},
-		{"repeated_noise_submit", `{"event_type":"search_submit","query_text":"งงงงงงง","matched_count":0}`},
 		{"legacy_search_no_result", `{"event_type":"search_no_result","search_query":"คลินิกตา"}`},
 		{"invalid_target_type_select", `{"event_type":"search_select","target_type":"bad","target_label":"ตึกร่มเย็น"}`},
+		{"empty_label_select", `{"event_type":"search_select","target_type":"building","target_label":"  "}`},
 	}
 
 	for _, tc := range cases {
@@ -174,23 +168,25 @@ func TestSearchEventHandlerSilentRejects(t *testing.T) {
 	}
 }
 
-func TestSearchSummaryAccumulatorTwoTabsAndEmptySlices(t *testing.T) {
-	// Empty accumulator must serialize as [] (never null)
+func TestSearchSummaryAccumulatorPopularOnlyAndEmptySlice(t *testing.T) {
+	// Empty accumulator must serialize as [] (never null) and omit zero_result_searches
 	emptyAcc := newSearchSummaryAccumulator()
-	emptySelected, emptyZero := emptyAcc.finalize()
-	if emptySelected == nil || emptyZero == nil {
-		t.Fatalf("expected non-nil empty slices, got selected=%v zero=%v", emptySelected, emptyZero)
+	emptySelected := emptyAcc.finalize()
+	if emptySelected == nil {
+		t.Fatalf("expected non-nil empty slice, got nil")
 	}
 	rawJSON, err := json.Marshal(AnalyticsSummaryResponse{
 		TopSelectedSearches: emptySelected,
-		ZeroResultSearches:  emptyZero,
 	})
 	if err != nil {
 		t.Fatalf("marshal failed: %v", err)
 	}
-	if !strings.Contains(string(rawJSON), `"top_selected_searches":[]`) ||
-		!strings.Contains(string(rawJSON), `"zero_result_searches":[]`) {
-		t.Fatalf("expected empty JSON arrays, got %s", string(rawJSON))
+	if !strings.Contains(string(rawJSON), `"top_selected_searches":[]`) {
+		t.Fatalf("expected empty top_selected_searches JSON array, got %s", string(rawJSON))
+	}
+	if strings.Contains(string(rawJSON), `"zero_result_searches"`) ||
+		strings.Contains(string(rawJSON), `"top_zero_result_searches"`) {
+		t.Fatalf("expected zero-result fields to be absent from JSON, got %s", string(rawJSON))
 	}
 
 	t1 := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
@@ -201,18 +197,15 @@ func TestSearchSummaryAccumulatorTwoTabsAndEmptySlices(t *testing.T) {
 		{EventType: "search_select", TargetType: "building", TargetLabel: "อาคารร่มเย็น (ตึก 10 ชั้น)", CreatedAt: t1},
 		{EventType: "search_select", TargetType: "building", TargetLabel: "อาคารร่มเย็น (ตึก 10 ชั้น)", CreatedAt: t2},
 		{EventType: "search_select", TargetType: "department", TargetLabel: "คลินิกตา", CreatedAt: t1},
-		// Submitted with matched_count > 0 must NOT appear in zero_result_searches
+		// Legacy search_submit rows (if any) must be completely ignored
 		{EventType: "search_submit", QueryText: "ร่มเย็น", MatchedCount: 2, CreatedAt: t2},
-		// Submitted with matched_count == 0 MUST appear in zero_result_searches
 		{EventType: "search_submit", QueryText: "ศูนย์ไตเทียมใหม่", MatchedCount: 0, CreatedAt: t1},
-		{EventType: "search_submit", QueryText: "ศูนย์ไตเทียมใหม่", MatchedCount: 0, CreatedAt: t2},
-		{EventType: "search_submit", QueryText: "ห้องบัตร", MatchedCount: 0, CreatedAt: t1},
 	}
 	for _, evt := range events {
 		acc.add(evt)
 	}
 
-	topSelected, zeroResults := acc.finalize()
+	topSelected := acc.finalize()
 	if len(topSelected) != 2 {
 		t.Fatalf("expected 2 top_selected_searches, got %d: %+v", len(topSelected), topSelected)
 	}
@@ -222,15 +215,8 @@ func TestSearchSummaryAccumulatorTwoTabsAndEmptySlices(t *testing.T) {
 	if topSelected[0].LastSeenAt != t2.In(bangkokLocation).Format(time.RFC3339) {
 		t.Fatalf("expected latest timestamp on topSelected[0], got %s", topSelected[0].LastSeenAt)
 	}
-
-	if len(zeroResults) != 2 {
-		t.Fatalf("expected 2 zero_result_searches, got %d: %+v", len(zeroResults), zeroResults)
-	}
-	if zeroResults[0].Query != "ศูนย์ไตเทียมใหม่" || zeroResults[0].Count != 2 {
-		t.Fatalf("unexpected zeroResults[0]: %+v", zeroResults[0])
-	}
-	if zeroResults[1].Query != "ห้องบัตร" || zeroResults[1].Count != 1 {
-		t.Fatalf("unexpected zeroResults[1]: %+v", zeroResults[1])
+	if topSelected[1].Label != "คลินิกตา" || topSelected[1].Count != 1 || topSelected[1].TargetType != "department" {
+		t.Fatalf("unexpected topSelected[1]: %+v", topSelected[1])
 	}
 }
 

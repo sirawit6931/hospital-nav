@@ -59,12 +59,12 @@ import {
 import type { MapViewMode } from "@/lib/hospital3d";
 import {
   getOrCreateAnalyticsSessionId,
+  parseQrStartNodeId,
+  recordQrScanOnce,
   shouldRecordPageView,
-  shouldRecordQrScan,
   shouldTrackAnalyticsContext,
   trackAnalyticsEvent,
   trackSearchSelect,
-  trackSearchSubmit,
 } from "@/lib/analytics";
 import {
   buildActiveNavigationSteps,
@@ -537,7 +537,20 @@ function HomePageContent() {
   const mockGpsEnabledRef = useRef<boolean>(false);
   const isMockWalkingRef = useRef<boolean>(false);
   const mapViewModeRef = useRef<MapViewMode>("3d");
-  const qrScanTrackedRef = useRef<boolean>(false);
+  const qrScanTrackedKeysRef = useRef<Set<string>>(new Set());
+  const initialQrSearchHandledRef = useRef<boolean>(false);
+
+  const trackResolvedQrScan = useCallback((resolvedNodeId: number) => {
+    if (!Number.isInteger(resolvedNodeId) || resolvedNodeId <= 0) return;
+    const sessionId = getOrCreateAnalyticsSessionId();
+    const dedupKey = `${sessionId || "anon"}:${resolvedNodeId}`;
+    if (qrScanTrackedKeysRef.current.has(dedupKey)) return;
+    qrScanTrackedKeysRef.current.add(dedupKey);
+    recordQrScanOnce(resolvedNodeId, {
+      mapViewMode: mapViewModeRef.current,
+      isMockGps: mockGpsEnabledRef.current,
+    });
+  }, []);
 
   useEffect(() => {
     isNavigatingRef.current = isNavigating;
@@ -1816,13 +1829,10 @@ function HomePageContent() {
       if (params.get("debugFps") === "1") {
         setDebugFpsEnabled(true);
       }
-      const startParam = params.get("start_node") || params.get("from");
-      if (startParam) {
-        const parsed = Number(startParam);
-        if (Number.isInteger(parsed) && parsed > 0) {
-          qrNodeId = parsed;
-          hasQrStartNodeRef.current = true;
-        }
+      const parsedStartNodeId = parseQrStartNodeId(params);
+      if (parsedStartNodeId !== null) {
+        qrNodeId = parsedStartNodeId;
+        hasQrStartNodeRef.current = true;
       }
       const toParam = params.get("to");
       if (toParam) {
@@ -1880,6 +1890,9 @@ function HomePageContent() {
       if (restoredSession.qrOriginNode) {
         setQrOriginNode(restoredSession.qrOriginNode);
         setQrBannerDismissed(true);
+        if (qrNodeId !== null && restoredSession.qrOriginNode.id) {
+          trackResolvedQrScan(restoredSession.qrOriginNode.id);
+        }
       }
       qrAnchorMediumConfirmCountRef.current = 0;
       qrAnchorCoordsRef.current = restoredSession.qrAnchorCoords;
@@ -1924,6 +1937,7 @@ function HomePageContent() {
         .then((res) => {
           const node = res.data;
           if (node && node.id) {
+            trackResolvedQrScan(node.id);
             if (node.is_active === false) {
               hasQrStartNodeRef.current = false;
               setClosedQrOriginNotice(node);
@@ -1938,31 +1952,6 @@ function HomePageContent() {
             }
             setClosedQrOriginNotice(null);
             setQrOriginNode(node);
-            if (!qrScanTrackedRef.current) {
-              qrScanTrackedRef.current = true;
-              const canTrackQr =
-                typeof window !== "undefined" &&
-                shouldTrackAnalyticsContext({
-                  pathname: window.location.pathname,
-                  search: window.location.search,
-                  isOffline:
-                    typeof navigator !== "undefined" && navigator.onLine === false,
-                  isMockGps: mockGpsEnabledRef.current,
-                });
-              if (
-                canTrackQr &&
-                shouldRecordQrScan(getOrCreateAnalyticsSessionId(), node.id)
-              ) {
-                trackAnalyticsEvent(
-                  {
-                    event_type: "qr_scan",
-                    origin_node_id: node.id,
-                    map_view_mode: mapViewModeRef.current,
-                  },
-                  { isMockGps: mockGpsEnabledRef.current }
-                );
-              }
-            }
             setQrBannerDismissed(false);
             setOriginMode("building");
             setOriginBuildingId(node.id);
@@ -1995,7 +1984,59 @@ function HomePageContent() {
           // Ignore invalid ?to= link
         });
     }
-  }, [fetchBuildings, fetchPublicMetadata, loadWalkways, acquireGpsLocation, seedProgress]);
+  }, [fetchBuildings, fetchPublicMetadata, loadWalkways, acquireGpsLocation, seedProgress, trackResolvedQrScan]);
+
+  // Handle client-side navigation to another QR start_node URL within the same tab
+  const qrSearchParamKey = searchParams.toString();
+  useEffect(() => {
+    if (!initialQrSearchHandledRef.current) {
+      initialQrSearchHandledRef.current = true;
+      return;
+    }
+    const nextQrNodeId = parseQrStartNodeId(qrSearchParamKey);
+    if (nextQrNodeId === null) return;
+
+    let cancelled = false;
+    const previewParams = previewVersionIdRef.current
+      ? { preview_version_id: previewVersionIdRef.current }
+      : undefined;
+
+    api
+      .get<MapNode>(`/api/nodes/${nextQrNodeId}`, { params: previewParams })
+      .then((res) => {
+        if (cancelled) return;
+        const node = res.data;
+        if (!node || !node.id) return;
+        trackResolvedQrScan(node.id);
+        if (node.is_active === false) {
+          hasQrStartNodeRef.current = false;
+          setClosedQrOriginNotice(node);
+          setFocusedNode(node);
+          setOriginMode("gps");
+          setOriginBuildingId(null);
+          return;
+        }
+        hasQrStartNodeRef.current = true;
+        setClosedQrOriginNotice(null);
+        setQrOriginNode(node);
+        setQrBannerDismissed(false);
+        setOriginMode("building");
+        setOriginBuildingId(node.id);
+        setFollowUser(false);
+        setFocusedNode(node);
+        qrAnchorMediumConfirmCountRef.current = 0;
+        qrAnchorCoordsRef.current = [node.lat, node.lng];
+        liveCoordsRef.current = [node.lat, node.lng];
+        gpsFilterRef.current?.reset([node.lat, node.lng]);
+      })
+      .catch(() => {
+        // Ignore invalid QR node ID on client-side navigation
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [qrSearchParamKey, trackResolvedQrScan]);
 
   // Auto-translate admin-added DB content in both directions (TH -> EN when in EN mode, EN -> TH when in TH mode)
   useEffect(() => {
@@ -4239,10 +4280,7 @@ function HomePageContent() {
     [allBuildings, buildings, handleSelectRoute]
   );
 
-  const handleSearchSubmit = (
-    query: string,
-    options?: { fromQuickChip?: boolean }
-  ) => {
+  const handleSearchSubmit = (query: string) => {
     const trimmed = query.trim();
     setAppliedQuery(trimmed);
     setActiveChipId(null);
@@ -4250,16 +4288,6 @@ function HomePageContent() {
       setActiveFilter("all");
       setPanelView("buildings");
       setSheetDetent("half");
-      if (!options?.fromQuickChip) {
-        const sourceList = allBuildings.length > 0 ? allBuildings : buildings;
-        const matchedCount =
-          sourceList.length > 0
-            ? rankBuildingsByQuery(sourceList, trimmed, categories).length
-            : 0;
-        trackSearchSubmit(trimmed, matchedCount, {
-          isMockGps: mockGpsEnabledRef.current,
-        });
-      }
     }
     if (allBuildings.length === 0) {
       void fetchBuildings(trimmed);

@@ -36,13 +36,6 @@ type AnalyticsTopSelectedSearch struct {
 	LastSeenAt string `json:"last_seen_at"`
 }
 
-// AnalyticsZeroResultSearchItem represents an intentionally submitted search query that returned 0 results.
-type AnalyticsZeroResultSearchItem struct {
-	Query      string `json:"query"`
-	Count      int64  `json:"count"`
-	LastSeenAt string `json:"last_seen_at"`
-}
-
 func collapseWhitespace(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -147,64 +140,46 @@ func sanitizeSearchTargetLabel(raw string) (string, bool) {
 }
 
 // normalizeSearchEvent validates and converts an AnalyticsEventInput with event_type
-// "search_submit" or "search_select" into a PDPA-safe SearchEvent.
-// Returns (event, shouldPersist). Invalid/filtered payloads return shouldPersist=false
-// so the handler can reply silently (204 No Content).
+// "search_select" into a PDPA-safe SearchEvent referencing a real target.
+// Non-select events (e.g. "search_submit") or invalid payloads return shouldPersist=false
+// so the handler can reply silently (204 No Content) without persisting.
 func normalizeSearchEvent(input AnalyticsEventInput, now time.Time) (models.SearchEvent, bool) {
 	eventType := strings.ToLower(strings.TrimSpace(input.EventType))
+	if eventType != "search_select" {
+		return models.SearchEvent{}, false
+	}
+
 	rawQuery := input.QueryText
 	if rawQuery == "" {
 		rawQuery = input.SearchQuery
 	}
 
-	switch eventType {
-	case "search_submit":
-		cleanQuery, ok := sanitizeSearchQuery(rawQuery)
-		if !ok {
-			return models.SearchEvent{}, false
-		}
-		matched := input.MatchedCount
-		if matched < 0 {
-			matched = 0
-		}
-		return models.SearchEvent{
-			EventType:    "search_submit",
-			QueryText:    cleanQuery,
-			MatchedCount: matched,
-			CreatedAt:    now.UTC(),
-		}, true
-
-	case "search_select":
-		targetType := strings.ToLower(strings.TrimSpace(input.TargetType))
-		if _, ok := allowedSearchTargetTypes[targetType]; !ok {
-			return models.SearchEvent{}, false
-		}
-		cleanLabel, ok := sanitizeSearchTargetLabel(input.TargetLabel)
-		if !ok {
-			return models.SearchEvent{}, false
-		}
-		cleanQuery := ""
-		if strings.TrimSpace(rawQuery) != "" {
-			if q, valid := sanitizeSearchQuery(rawQuery); valid {
-				cleanQuery = q
-			}
-		}
-		targetID := normalizePositiveUintPtr(input.TargetID)
-		if targetID == nil {
-			targetID = normalizePositiveUintPtr(input.TargetNodeID)
-		}
-		return models.SearchEvent{
-			EventType:   "search_select",
-			QueryText:   cleanQuery,
-			TargetType:  targetType,
-			TargetID:    targetID,
-			TargetLabel: cleanLabel,
-			CreatedAt:   now.UTC(),
-		}, true
-
-	default:
+	targetType := strings.ToLower(strings.TrimSpace(input.TargetType))
+	if _, ok := allowedSearchTargetTypes[targetType]; !ok {
 		return models.SearchEvent{}, false
 	}
+	cleanLabel, ok := sanitizeSearchTargetLabel(input.TargetLabel)
+	if !ok {
+		return models.SearchEvent{}, false
+	}
+	cleanQuery := ""
+	if strings.TrimSpace(rawQuery) != "" {
+		if q, valid := sanitizeSearchQuery(rawQuery); valid {
+			cleanQuery = q
+		}
+	}
+	targetID := normalizePositiveUintPtr(input.TargetID)
+	if targetID == nil {
+		targetID = normalizePositiveUintPtr(input.TargetNodeID)
+	}
+	return models.SearchEvent{
+		EventType:   "search_select",
+		QueryText:   cleanQuery,
+		TargetType:  targetType,
+		TargetID:    targetID,
+		TargetLabel: cleanLabel,
+		CreatedAt:   now.UTC(),
+	}, true
 }
 
 type selectedSearchAgg struct {
@@ -216,64 +191,44 @@ type selectedSearchAgg struct {
 
 type searchSummaryAccumulator struct {
 	selected map[string]*selectedSearchAgg
-	zero     map[string]*searchAgg
 }
 
 func newSearchSummaryAccumulator() *searchSummaryAccumulator {
 	return &searchSummaryAccumulator{
 		selected: make(map[string]*selectedSearchAgg),
-		zero:     make(map[string]*searchAgg),
 	}
 }
 
 func (a *searchSummaryAccumulator) add(evt models.SearchEvent) {
-	switch evt.EventType {
-	case "search_select":
-		label := collapseWhitespace(evt.TargetLabel)
-		targetType := strings.ToLower(strings.TrimSpace(evt.TargetType))
-		if label == "" {
-			return
+	if evt.EventType != "search_select" {
+		return
+	}
+	label := collapseWhitespace(evt.TargetLabel)
+	targetType := strings.ToLower(strings.TrimSpace(evt.TargetType))
+	if label == "" {
+		return
+	}
+	if _, ok := allowedSearchTargetTypes[targetType]; !ok {
+		targetType = "building"
+	}
+	key := targetType + "::" + strings.ToLower(label)
+	rec, ok := a.selected[key]
+	if !ok {
+		rec = &selectedSearchAgg{
+			label:      label,
+			targetType: targetType,
+			lastSeenAt: evt.CreatedAt,
 		}
-		if _, ok := allowedSearchTargetTypes[targetType]; !ok {
-			targetType = "building"
-		}
-		key := targetType + "::" + strings.ToLower(label)
-		rec, ok := a.selected[key]
-		if !ok {
-			rec = &selectedSearchAgg{
-				label:      label,
-				targetType: targetType,
-				lastSeenAt: evt.CreatedAt,
-			}
-			a.selected[key] = rec
-		}
-		rec.count++
-		if evt.CreatedAt.After(rec.lastSeenAt) {
-			rec.lastSeenAt = evt.CreatedAt
-			rec.label = label
-		}
-
-	case "search_submit":
-		if evt.MatchedCount != 0 {
-			return
-		}
-		q, ok := sanitizeSearchQuery(evt.QueryText)
-		if !ok {
-			return
-		}
-		rec, exists := a.zero[q]
-		if !exists {
-			rec = &searchAgg{lastSeenAt: evt.CreatedAt}
-			a.zero[q] = rec
-		}
-		rec.count++
-		if evt.CreatedAt.After(rec.lastSeenAt) {
-			rec.lastSeenAt = evt.CreatedAt
-		}
+		a.selected[key] = rec
+	}
+	rec.count++
+	if evt.CreatedAt.After(rec.lastSeenAt) {
+		rec.lastSeenAt = evt.CreatedAt
+		rec.label = label
 	}
 }
 
-func (a *searchSummaryAccumulator) finalize() ([]AnalyticsTopSelectedSearch, []AnalyticsZeroResultSearchItem) {
+func (a *searchSummaryAccumulator) finalize() []AnalyticsTopSelectedSearch {
 	loc := bangkokLocation
 
 	topSelected := make([]AnalyticsTopSelectedSearch, 0, len(a.selected))
@@ -298,43 +253,20 @@ func (a *searchSummaryAccumulator) finalize() ([]AnalyticsTopSelectedSearch, []A
 		topSelected = topSelected[:searchSummaryTopLimit]
 	}
 
-	zeroResults := make([]AnalyticsZeroResultSearchItem, 0, len(a.zero))
-	for q, rec := range a.zero {
-		zeroResults = append(zeroResults, AnalyticsZeroResultSearchItem{
-			Query:      q,
-			Count:      rec.count,
-			LastSeenAt: rec.lastSeenAt.In(loc).Format(time.RFC3339),
-		})
-	}
-	sort.Slice(zeroResults, func(i, j int) bool {
-		if zeroResults[i].Count != zeroResults[j].Count {
-			return zeroResults[i].Count > zeroResults[j].Count
-		}
-		if zeroResults[i].LastSeenAt != zeroResults[j].LastSeenAt {
-			return zeroResults[i].LastSeenAt > zeroResults[j].LastSeenAt
-		}
-		return zeroResults[i].Query < zeroResults[j].Query
-	})
-	if len(zeroResults) > searchSummaryTopLimit {
-		zeroResults = zeroResults[:searchSummaryTopLimit]
-	}
-
-	return topSelected, zeroResults
+	return topSelected
 }
 
-func aggregateSearchSummary(db *gorm.DB, since *time.Time) ([]AnalyticsTopSelectedSearch, []AnalyticsZeroResultSearchItem, error) {
+func aggregateSearchSummary(db *gorm.DB, since *time.Time, until *time.Time) ([]AnalyticsTopSelectedSearch, error) {
 	topSelected := make([]AnalyticsTopSelectedSearch, 0)
-	zeroResults := make([]AnalyticsZeroResultSearchItem, 0)
 	if db == nil {
-		return topSelected, zeroResults, nil
+		return topSelected, nil
 	}
 
 	acc := newSearchSummaryAccumulator()
 	query := db.Model(&models.SearchEvent{}).
-		Select("id, event_type, query_text, matched_count, target_type, target_id, target_label, created_at")
-	if since != nil {
-		query = query.Where("created_at >= ?", since.UTC())
-	}
+		Select("id, event_type, target_type, target_id, target_label, created_at").
+		Where("event_type = ?", "search_select")
+	query = applyTimeWindow(query, since, until)
 
 	var batch []models.SearchEvent
 	if err := query.FindInBatches(&batch, analyticsBatchSize, func(_ *gorm.DB, _ int) error {
@@ -343,9 +275,9 @@ func aggregateSearchSummary(db *gorm.DB, since *time.Time) ([]AnalyticsTopSelect
 		}
 		return nil
 	}).Error; err != nil {
-		return topSelected, zeroResults, err
+		return topSelected, err
 	}
 
-	topSelected, zeroResults = acc.finalize()
-	return topSelected, zeroResults, nil
+	topSelected = acc.finalize()
+	return topSelected, nil
 }

@@ -324,8 +324,8 @@ func (AnalyticsEvent) TableName() string {
 	return "analytics_events"
 }
 
-// SearchEvent stores anonymous, PDPA-safe intentional user search actions
-// ('search_submit' and 'search_select') in the `search_events` table.
+// SearchEvent stores anonymous, PDPA-safe intentional user search selections
+// ('search_select') in the `search_events` table.
 // Never stores IP addresses, GPS coordinates, User-Agent, or personal identifiers.
 type SearchEvent struct {
 	ID           uint      `gorm:"primaryKey;column:id" json:"id"`

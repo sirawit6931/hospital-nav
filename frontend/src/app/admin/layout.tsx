@@ -562,7 +562,7 @@ export default function AdminLayout({
 
   if (authStatus === "checking") {
     return (
-      <div className="h-dvh bg-[#F8FAFC] flex items-center justify-center">
+      <div className="h-dvh bg-[#F1F5F9] flex items-center justify-center">
         <Loader2 className="w-7 h-7 animate-spin text-[#0F766E]" />
       </div>
     );
@@ -570,7 +570,7 @@ export default function AdminLayout({
 
   if (authStatus === "error") {
     return (
-      <div className="h-dvh bg-[#F8FAFC] flex items-center justify-center p-4">
+      <div className="h-dvh bg-[#F1F5F9] flex items-center justify-center p-4">
         <div className="w-full max-w-sm rounded-2xl bg-white border border-slate-200 shadow-lg p-6 text-center space-y-4">
           <div className="w-11 h-11 rounded-xl bg-amber-50 text-amber-600 flex items-center justify-center mx-auto">
             <WifiOff className="w-5 h-5" />
@@ -632,15 +632,15 @@ export default function AdminLayout({
             onClick={(e) => handleGuardedNavigate(e, item.href)}
             title={collapsed ? item.label : undefined}
             className={`group min-h-[38px] px-2.5 rounded-lg flex items-center gap-2.5 text-sm transition-colors ${active
-              ? "bg-teal-50/90 text-teal-800 font-semibold"
-              : "text-slate-600 font-medium hover:bg-slate-100/80 hover:text-slate-900"
+              ? "bg-teal-50/80 text-teal-800 font-semibold"
+              : "text-slate-700 font-medium hover:bg-slate-100 hover:text-slate-900"
               } ${collapsed ? "justify-center px-0" : ""}`}
           >
             <span className="relative inline-flex shrink-0">
               <Icon
                 className={`w-4 h-4 shrink-0 ${active
                   ? "text-teal-700"
-                  : "text-slate-400 group-hover:text-slate-600"
+                  : "text-slate-500 group-hover:text-slate-700"
                   }`}
               />
               {collapsed && showFeedbackDot && (
@@ -665,14 +665,14 @@ export default function AdminLayout({
 
   return (
     <AdminToastProvider>
-      <div className="h-dvh w-full flex flex-col md:flex-row overflow-hidden bg-slate-50/70">
+      <div className="h-dvh w-full flex flex-col md:flex-row overflow-hidden bg-[#F1F5F9]">
         {/* Desktop Collapsible Sidebar (hidden when full-screen map mode is active) */}
         {!sidebarHidden && (
           <aside
-            className={`hidden md:flex shrink-0 h-full flex-col bg-white border-r border-slate-200/80 transition-all duration-200 ${sidebarCollapsed ? "w-[4.5rem]" : "w-60"
+            className={`hidden md:flex shrink-0 h-full flex-col bg-white border-r border-slate-200 transition-all duration-200 ${sidebarCollapsed ? "w-[4.5rem]" : "w-60"
               }`}
           >
-            <div className="shrink-0 h-14 px-3 border-b border-slate-200/80 flex items-center justify-between gap-2">
+            <div className="shrink-0 h-14 px-3 border-b border-slate-200 flex items-center justify-between gap-2">
               <Link
                 href="/admin"
                 onClick={(e) => handleGuardedNavigate(e, "/admin")}
@@ -690,7 +690,7 @@ export default function AdminLayout({
                     <p className="font-heading text-sm font-bold text-[#0F172A] truncate leading-tight">
                       รพ.สกลนคร
                     </p>
-                    <p className="text-[11px] text-slate-500 truncate">
+                    <p className="text-xs text-slate-600 truncate">
                       ผู้ดูแลระบบ
                     </p>
                   </div>
@@ -726,16 +726,16 @@ export default function AdminLayout({
 
             {renderSidebarLinks(sidebarCollapsed)}
 
-            <div className="shrink-0 p-2.5 border-t border-slate-200/80 space-y-1">
+            <div className="shrink-0 p-2.5 border-t border-slate-200 space-y-1">
               <a
                 href="/"
                 target="_blank"
                 rel="noopener noreferrer"
                 title={sidebarCollapsed ? "เปิดหน้าผู้ใช้ทั่วไป (แท็บใหม่)" : undefined}
-                className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors ${sidebarCollapsed ? "justify-center px-0" : ""
+                className={`min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors ${sidebarCollapsed ? "justify-center px-0" : ""
                   }`}
               >
-                <ExternalLink className="w-4 h-4 text-slate-400 shrink-0" />
+                <ExternalLink className="w-4 h-4 text-slate-500 shrink-0" />
                 {!sidebarCollapsed && <span>เปิดหน้าแผนที่ผู้ใช้</span>}
               </a>
 
@@ -743,10 +743,10 @@ export default function AdminLayout({
                 type="button"
                 onClick={handleLogoutClick}
                 title={sidebarCollapsed ? "ออกจากระบบ" : undefined}
-                className={`w-full min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer ${sidebarCollapsed ? "justify-center px-0" : ""
+                className={`w-full min-h-[36px] px-2.5 rounded-lg text-xs font-medium text-slate-700 hover:text-red-700 hover:bg-red-50/70 flex items-center gap-2.5 transition-colors cursor-pointer ${sidebarCollapsed ? "justify-center px-0" : ""
                   }`}
               >
-                <LogOut className="w-4 h-4 shrink-0" />
+                <LogOut className="w-4 h-4 text-slate-500 shrink-0" />
                 {!sidebarCollapsed && <span>ออกจากระบบ</span>}
               </button>
             </div>
@@ -824,22 +824,22 @@ export default function AdminLayout({
                 </button>
               </div>
               {renderSidebarLinks(false)}
-              <div className="p-2.5 border-t border-slate-200/80 space-y-1">
+              <div className="p-2.5 border-t border-slate-200 space-y-1">
                 <a
                   href="/"
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors"
+                  className="min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 flex items-center gap-2.5 transition-colors"
                 >
-                  <ExternalLink className="w-4 h-4 text-slate-400" />
+                  <ExternalLink className="w-4 h-4 text-slate-500" />
                   <span>เปิดหน้าแผนที่ผู้ใช้</span>
                 </a>
                 <button
                   type="button"
                   onClick={handleLogoutClick}
-                  className="w-full min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-600 hover:text-red-600 hover:bg-red-50/60 flex items-center gap-2.5 transition-colors cursor-pointer"
+                  className="w-full min-h-[38px] px-2.5 rounded-lg text-xs font-medium text-slate-700 hover:text-red-700 hover:bg-red-50/70 flex items-center gap-2.5 transition-colors cursor-pointer"
                 >
-                  <LogOut className="w-4 h-4" />
+                  <LogOut className="w-4 h-4 text-slate-500" />
                   <span>ออกจากระบบ</span>
                 </button>
               </div>

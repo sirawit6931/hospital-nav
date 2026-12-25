@@ -18,8 +18,6 @@ export type AnalyticsEventType =
   | "nav_start"
   | "nav_sim_start"
   | "manual_step_mode"
-  | "search_no_result"
-  | "search_submit"
   | "search_select";
 
 export type SearchTargetType = "building" | "department" | "service";
@@ -35,15 +33,13 @@ export type AnalyticsBrowserContext =
 
 export type AnalyticsMapViewMode = "3d" | "satellite" | "road";
 
-export type AnalyticsRangeKey = "today" | "7d" | "30d" | "all";
+export type AnalyticsRangeKey = "today" | "7d" | "30d" | "all" | "custom";
 
 export interface TrackAnalyticsEventInput {
   event_type: AnalyticsEventType;
   target_node_id?: number | null;
   origin_node_id?: number | null;
-  search_query?: string | null;
   query_text?: string | null;
-  matched_count?: number | null;
   target_type?: SearchTargetType | null;
   target_id?: number | null;
   target_label?: string | null;
@@ -103,21 +99,9 @@ export interface AnalyticsTopQROrigin {
   scans: number;
 }
 
-export interface AnalyticsZeroResultSearch {
-  search_query: string;
-  count: number;
-  last_seen_at: string;
-}
-
 export interface AnalyticsTopSelectedSearch {
   label: string;
   target_type: SearchTargetType | string;
-  count: number;
-  last_seen_at: string;
-}
-
-export interface AnalyticsZeroResultSearchItem {
-  query: string;
   count: number;
   last_seen_at: string;
 }
@@ -143,6 +127,8 @@ export interface AnalyticsSystemStatus {
 
 export interface AnalyticsSummaryResponse {
   range: AnalyticsRangeKey;
+  from?: string;
+  to?: string;
   timezone: string;
   generated_at: string;
   retention_days: number;
@@ -151,9 +137,7 @@ export interface AnalyticsSummaryResponse {
   peak_hours: AnalyticsHourlyPoint[];
   top_destinations: AnalyticsTopDestination[];
   top_qr_origins: AnalyticsTopQROrigin[];
-  top_zero_result_searches: AnalyticsZeroResultSearch[];
   top_selected_searches: AnalyticsTopSelectedSearch[];
-  zero_result_searches: AnalyticsZeroResultSearchItem[];
   breakdowns: AnalyticsBreakdowns;
   system_status: AnalyticsSystemStatus;
 }
@@ -258,16 +242,6 @@ export function normalizeMapViewMode(
     default:
       return undefined;
   }
-}
-
-export function normalizeSearchQuery(query: string): string {
-  if (!query || typeof query !== "string") return "";
-  const collapsed = query.trim().replace(/\s+/g, " ").toLowerCase();
-  if (!collapsed) return "";
-  const chars = Array.from(collapsed);
-  return chars.length <= MAX_SEARCH_QUERY_LENGTH
-    ? collapsed
-    : chars.slice(0, MAX_SEARCH_QUERY_LENGTH).join("");
 }
 
 const DIGIT_REGEX = /[0-9\u0E50-\u0E59]/;
@@ -527,6 +501,109 @@ export function shouldRecordQrScan(
   return true;
 }
 
+/**
+ * Parses a positive integer QR start node ID from URL query parameters.
+ * Supports `?start_node=`, legacy `?start_node_id=`, and `?from=`.
+ */
+export function parseQrStartNodeId(
+  search: string | URLSearchParams | null | undefined
+): number | null {
+  if (!search) return null;
+  let params: URLSearchParams;
+  if (typeof search === "string") {
+    const raw = search.startsWith("?") ? search.slice(1) : search;
+    if (!raw) return null;
+    try {
+      params = new URLSearchParams(raw);
+    } catch {
+      return null;
+    }
+  } else {
+    params = search;
+  }
+
+  const startParam =
+    params.get("start_node") ||
+    params.get("start_node_id") ||
+    params.get("from");
+  if (!startParam) return null;
+  const trimmed = startParam.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null;
+}
+
+export interface RecordQrScanOnceOptions {
+  mapViewMode?: string | null;
+  isMockGps?: boolean;
+  pathname?: string | null;
+  search?: string | null;
+  isOffline?: boolean;
+  storage?: StorageLike | null;
+  sendEvent?: (
+    payload: TrackAnalyticsEventInput,
+    options?: TrackAnalyticsOptions
+  ) => boolean;
+}
+
+/**
+ * Records a single PDPA-safe `qr_scan` event for a resolved origin node ID,
+ * deduplicated per (session_id, origin_node_id) so React StrictMode double-effects,
+ * re-renders, or reloading the same QR tab do not double-count, while scanning a
+ * different QR point or opening a new session still counts normally.
+ */
+export function recordQrScanOnce(
+  originNodeId: number,
+  options?: RecordQrScanOnceOptions
+): boolean {
+  if (!Number.isInteger(originNodeId) || originNodeId <= 0) {
+    return false;
+  }
+
+  const pathname =
+    options?.pathname !== undefined
+      ? options.pathname
+      : typeof window !== "undefined"
+        ? window.location.pathname
+        : "";
+  const search =
+    options?.search !== undefined
+      ? options.search
+      : typeof window !== "undefined"
+        ? window.location.search
+        : "";
+  const isOffline =
+    options?.isOffline !== undefined
+      ? options.isOffline
+      : typeof navigator !== "undefined" && navigator.onLine === false;
+
+  if (
+    !shouldTrackAnalyticsContext({
+      pathname,
+      search,
+      isOffline,
+      isMockGps: Boolean(options?.isMockGps),
+    })
+  ) {
+    return false;
+  }
+
+  const sessionId = getOrCreateAnalyticsSessionId(options?.storage);
+  if (!shouldRecordQrScan(sessionId, originNodeId, options?.storage)) {
+    return false;
+  }
+
+  const sender = options?.sendEvent ?? trackAnalyticsEvent;
+  return sender(
+    {
+      event_type: "qr_scan",
+      origin_node_id: originNodeId,
+      map_view_mode: options?.mapViewMode,
+    },
+    { isMockGps: Boolean(options?.isMockGps) }
+  );
+}
+
 export function resolveAnalyticsEndpoint(baseUrl: string = API_BASE_URL): string {
   const trimmed = typeof baseUrl === "string" ? baseUrl.trim().replace(/\/+$/, "") : "";
   return trimmed ? `${trimmed}${ANALYTICS_ENDPOINT}` : ANALYTICS_ENDPOINT;
@@ -571,12 +648,6 @@ export function trackAnalyticsEvent(
       return false;
     }
 
-    let normalizedQuery: string | undefined;
-    if (payload.event_type === "search_no_result") {
-      normalizedQuery = normalizeSearchQuery(payload.search_query ?? "");
-      if (!normalizedQuery) return false;
-    }
-
     const ua = typeof navigator !== "undefined" ? navigator.userAgent : "";
     const wirePayload: Record<string, string | number> = {
       event_type: payload.event_type,
@@ -591,19 +662,8 @@ export function trackAnalyticsEvent(
     const originId = toPositiveInt(payload.origin_node_id);
     if (originId !== undefined) wirePayload.origin_node_id = originId;
 
-    if (normalizedQuery !== undefined) {
-      wirePayload.search_query = normalizedQuery;
-    }
-
     if (typeof payload.query_text === "string" && payload.query_text.trim()) {
       wirePayload.query_text = payload.query_text.trim();
-    }
-    if (
-      typeof payload.matched_count === "number" &&
-      Number.isFinite(payload.matched_count) &&
-      payload.matched_count >= 0
-    ) {
-      wirePayload.matched_count = Math.floor(payload.matched_count);
     }
     if (payload.target_type) {
       wirePayload.target_type = payload.target_type;
@@ -659,30 +719,6 @@ export function trackAnalyticsEvent(
   return false;
 }
 
-/**
- * Type 1 intentional search event: user pressed Enter or tapped Search on mobile keyboard.
- * Pre-filtered for noise/PDPA and deduplicated for 30 seconds per session.
- */
-export function trackSearchSubmit(
-  queryText: string,
-  matchedCount: number,
-  options?: TrackAnalyticsOptions
-): boolean {
-  const cleanQuery = sanitizeClientSearchQuery(queryText);
-  if (!cleanQuery) return false;
-  const dedupKey = `submit:${cleanQuery}`;
-  if (!shouldRecordSearchEvent(dedupKey)) return false;
-
-  return trackAnalyticsEvent(
-    {
-      event_type: "search_submit",
-      query_text: cleanQuery,
-      matched_count: Math.max(0, Math.floor(matchedCount)),
-    },
-    options
-  );
-}
-
 export interface TrackSearchSelectInput {
   targetType: SearchTargetType;
   targetId?: number | null;
@@ -691,7 +727,7 @@ export interface TrackSearchSelectInput {
 }
 
 /**
- * Type 2 intentional search event: user clicked a suggestion item from the dropdown.
+ * Intentional search selection event: user clicked a suggestion item from the dropdown.
  * Deduplicated for 30 seconds per session; invalid query_text is stripped while preserving target_label.
  */
 export function trackSearchSelect(

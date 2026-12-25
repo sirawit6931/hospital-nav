@@ -9,7 +9,8 @@ import {
   getOrCreateAnalyticsSessionId,
   isCrossOriginUrl,
   normalizeMapViewMode,
-  normalizeSearchQuery,
+  parseQrStartNodeId,
+  recordQrScanOnce,
   resolveAnalyticsEndpoint,
   sanitizeClientSearchQuery,
   sanitizeClientTargetLabel,
@@ -18,6 +19,7 @@ import {
   shouldRecordSearchEvent,
   shouldTrackAnalyticsContext,
   type StorageLike,
+  type TrackAnalyticsEventInput,
 } from "../lib/analytics";
 
 function createMemoryStorage(): StorageLike {
@@ -120,6 +122,103 @@ describe("analytics helpers", () => {
     assert.equal(shouldRecordQrScan("sess-a", 0, storage), false);
   });
 
+  it("parses QR start node IDs from ?start_node=, legacy ?start_node_id=, and ?from=", () => {
+    assert.equal(parseQrStartNodeId("?start_node=7091"), 7091);
+    assert.equal(parseQrStartNodeId("start_node_id=7100"), 7100);
+    assert.equal(parseQrStartNodeId("?from=42"), 42);
+    assert.equal(parseQrStartNodeId(new URLSearchParams("start_node=88&from=99")), 88);
+    assert.equal(parseQrStartNodeId("?start_node=0"), null);
+    assert.equal(parseQrStartNodeId("?start_node=-5"), null);
+    assert.equal(parseQrStartNodeId("?start_node=7091abc"), null);
+    assert.equal(parseQrStartNodeId("?to=7091"), null);
+    assert.equal(parseQrStartNodeId(""), null);
+  });
+
+  it("records qr_scan once per session/node, prevents StrictMode double-count, and allows new QR nodes or new sessions", () => {
+    const sent: TrackAnalyticsEventInput[] = [];
+    const sendEvent = (payload: TrackAnalyticsEventInput) => {
+      sent.push(payload);
+      return true;
+    };
+
+    const tab1Storage = createMemoryStorage();
+    // First scan of node 7091 -> sent
+    assert.equal(
+      recordQrScanOnce(7091, {
+        pathname: "/",
+        search: "?start_node=7091",
+        mapViewMode: "3d",
+        storage: tab1Storage,
+        sendEvent,
+      }),
+      true
+    );
+    // StrictMode / re-render / reload of same node in same session -> deduped
+    assert.equal(
+      recordQrScanOnce(7091, {
+        pathname: "/",
+        search: "?start_node=7091",
+        mapViewMode: "3d",
+        storage: tab1Storage,
+        sendEvent,
+      }),
+      false
+    );
+    // Scanning a different QR node in the same session -> sent
+    assert.equal(
+      recordQrScanOnce(7100, {
+        pathname: "/",
+        search: "?start_node=7100",
+        mapViewMode: "satellite",
+        storage: tab1Storage,
+        sendEvent,
+      }),
+      true
+    );
+    // Opening a brand-new tab/session for node 7091 -> sent again
+    const tab2Storage = createMemoryStorage();
+    assert.equal(
+      recordQrScanOnce(7091, {
+        pathname: "/",
+        search: "?start_node=7091",
+        mapViewMode: "3d",
+        storage: tab2Storage,
+        sendEvent,
+      }),
+      true
+    );
+    // Draft preview / admin / Mock GPS / offline -> blocked
+    assert.equal(
+      recordQrScanOnce(7091, {
+        pathname: "/",
+        search: "?start_node=7091&preview_version_id=44",
+        storage: createMemoryStorage(),
+        sendEvent,
+      }),
+      false
+    );
+    assert.equal(
+      recordQrScanOnce(7091, {
+        pathname: "/",
+        search: "?start_node=7091",
+        isMockGps: true,
+        storage: createMemoryStorage(),
+        sendEvent,
+      }),
+      false
+    );
+
+    assert.equal(sent.length, 3);
+    assert.deepEqual(
+      sent.map((e) => ({ type: e.event_type, origin: e.origin_node_id })),
+      [
+        { type: "qr_scan", origin: 7091 },
+        { type: "qr_scan", origin: 7100 },
+        { type: "qr_scan", origin: 7091 },
+      ]
+    );
+  });
+
   it("resolves analytics endpoint from API base URL and detects cross-origin", () => {
     assert.equal(resolveAnalyticsEndpoint(""), "/api/analytics/event");
     assert.equal(
@@ -146,12 +245,6 @@ describe("analytics helpers", () => {
     );
   });
 
-  it("normalizes search queries with trim, whitespace collapse, lowercase, and 80-char cap", () => {
-    assert.equal(normalizeSearchQuery("   "), "");
-    assert.equal(normalizeSearchQuery("  CT   Scan  2F "), "ct scan 2f");
-    assert.equal(normalizeSearchQuery("ก".repeat(150)).length, 80);
-  });
-
   it("filters noise and PDPA-sensitive identifiers on client search queries", () => {
     assert.equal(sanitizeClientSearchQuery("ก"), "");
     assert.equal(sanitizeClientSearchQuery("a"), "");
@@ -175,27 +268,41 @@ describe("analytics helpers", () => {
     assert.equal(sanitizeClientTargetLabel("081-234-5678"), "");
   });
 
-  it("deduplicates identical search events within 30 seconds per session", () => {
+  it("deduplicates identical search_select events within 30 seconds per session", () => {
     const storage = createMemoryStorage();
     const t0 = 1_700_000_000_000;
 
-    assert.equal(shouldRecordSearchEvent("submit:รังสี", t0, storage), true);
-    assert.equal(shouldRecordSearchEvent("submit:รังสี", t0 + 1_000, storage), false);
     assert.equal(
-      shouldRecordSearchEvent("submit:รังสี", t0 + SEARCH_EVENT_DEDUP_MS - 1, storage),
+      shouldRecordSearchEvent("select:building:12:ตึกร่มเย็น", t0, storage),
+      true
+    );
+    assert.equal(
+      shouldRecordSearchEvent("select:building:12:ตึกร่มเย็น", t0 + 1_000, storage),
       false
     );
     assert.equal(
-      shouldRecordSearchEvent("submit:รังสี", t0 + SEARCH_EVENT_DEDUP_MS, storage),
+      shouldRecordSearchEvent(
+        "select:building:12:ตึกร่มเย็น",
+        t0 + SEARCH_EVENT_DEDUP_MS - 1,
+        storage
+      ),
+      false
+    );
+    assert.equal(
+      shouldRecordSearchEvent(
+        "select:building:12:ตึกร่มเย็น",
+        t0 + SEARCH_EVENT_DEDUP_MS,
+        storage
+      ),
       true
     );
     // Different key is not blocked by previous key
     assert.equal(
-      shouldRecordSearchEvent("select:building:12:ตึกร่มเย็น", t0 + 5_000, storage),
+      shouldRecordSearchEvent("select:department:5:คลินิกตา", t0 + 5_000, storage),
       true
     );
     assert.equal(
-      shouldRecordSearchEvent("select:building:12:ตึกร่มเย็น", t0 + 10_000, storage),
+      shouldRecordSearchEvent("select:department:5:คลินิกตา", t0 + 10_000, storage),
       false
     );
   });

@@ -25,11 +25,10 @@ import (
 const (
 	analyticsMaxBodyBytes       = 4096
 	analyticsMaxSessionIDRunes  = 64
-	analyticsMaxSearchRunes     = 120
 	analyticsTopDestinationsMax = 10
 	analyticsTopQROriginsMax    = 10
-	analyticsTopSearchesMax     = 15
 	analyticsBatchSize          = 2000
+	analyticsCustomMaxDays      = 366
 
 	analyticsRateWindow       = time.Minute
 	analyticsRateMaxPerIP     = 120
@@ -45,7 +44,6 @@ var (
 		"nav_start":        {},
 		"nav_sim_start":    {},
 		"manual_step_mode": {},
-		"search_no_result": {},
 	}
 
 	allowedDeviceOS = map[string]struct{}{
@@ -98,15 +96,6 @@ func truncateRunes(s string, maxRunes int) string {
 	return s
 }
 
-func normalizeAnalyticsSearchQuery(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	collapsed := strings.Join(strings.Fields(trimmed), " ")
-	return truncateRunes(strings.ToLower(collapsed), analyticsMaxSearchRunes)
-}
-
 func normalizeAnalyticsMapViewMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "3d":
@@ -148,20 +137,12 @@ func normalizeAnalyticsEvent(input AnalyticsEventInput, now time.Time) (models.A
 		browserCtx = "other"
 	}
 
-	searchQuery := ""
-	if eventType == "search_no_result" {
-		searchQuery = normalizeAnalyticsSearchQuery(input.SearchQuery)
-		if searchQuery == "" {
-			return models.AnalyticsEvent{}, false, nil
-		}
-	}
-
 	evt := models.AnalyticsEvent{
 		EventType:      eventType,
 		SessionID:      sessionID,
 		TargetNodeID:   normalizePositiveUintPtr(input.TargetNodeID),
 		OriginNodeID:   normalizePositiveUintPtr(input.OriginNodeID),
-		SearchQuery:    searchQuery,
+		SearchQuery:    "",
 		DeviceOS:       deviceOS,
 		BrowserContext: browserCtx,
 		MapViewMode:    normalizeAnalyticsMapViewMode(input.MapViewMode),
@@ -280,7 +261,7 @@ func RecordAnalyticsEvent(c *gin.Context) {
 
 	eventType := strings.ToLower(strings.TrimSpace(input.EventType))
 	switch eventType {
-	case "search_submit", "search_select":
+	case "search_select":
 		searchEvt, shouldPersist := normalizeSearchEvent(input, time.Now().UTC())
 		if !shouldPersist {
 			c.Status(http.StatusNoContent)
@@ -297,8 +278,8 @@ func RecordAnalyticsEvent(c *gin.Context) {
 		}
 		c.JSON(http.StatusAccepted, gin.H{"status": "accepted"})
 		return
-	case "search_no_result":
-		// Legacy debounced search_no_result events are silently ignored to stop noise ingestion.
+	case "search_submit", "search_no_result":
+		// Zero-result / raw submit search events are silently ignored and never persisted.
 		c.Status(http.StatusNoContent)
 		return
 	}
@@ -367,12 +348,6 @@ type AnalyticsTopQROrigin struct {
 	Scans        int64  `json:"scans"`
 }
 
-type AnalyticsZeroResultSearch struct {
-	SearchQuery string `json:"search_query"`
-	Count       int64  `json:"count"`
-	LastSeenAt  string `json:"last_seen_at"`
-}
-
 type AnalyticsBreakdownItem struct {
 	Key   string `json:"key"`
 	Count int64  `json:"count"`
@@ -393,20 +368,30 @@ type AnalyticsSystemStatus struct {
 }
 
 type AnalyticsSummaryResponse struct {
-	Range                 string                          `json:"range"`
-	Timezone              string                          `json:"timezone"`
-	GeneratedAt           string                          `json:"generated_at"`
-	RetentionDays         int                             `json:"retention_days"`
-	KPIs                  AnalyticsKPIs                   `json:"kpis"`
-	DailyTrend            []AnalyticsDailyPoint           `json:"daily_trend"`
-	PeakHours             []AnalyticsHourlyPoint          `json:"peak_hours"`
-	TopDestinations       []AnalyticsTopDestination       `json:"top_destinations"`
-	TopQROrigins          []AnalyticsTopQROrigin          `json:"top_qr_origins"`
-	TopZeroResultSearches []AnalyticsZeroResultSearch     `json:"top_zero_result_searches"`
-	TopSelectedSearches   []AnalyticsTopSelectedSearch    `json:"top_selected_searches"`
-	ZeroResultSearches    []AnalyticsZeroResultSearchItem `json:"zero_result_searches"`
-	Breakdowns            AnalyticsBreakdowns             `json:"breakdowns"`
-	SystemStatus          AnalyticsSystemStatus           `json:"system_status"`
+	Range               string                       `json:"range"`
+	From                string                       `json:"from,omitempty"`
+	To                  string                       `json:"to,omitempty"`
+	Timezone            string                       `json:"timezone"`
+	GeneratedAt         string                       `json:"generated_at"`
+	RetentionDays       int                          `json:"retention_days"`
+	KPIs                AnalyticsKPIs                `json:"kpis"`
+	DailyTrend          []AnalyticsDailyPoint        `json:"daily_trend"`
+	PeakHours           []AnalyticsHourlyPoint       `json:"peak_hours"`
+	TopDestinations     []AnalyticsTopDestination    `json:"top_destinations"`
+	TopQROrigins        []AnalyticsTopQROrigin       `json:"top_qr_origins"`
+	TopSelectedSearches []AnalyticsTopSelectedSearch `json:"top_selected_searches"`
+	Breakdowns          AnalyticsBreakdowns          `json:"breakdowns"`
+	SystemStatus        AnalyticsSystemStatus        `json:"system_status"`
+}
+
+type analyticsDateRange struct {
+	rangeKey string
+	fromDate string
+	toDate   string
+	since    *time.Time
+	until    *time.Time
+	startDay time.Time
+	endDay   time.Time
 }
 
 func startOfBangkokDay(t time.Time) time.Time {
@@ -432,30 +417,101 @@ func resolveAnalyticsRange(raw string, now time.Time) (rangeKey string, since *t
 	}
 }
 
+func resolveAnalyticsRangeWithCustom(rawRange, rawFrom, rawTo string, now time.Time) (analyticsDateRange, error) {
+	normalized := strings.ToLower(strings.TrimSpace(rawRange))
+	if normalized != "custom" {
+		rangeKey, since, startDay, endDay := resolveAnalyticsRange(normalized, now)
+		return analyticsDateRange{
+			rangeKey: rangeKey,
+			since:    since,
+			until:    nil,
+			startDay: startDay,
+			endDay:   endDay,
+		}, nil
+	}
+
+	fromStr := strings.TrimSpace(rawFrom)
+	toStr := strings.TrimSpace(rawTo)
+	if fromStr == "" || toStr == "" {
+		return analyticsDateRange{}, errors.New("กรุณาระบุวันเริ่มต้น (from) และวันสิ้นสุด (to) ในรูปแบบ YYYY-MM-DD")
+	}
+
+	fromDay, err := time.ParseInLocation("2006-01-02", fromStr, bangkokLocation)
+	if err != nil || fromDay.Format("2006-01-02") != fromStr {
+		return analyticsDateRange{}, errors.New("รูปแบบวันเริ่มต้น (from) ไม่ถูกต้อง กรุณาใช้รูปแบบ YYYY-MM-DD")
+	}
+	toDay, err := time.ParseInLocation("2006-01-02", toStr, bangkokLocation)
+	if err != nil || toDay.Format("2006-01-02") != toStr {
+		return analyticsDateRange{}, errors.New("รูปแบบวันสิ้นสุด (to) ไม่ถูกต้อง กรุณาใช้รูปแบบ YYYY-MM-DD")
+	}
+	if fromDay.After(toDay) {
+		return analyticsDateRange{}, errors.New("วันเริ่มต้นต้องไม่มากกว่าวันสิ้นสุด")
+	}
+
+	daySpan := int(toDay.Sub(fromDay)/(24*time.Hour)) + 1
+	if daySpan > analyticsCustomMaxDays {
+		return analyticsDateRange{}, fmt.Errorf("ช่วงวันที่เลือกต้องไม่เกิน %d วัน", analyticsCustomMaxDays)
+	}
+
+	since := fromDay
+	until := toDay.AddDate(0, 0, 1)
+	return analyticsDateRange{
+		rangeKey: "custom",
+		fromDate: fromStr,
+		toDate:   toStr,
+		since:    &since,
+		until:    &until,
+		startDay: fromDay,
+		endDay:   toDay,
+	}, nil
+}
+
+func isWithinTimeWindow(t time.Time, since, until *time.Time) bool {
+	utc := t.UTC()
+	if since != nil && utc.Before(since.UTC()) {
+		return false
+	}
+	if until != nil && !utc.Before(until.UTC()) {
+		return false
+	}
+	return true
+}
+
+func applyTimeWindow(query *gorm.DB, since, until *time.Time) *gorm.DB {
+	if since != nil {
+		query = query.Where("created_at >= ?", since.UTC())
+	}
+	if until != nil {
+		query = query.Where("created_at < ?", until.UTC())
+	}
+	return query
+}
+
+func buildAnalyticsCSVFilename(dr analyticsDateRange, now time.Time) string {
+	if dr.rangeKey == "custom" && dr.fromDate != "" && dr.toDate != "" {
+		return fmt.Sprintf("analytics_%s_to_%s.csv", dr.fromDate, dr.toDate)
+	}
+	return fmt.Sprintf("hospital-nav-analytics-%s-%s.csv", dr.rangeKey, now.In(bangkokLocation).Format("20060102"))
+}
+
 type destAgg struct {
 	navStarts    int64
 	navSimStarts int64
 }
 
-type searchAgg struct {
-	count      int64
-	lastSeenAt time.Time
-}
-
 type analyticsAccumulator struct {
-	kpis            AnalyticsKPIs
-	sessions        map[string]struct{}
-	sessionOS       map[string]struct{}
-	sessionBrowser  map[string]struct{}
-	daily           map[string]*AnalyticsDailyPoint
-	earliestDay     time.Time
-	hourly          [24]int64
-	destinations    map[uint]*destAgg
-	qrOrigins       map[uint]int64
-	zeroSearches    map[string]*searchAgg
-	deviceOSCounts  map[string]int64
-	browserCounts   map[string]int64
-	mapModeCounts   map[string]int64
+	kpis           AnalyticsKPIs
+	sessions       map[string]struct{}
+	sessionOS      map[string]struct{}
+	sessionBrowser map[string]struct{}
+	daily          map[string]*AnalyticsDailyPoint
+	earliestDay    time.Time
+	hourly         [24]int64
+	destinations   map[uint]*destAgg
+	qrOrigins      map[uint]int64
+	deviceOSCounts map[string]int64
+	browserCounts  map[string]int64
+	mapModeCounts  map[string]int64
 }
 
 func newAnalyticsAccumulator() *analyticsAccumulator {
@@ -466,7 +522,6 @@ func newAnalyticsAccumulator() *analyticsAccumulator {
 		daily:          make(map[string]*AnalyticsDailyPoint),
 		destinations:   make(map[uint]*destAgg),
 		qrOrigins:      make(map[uint]int64),
-		zeroSearches:   make(map[string]*searchAgg),
 		deviceOSCounts: map[string]int64{
 			"android": 0,
 			"ios":     0,
@@ -576,19 +631,6 @@ func (a *analyticsAccumulator) add(evt models.AnalyticsEvent) {
 		}
 	case "manual_step_mode":
 		a.kpis.ManualStepModes++
-	case "search_no_result":
-		q := normalizeAnalyticsSearchQuery(evt.SearchQuery)
-		if q != "" {
-			s, ok := a.zeroSearches[q]
-			if !ok {
-				s = &searchAgg{lastSeenAt: evt.CreatedAt}
-				a.zeroSearches[q] = s
-			}
-			s.count++
-			if evt.CreatedAt.After(s.lastSeenAt) {
-				s.lastSeenAt = evt.CreatedAt
-			}
-		}
 	}
 }
 
@@ -598,6 +640,18 @@ func (a *analyticsAccumulator) finalize(
 	startDay time.Time,
 	endDay time.Time,
 	nodeNames map[uint]string,
+	sysStatus AnalyticsSystemStatus,
+) AnalyticsSummaryResponse {
+	return a.finalizeWithQRNames(rangeKey, now, startDay, endDay, nodeNames, nil, sysStatus)
+}
+
+func (a *analyticsAccumulator) finalizeWithQRNames(
+	rangeKey string,
+	now time.Time,
+	startDay time.Time,
+	endDay time.Time,
+	nodeNames map[uint]string,
+	qrNodeNames map[uint]string,
 	sysStatus AnalyticsSystemStatus,
 ) AnalyticsSummaryResponse {
 	a.kpis.UniqueSessions = int64(len(a.sessions))
@@ -666,12 +720,26 @@ func (a *analyticsAccumulator) finalize(
 		topDests = topDests[:analyticsTopDestinationsMax]
 	}
 
-	// Top QR origins
+	resolveQRName := func(id uint) string {
+		if qrNodeNames != nil {
+			if name := strings.TrimSpace(qrNodeNames[id]); name != "" {
+				return name
+			}
+		}
+		if nodeNames != nil {
+			if name := strings.TrimSpace(nodeNames[id]); name != "" {
+				return name
+			}
+		}
+		return fmt.Sprintf("จุดสแกน QR #%d", id)
+	}
+
+	// Top QR origins (always initialized as non-nil slice so JSON never emits null)
 	topQR := make([]AnalyticsTopQROrigin, 0, len(a.qrOrigins))
 	for id, scans := range a.qrOrigins {
 		topQR = append(topQR, AnalyticsTopQROrigin{
 			OriginNodeID: id,
-			Name:         resolveName(id),
+			Name:         resolveQRName(id),
 			Scans:        scans,
 		})
 	}
@@ -685,29 +753,7 @@ func (a *analyticsAccumulator) finalize(
 		topQR = topQR[:analyticsTopQROriginsMax]
 	}
 
-	// Top 15 zero-result searches
 	loc := bangkokLocation
-	topSearches := make([]AnalyticsZeroResultSearch, 0, len(a.zeroSearches))
-	for q, s := range a.zeroSearches {
-		topSearches = append(topSearches, AnalyticsZeroResultSearch{
-			SearchQuery: q,
-			Count:       s.count,
-			LastSeenAt:  s.lastSeenAt.In(loc).Format(time.RFC3339),
-		})
-	}
-	sort.Slice(topSearches, func(i, j int) bool {
-		if topSearches[i].Count != topSearches[j].Count {
-			return topSearches[i].Count > topSearches[j].Count
-		}
-		if topSearches[i].LastSeenAt != topSearches[j].LastSeenAt {
-			return topSearches[i].LastSeenAt > topSearches[j].LastSeenAt
-		}
-		return topSearches[i].SearchQuery < topSearches[j].SearchQuery
-	})
-	if len(topSearches) > analyticsTopSearchesMax {
-		topSearches = topSearches[:analyticsTopSearchesMax]
-	}
-
 	breakdowns := AnalyticsBreakdowns{
 		DeviceOS: []AnalyticsBreakdownItem{
 			{Key: "android", Count: a.deviceOSCounts["android"]},
@@ -731,34 +777,192 @@ func (a *analyticsAccumulator) finalize(
 	}
 
 	return AnalyticsSummaryResponse{
-		Range:                 rangeKey,
-		Timezone:              "Asia/Bangkok",
-		GeneratedAt:           now.In(loc).Format(time.RFC3339),
-		RetentionDays:         config.AnalyticsRetentionDays,
-		KPIs:                  a.kpis,
-		DailyTrend:            dailyTrend,
-		PeakHours:             peakHours,
-		TopDestinations:       topDests,
-		TopQROrigins:          topQR,
-		TopZeroResultSearches: topSearches,
-		TopSelectedSearches:   make([]AnalyticsTopSelectedSearch, 0),
-		ZeroResultSearches:    make([]AnalyticsZeroResultSearchItem, 0),
-		Breakdowns:            breakdowns,
-		SystemStatus:          sysStatus,
+		Range:               rangeKey,
+		Timezone:            "Asia/Bangkok",
+		GeneratedAt:         now.In(loc).Format(time.RFC3339),
+		RetentionDays:       config.AnalyticsRetentionDays,
+		KPIs:                a.kpis,
+		DailyTrend:          dailyTrend,
+		PeakHours:           peakHours,
+		TopDestinations:     topDests,
+		TopQROrigins:        topQR,
+		TopSelectedSearches: make([]AnalyticsTopSelectedSearch, 0),
+		Breakdowns:          breakdowns,
+		SystemStatus:        sysStatus,
 	}
 }
 
-func loadLiveNodeNamesAndSystemStatus() (map[uint]string, AnalyticsSystemStatus) {
+func qrNodeTypeThaiLabel(nodeType string) string {
+	switch strings.ToLower(strings.TrimSpace(nodeType)) {
+	case "entrance":
+		return "ทางเข้า"
+	case "elevator":
+		return "ลิฟต์"
+	case "stairs":
+		return "บันได"
+	case "junction":
+		return "ทางแยก"
+	case "waypoint":
+		return "จุดทางเดิน"
+	default:
+		return "จุดสแกน QR"
+	}
+}
+
+func formatQROriginNodeLabel(node models.MapNode, parentBuildingNames map[uint]string) string {
+	if trimmed := strings.TrimSpace(node.Name); trimmed != "" {
+		return trimmed
+	}
+	if node.BuildingNodeID != nil && *node.BuildingNodeID > 0 && parentBuildingNames != nil {
+		if parentName := strings.TrimSpace(parentBuildingNames[*node.BuildingNodeID]); parentName != "" {
+			return fmt.Sprintf("%s %s", qrNodeTypeThaiLabel(node.NodeType), parentName)
+		}
+	}
+	if !node.IsBuilding {
+		label := qrNodeTypeThaiLabel(node.NodeType)
+		if label != "จุดสแกน QR" {
+			return fmt.Sprintf("%s #%d", label, node.ID)
+		}
+	}
+	return fmt.Sprintf("จุดสแกน QR #%d", node.ID)
+}
+
+// consolidateQROriginCounts remaps historical/old QR origin node IDs to their canonical
+// current LIVE node IDs and sums scans so version publishes never split a QR point's count.
+func consolidateQROriginCounts(rawCounts map[uint]int64, aliasMap map[uint]uint) map[uint]int64 {
+	consolidated := make(map[uint]int64, len(rawCounts))
+	for id, scans := range rawCounts {
+		if id == 0 || scans <= 0 {
+			continue
+		}
+		canonicalID := id
+		if aliasMap != nil {
+			if resolved, ok := aliasMap[id]; ok && resolved > 0 {
+				canonicalID = resolved
+			}
+		}
+		consolidated[canonicalID] += scans
+	}
+	return consolidated
+}
+
+func resolveQROriginAliases(db *gorm.DB, rawIDs []uint) map[uint]uint {
+	aliasMap := make(map[uint]uint)
+	if db == nil || len(rawIDs) == 0 {
+		return aliasMap
+	}
+	for _, id := range rawIDs {
+		if id == 0 {
+			continue
+		}
+		if resolved, ok := ResolveNodeAlias(db, id); ok && resolved > 0 {
+			aliasMap[id] = resolved
+		}
+	}
+	return aliasMap
+}
+
+func buildQROriginLabelMap(
+	db *gorm.DB,
+	liveNodes []models.MapNode,
+	neededIDs map[uint]struct{},
+) map[uint]string {
+	labels := make(map[uint]string, len(neededIDs))
+	if len(neededIDs) == 0 {
+		return labels
+	}
+
+	nodeByID := make(map[uint]models.MapNode, len(liveNodes))
+	buildingNames := make(map[uint]string)
+	for _, n := range liveNodes {
+		nodeByID[n.ID] = n
+		if trimmed := strings.TrimSpace(n.Name); trimmed != "" {
+			buildingNames[n.ID] = trimmed
+		}
+	}
+
+	missingNodeIDs := make([]uint, 0)
+	for id := range neededIDs {
+		if id == 0 {
+			continue
+		}
+		if _, ok := nodeByID[id]; !ok {
+			missingNodeIDs = append(missingNodeIDs, id)
+		}
+	}
+
+	if db != nil && len(missingNodeIDs) > 0 {
+		var rows []models.MapNode
+		if err := db.Model(&models.MapNode{}).
+			Select("id, name, is_building, node_type, building_node_id").
+			Where("id IN ?", missingNodeIDs).
+			Find(&rows).Error; err == nil {
+			for _, n := range rows {
+				nodeByID[n.ID] = n
+				if trimmed := strings.TrimSpace(n.Name); trimmed != "" {
+					buildingNames[n.ID] = trimmed
+				}
+			}
+		}
+	}
+
+	// Fetch parent building names for unnamed sub-nodes (e.g. entrance/elevator/stairs/junction)
+	// in case the parent building itself was not among the scanned origin_node_ids.
+	missingParentIDs := make([]uint, 0)
+	seenParents := make(map[uint]struct{})
+	for id := range neededIDs {
+		node, ok := nodeByID[id]
+		if !ok || strings.TrimSpace(node.Name) != "" {
+			continue
+		}
+		if node.BuildingNodeID != nil && *node.BuildingNodeID > 0 {
+			parentID := *node.BuildingNodeID
+			if _, hasName := buildingNames[parentID]; !hasName {
+				if _, dup := seenParents[parentID]; !dup {
+					seenParents[parentID] = struct{}{}
+					missingParentIDs = append(missingParentIDs, parentID)
+				}
+			}
+		}
+	}
+
+	if db != nil && len(missingParentIDs) > 0 {
+		var parentRows []struct {
+			ID   uint
+			Name string
+		}
+		if err := db.Model(&models.MapNode{}).
+			Select("id, name").
+			Where("id IN ?", missingParentIDs).
+			Scan(&parentRows).Error; err == nil {
+			for _, p := range parentRows {
+				if trimmed := strings.TrimSpace(p.Name); trimmed != "" {
+					buildingNames[p.ID] = trimmed
+				}
+			}
+		}
+	}
+
+	for id := range neededIDs {
+		if node, ok := nodeByID[id]; ok {
+			labels[id] = formatQROriginNodeLabel(node, buildingNames)
+		}
+	}
+	return labels
+}
+
+func loadLiveNodeNamesAndSystemStatus() (map[uint]string, []models.MapNode, AnalyticsSystemStatus) {
 	nodeNames := make(map[uint]string)
+	var liveNodes []models.MapNode
 	status := AnalyticsSystemStatus{}
 
 	if config.DB == nil {
-		return nodeNames, status
+		return nodeNames, liveNodes, status
 	}
 
 	liveID, err := ResolveLiveVersionID()
 	if err != nil || liveID == 0 {
-		return nodeNames, status
+		return nodeNames, liveNodes, status
 	}
 	status.LiveVersionID = liveID
 
@@ -769,9 +973,10 @@ func loadLiveNodeNamesAndSystemStatus() (map[uint]string, AnalyticsSystemStatus)
 
 	snap, err := getRouteGraphSnapshot(liveID)
 	if err != nil || snap == nil {
-		return nodeNames, status
+		return nodeNames, liveNodes, status
 	}
 
+	liveNodes = snap.AllNodes
 	for _, n := range snap.AllNodes {
 		if trimmed := strings.TrimSpace(n.Name); trimmed != "" {
 			nodeNames[n.ID] = trimmed
@@ -785,7 +990,7 @@ func loadLiveNodeNamesAndSystemStatus() (map[uint]string, AnalyticsSystemStatus)
 		}
 	}
 
-	return nodeNames, status
+	return nodeNames, liveNodes, status
 }
 
 func backfillMissingNodeNames(nodeNames map[uint]string, ids ...map[uint]struct{}) {
@@ -829,22 +1034,24 @@ func backfillMissingNodeNames(nodeNames map[uint]string, ids ...map[uint]struct{
 	}
 }
 
-// GetAnalyticsSummary handles GET /api/admin/analytics/summary?range=today|7d|30d|all (protected).
+// GetAnalyticsSummary handles GET /api/admin/analytics/summary?range=today|7d|30d|all|custom&from=YYYY-MM-DD&to=YYYY-MM-DD (protected).
 func GetAnalyticsSummary(c *gin.Context) {
+	now := time.Now().UTC()
+	dr, err := resolveAnalyticsRangeWithCustom(c.Query("range"), c.Query("from"), c.Query("to"), now)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	if config.DB == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
 		return
 	}
 
-	now := time.Now().UTC()
-	rangeKey, since, startDay, endDay := resolveAnalyticsRange(c.Query("range"), now)
-
 	acc := newAnalyticsAccumulator()
 	query := config.DB.Model(&models.AnalyticsEvent{}).
 		Select("id, event_type, session_id, target_node_id, origin_node_id, search_query, device_os, browser_context, map_view_mode, created_at")
-	if since != nil {
-		query = query.Where("created_at >= ?", since.UTC())
-	}
+	query = applyTimeWindow(query, dr.since, dr.until)
 
 	var batch []models.AnalyticsEvent
 	if err := query.FindInBatches(&batch, analyticsBatchSize, func(_ *gorm.DB, _ int) error {
@@ -858,23 +1065,35 @@ func GetAnalyticsSummary(c *gin.Context) {
 		return
 	}
 
-	nodeNames, sysStatus := loadLiveNodeNamesAndSystemStatus()
-	neededIDs := make(map[uint]struct{}, len(acc.destinations)+len(acc.qrOrigins))
-	for id := range acc.destinations {
-		neededIDs[id] = struct{}{}
+	if len(acc.qrOrigins) > 0 {
+		rawQRIDs := make([]uint, 0, len(acc.qrOrigins))
+		for id := range acc.qrOrigins {
+			rawQRIDs = append(rawQRIDs, id)
+		}
+		qrAliases := resolveQROriginAliases(config.DB, rawQRIDs)
+		acc.qrOrigins = consolidateQROriginCounts(acc.qrOrigins, qrAliases)
 	}
-	for id := range acc.qrOrigins {
-		neededIDs[id] = struct{}{}
-	}
-	backfillMissingNodeNames(nodeNames, neededIDs)
 
-	resp := acc.finalize(rangeKey, now, startDay, endDay, nodeNames, sysStatus)
-	topSelected, zeroResults, searchErr := aggregateSearchSummary(config.DB, since)
+	nodeNames, liveNodes, sysStatus := loadLiveNodeNamesAndSystemStatus()
+	destNeededIDs := make(map[uint]struct{}, len(acc.destinations))
+	for id := range acc.destinations {
+		destNeededIDs[id] = struct{}{}
+	}
+	qrNeededIDs := make(map[uint]struct{}, len(acc.qrOrigins))
+	for id := range acc.qrOrigins {
+		qrNeededIDs[id] = struct{}{}
+	}
+	backfillMissingNodeNames(nodeNames, destNeededIDs, qrNeededIDs)
+	qrLabels := buildQROriginLabelMap(config.DB, liveNodes, qrNeededIDs)
+
+	resp := acc.finalizeWithQRNames(dr.rangeKey, now, dr.startDay, dr.endDay, nodeNames, qrLabels, sysStatus)
+	resp.From = dr.fromDate
+	resp.To = dr.toDate
+	topSelected, searchErr := aggregateSearchSummary(config.DB, dr.since, dr.until)
 	if searchErr != nil {
 		log.Printf("[Analytics] Warning: failed to aggregate search_events summary: %v", searchErr)
 	} else {
 		resp.TopSelectedSearches = topSelected
-		resp.ZeroResultSearches = zeroResults
 	}
 	c.JSON(http.StatusOK, resp)
 }
@@ -983,31 +1202,33 @@ func writeAnalyticsEventsCSV(w io.Writer, events []models.AnalyticsEvent, nodeNa
 	})
 }
 
-// ExportAnalyticsCSV handles GET /api/admin/analytics/export?range=today|7d|30d|all (protected).
+// ExportAnalyticsCSV handles GET /api/admin/analytics/export?range=today|7d|30d|all|custom&from=YYYY-MM-DD&to=YYYY-MM-DD (protected).
 // Streams rows in batches via FindInBatches directly into the CSV response to avoid loading all rows into RAM.
 func ExportAnalyticsCSV(c *gin.Context) {
+	now := time.Now().UTC()
+	dr, err := resolveAnalyticsRangeWithCustom(c.Query("range"), c.Query("from"), c.Query("to"), now)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
 	if config.DB == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "database unavailable"})
 		return
 	}
 
-	now := time.Now().UTC()
-	rangeKey, since, _, _ := resolveAnalyticsRange(c.Query("range"), now)
-
 	query := config.DB.Model(&models.AnalyticsEvent{}).
 		Select("id, event_type, session_id, target_node_id, origin_node_id, search_query, device_os, browser_context, map_view_mode, created_at").
 		Order("id ASC")
-	if since != nil {
-		query = query.Where("created_at >= ?", since.UTC())
-	}
+	query = applyTimeWindow(query, dr.since, dr.until)
 
-	nodeNames, _ := loadLiveNodeNamesAndSystemStatus()
+	nodeNames, _, _ := loadLiveNodeNamesAndSystemStatus()
 	if nodeNames == nil {
 		nodeNames = make(map[uint]string)
 	}
 	checkedMissingIDs := make(map[uint]struct{})
 
-	filename := fmt.Sprintf("hospital-nav-analytics-%s-%s.csv", rangeKey, now.In(bangkokLocation).Format("20060102"))
+	filename := buildAnalyticsCSVFilename(dr, now)
 	c.Header("Content-Type", "text/csv; charset=utf-8")
 	c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
 	c.Header("X-Content-Type-Options", "nosniff")

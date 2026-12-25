@@ -57,43 +57,23 @@ func TestNormalizeAnalyticsEventValidation(t *testing.T) {
 		}
 	}
 
-	// Disallowed event type (including arrival KPI attempt)
-	for _, bad := range []string{"", "nav_arrived", "arrival", "click", "PAGE VIEW"} {
+	// Disallowed event types (including arrival KPI attempt and legacy search_no_result)
+	for _, bad := range []string{"", "nav_arrived", "arrival", "click", "PAGE VIEW", "search_no_result"} {
 		if _, _, err := normalizeAnalyticsEvent(AnalyticsEventInput{EventType: bad}, now); err == nil {
 			t.Fatalf("expected event_type %q to be rejected", bad)
 		}
 	}
 
-	// search_no_result normalization, rune-safe truncation (120 runes), and blank ignore
-	longThai := strings.Repeat("ก", 140)
-	evt, persist, err := normalizeAnalyticsEvent(AnalyticsEventInput{
-		EventType:   "search_no_result",
-		SessionID:   strings.Repeat("x", 90),
-		SearchQuery: "  " + longThai + "  ",
+	// SessionID truncation at 64 runes
+	evtSess, persistSess, errSess := normalizeAnalyticsEvent(AnalyticsEventInput{
+		EventType: "page_view",
+		SessionID: strings.Repeat("x", 90),
 	}, now)
-	if err != nil || !persist {
-		t.Fatalf("expected valid search_no_result, err=%v persist=%v", err, persist)
+	if errSess != nil || !persistSess {
+		t.Fatalf("expected valid page_view, err=%v persist=%v", errSess, persistSess)
 	}
-	if len([]rune(evt.SearchQuery)) != 120 {
-		t.Fatalf("expected SearchQuery capped at 120 runes, got %d", len([]rune(evt.SearchQuery)))
-	}
-	if len([]rune(evt.SessionID)) != 64 {
-		t.Fatalf("expected SessionID capped at 64 runes, got %d", len([]rune(evt.SessionID)))
-	}
-
-	evtCase, persistCase, errCase := normalizeAnalyticsEvent(AnalyticsEventInput{
-		EventType:   "search_no_result",
-		SearchQuery: "  CT   Scan  ",
-	}, now)
-	if errCase != nil || !persistCase || evtCase.SearchQuery != "ct scan" {
-		t.Fatalf("expected lowercased collapsed 'ct scan', got %q (err=%v persist=%v)", evtCase.SearchQuery, errCase, persistCase)
-	}
-
-	if _, persistEmpty, errEmpty := normalizeAnalyticsEvent(AnalyticsEventInput{
-		EventType:   "search_no_result",
-		SearchQuery: "   ",
-	}, now); errEmpty != nil || persistEmpty {
-		t.Fatalf("expected blank search_no_result to be ignored without error, persist=%v err=%v", persistEmpty, errEmpty)
+	if len([]rune(evtSess.SessionID)) != 64 {
+		t.Fatalf("expected SessionID capped at 64 runes, got %d", len([]rune(evtSess.SessionID)))
 	}
 }
 
@@ -122,8 +102,6 @@ func TestAnalyticsBangkokTimezoneBucketingAndSummary(t *testing.T) {
 		{EventType: "nav_sim_start", SessionID: "s2", TargetNodeID: uintPtr(2), DeviceOS: "ios", BrowserContext: "browser", MapViewMode: "satellite", CreatedAt: earlierUTC},
 		{EventType: "nav_start", SessionID: "s2", TargetNodeID: uintPtr(3), DeviceOS: "ios", BrowserContext: "browser", MapViewMode: "road", CreatedAt: earlierUTC},
 		{EventType: "manual_step_mode", SessionID: "s2", TargetNodeID: uintPtr(3), CreatedAt: earlierUTC},
-		{EventType: "search_no_result", SessionID: "s1", SearchQuery: "คลินิกตา", CreatedAt: earlierUTC},
-		{EventType: "search_no_result", SessionID: "s2", SearchQuery: "คลินิกตา", CreatedAt: crossingUTC},
 	}
 	for _, e := range events {
 		acc.add(e)
@@ -183,14 +161,6 @@ func TestAnalyticsBangkokTimezoneBucketingAndSummary(t *testing.T) {
 		t.Fatalf("unexpected top QR origins: %+v", summary.TopQROrigins)
 	}
 
-	// Top zero-result searches grouped with latest timestamp
-	if len(summary.TopZeroResultSearches) != 1 || summary.TopZeroResultSearches[0].Count != 2 {
-		t.Fatalf("unexpected top zero-result searches: %+v", summary.TopZeroResultSearches)
-	}
-	if summary.TopZeroResultSearches[0].LastSeenAt != crossingUTC.In(bangkokLocation).Format(time.RFC3339) {
-		t.Fatalf("unexpected last_seen_at: %s", summary.TopZeroResultSearches[0].LastSeenAt)
-	}
-
 	// Unique-session OS breakdown (s1=android, s2=ios)
 	osMap := make(map[string]int64)
 	for _, item := range summary.Breakdowns.DeviceOS {
@@ -201,19 +171,11 @@ func TestAnalyticsBangkokTimezoneBucketingAndSummary(t *testing.T) {
 	}
 }
 
-func TestAnalyticsTopDestinationsAndSearchesCaps(t *testing.T) {
+func TestAnalyticsTopDestinationsCap(t *testing.T) {
 	now := time.Date(2026, 12, 17, 3, 0, 0, 0, time.UTC)
 	acc := newAnalyticsAccumulator()
 	for i := uint(1); i <= 15; i++ {
 		acc.add(models.AnalyticsEvent{EventType: "nav_start", SessionID: "s", TargetNodeID: uintPtr(i), CreatedAt: now})
-	}
-	for i := 0; i < 20; i++ {
-		acc.add(models.AnalyticsEvent{
-			EventType:   "search_no_result",
-			SessionID:   "s",
-			SearchQuery: strings.Repeat("a", i+2),
-			CreatedAt:   now,
-		})
 	}
 	rk, _, sd, ed := resolveAnalyticsRange("today", now)
 	s := acc.finalize(rk, now, sd, ed, nil, AnalyticsSystemStatus{})
@@ -222,9 +184,6 @@ func TestAnalyticsTopDestinationsAndSearchesCaps(t *testing.T) {
 	}
 	if s.TopDestinations[0].Name != "อาคาร #1" {
 		t.Fatalf("expected fallback node name 'อาคาร #1', got %q", s.TopDestinations[0].Name)
-	}
-	if len(s.TopZeroResultSearches) != 15 {
-		t.Fatalf("expected top zero-result searches capped at 15, got %d", len(s.TopZeroResultSearches))
 	}
 	if len(s.DailyTrend) != 1 {
 		t.Fatalf("expected today daily trend length 1, got %d", len(s.DailyTrend))
@@ -342,5 +301,252 @@ func TestAnalyticsRetentionCutoffAndRateLimiter(t *testing.T) {
 	r.ServeHTTP(wIgnore, reqIgnore)
 	if wIgnore.Code != http.StatusNoContent {
 		t.Fatalf("expected 204 for ignored legacy search_no_result with unknown field, got %d", wIgnore.Code)
+	}
+}
+
+func TestAnalyticsTopQROriginsConsolidationAndReadableLabels(t *testing.T) {
+	now := time.Date(2026, 12, 25, 6, 30, 0, 0, time.UTC)
+
+	// 1. Empty accumulator must still return non-nil TopQROrigins slice (never JSON null)
+	emptyAcc := newAnalyticsAccumulator()
+	rk, _, sd, ed := resolveAnalyticsRange("7d", now)
+	emptySummary := emptyAcc.finalizeWithQRNames(rk, now, sd, ed, nil, nil, AnalyticsSystemStatus{})
+	if emptySummary.TopQROrigins == nil || len(emptySummary.TopQROrigins) != 0 {
+		t.Fatalf("expected non-nil empty TopQROrigins slice, got %#v", emptySummary.TopQROrigins)
+	}
+
+	// 2. Alias consolidation merges historical old_node_id scans into current LIVE node ID
+	acc := newAnalyticsAccumulator()
+	events := []models.AnalyticsEvent{
+		{EventType: "qr_scan", SessionID: "s1", OriginNodeID: uintPtr(5001), CreatedAt: now}, // old alias -> 7091
+		{EventType: "qr_scan", SessionID: "s2", OriginNodeID: uintPtr(7091), CreatedAt: now}, // current LIVE
+		{EventType: "qr_scan", SessionID: "s3", OriginNodeID: uintPtr(7091), CreatedAt: now}, // current LIVE
+		{EventType: "qr_scan", SessionID: "s4", OriginNodeID: uintPtr(7200), CreatedAt: now}, // unnamed entrance with parent building
+		{EventType: "qr_scan", SessionID: "s5", OriginNodeID: uintPtr(7200), CreatedAt: now},
+		{EventType: "qr_scan", SessionID: "s6", OriginNodeID: uintPtr(9999), CreatedAt: now}, // deleted node without alias
+	}
+	for _, e := range events {
+		acc.add(e)
+	}
+
+	acc.qrOrigins = consolidateQROriginCounts(acc.qrOrigins, map[uint]uint{
+		5001: 7091,
+	})
+
+	parentBuildingID := uint(7100)
+	liveNodes := []models.MapNode{
+		{ID: 7091, Name: "อาคารอุบัติเหตุฉุกเฉินและผู้ป่วยนอก", IsBuilding: true, NodeType: "building"},
+		{ID: 7100, Name: "อาคารเภสัชกรรม", IsBuilding: true, NodeType: "building"},
+		{ID: 7200, Name: "", IsBuilding: false, NodeType: "entrance", BuildingNodeID: &parentBuildingID},
+	}
+	qrNeeded := map[uint]struct{}{
+		7091: {},
+		7200: {},
+		9999: {},
+	}
+	qrLabels := buildQROriginLabelMap(nil, liveNodes, qrNeeded)
+	summary := acc.finalizeWithQRNames(rk, now, sd, ed, nil, qrLabels, AnalyticsSystemStatus{})
+
+	if summary.KPIs.QRScans != 6 {
+		t.Fatalf("expected QRScans KPI=6, got %d", summary.KPIs.QRScans)
+	}
+	if len(summary.TopQROrigins) != 3 {
+		t.Fatalf("expected 3 consolidated QR origins, got %d (%+v)", len(summary.TopQROrigins), summary.TopQROrigins)
+	}
+
+	// Ranked desc: 7091 (3 scans), 7200 (2 scans), 9999 (1 scan)
+	if summary.TopQROrigins[0].OriginNodeID != 7091 || summary.TopQROrigins[0].Scans != 3 ||
+		summary.TopQROrigins[0].Name != "อาคารอุบัติเหตุฉุกเฉินและผู้ป่วยนอก" {
+		t.Fatalf("unexpected rank 1 QR origin: %+v", summary.TopQROrigins[0])
+	}
+	if summary.TopQROrigins[1].OriginNodeID != 7200 || summary.TopQROrigins[1].Scans != 2 ||
+		summary.TopQROrigins[1].Name != "ทางเข้า อาคารเภสัชกรรม" {
+		t.Fatalf("unexpected rank 2 QR origin (expected parent building label): %+v", summary.TopQROrigins[1])
+	}
+	if summary.TopQROrigins[2].OriginNodeID != 9999 || summary.TopQROrigins[2].Scans != 1 ||
+		summary.TopQROrigins[2].Name != "จุดสแกน QR #9999" {
+		t.Fatalf("unexpected rank 3 QR origin (expected readable QR fallback): %+v", summary.TopQROrigins[2])
+	}
+}
+
+func TestAnalyticsCustomDateRangeBangkokParsingAndValidation(t *testing.T) {
+	nowUTC := time.Date(2026, 12, 25, 7, 0, 0, 0, time.UTC)
+
+	// 1. Valid custom range: 2026-12-01..2026-12-15 in Asia/Bangkok (+07:00)
+	dr, err := resolveAnalyticsRangeWithCustom("custom", "2026-12-01", "2026-12-15", nowUTC)
+	if err != nil {
+		t.Fatalf("expected valid custom range, got err=%v", err)
+	}
+	if dr.rangeKey != "custom" || dr.fromDate != "2026-12-01" || dr.toDate != "2026-12-15" {
+		t.Fatalf("unexpected custom range metadata: %+v", dr)
+	}
+	wantSinceUTC := time.Date(2026, 11, 30, 17, 0, 0, 0, time.UTC) // 2026-12-01 00:00:00 +07:00
+	wantUntilUTC := time.Date(2026, 12, 15, 17, 0, 0, 0, time.UTC) // 2026-12-16 00:00:00 +07:00
+	if dr.since == nil || !dr.since.UTC().Equal(wantSinceUTC) {
+		t.Fatalf("expected since=%v UTC, got %v", wantSinceUTC, dr.since)
+	}
+	if dr.until == nil || !dr.until.UTC().Equal(wantUntilUTC) {
+		t.Fatalf("expected until=%v UTC, got %v", wantUntilUTC, dr.until)
+	}
+	if dr.startDay.Format("2006-01-02") != "2026-12-01" || dr.endDay.Format("2006-01-02") != "2026-12-15" {
+		t.Fatalf("unexpected start/end days: %s..%s", dr.startDay.Format("2006-01-02"), dr.endDay.Format("2006-01-02"))
+	}
+
+	// 2. Single-day custom range and 366-day leap-year range should pass
+	singleDay, err := resolveAnalyticsRangeWithCustom("custom", "2026-12-10", "2026-12-10", nowUTC)
+	if err != nil {
+		t.Fatalf("expected single-day custom range to pass, got %v", err)
+	}
+	if singleDay.until.Sub(*singleDay.since) != 24*time.Hour {
+		t.Fatalf("expected exact 24h half-open window for single day, got %v", singleDay.until.Sub(*singleDay.since))
+	}
+	if _, err := resolveAnalyticsRangeWithCustom("custom", "2024-01-01", "2024-12-31", nowUTC); err != nil {
+		t.Fatalf("expected 366-day leap year span to pass, got %v", err)
+	}
+
+	// 3. Backward compatibility: today/7d/30d/all keep until == nil
+	for _, rk := range []string{"today", "7d", "30d", "all", ""} {
+		legacy, err := resolveAnalyticsRangeWithCustom(rk, "", "", nowUTC)
+		if err != nil {
+			t.Fatalf("expected legacy range %q to succeed, got %v", rk, err)
+		}
+		if legacy.until != nil {
+			t.Fatalf("expected legacy range %q to have nil until, got %v", rk, legacy.until)
+		}
+	}
+
+	// 4. Invalid custom ranges must fail with error
+	badCases := []struct {
+		name string
+		from string
+		to   string
+	}{
+		{"missing_both", "", ""},
+		{"missing_to", "2026-12-01", ""},
+		{"missing_from", "", "2026-12-15"},
+		{"bad_format_slash", "2026/12/01", "2026/12/15"},
+		{"invalid_month", "2026-13-01", "2026-12-15"},
+		{"non_leap_feb29", "2026-02-29", "2026-03-01"},
+		{"from_after_to", "2026-12-16", "2026-12-15"},
+		{"exceeds_366_days", "2025-01-01", "2026-01-02"},
+	}
+	for _, tc := range badCases {
+		if _, err := resolveAnalyticsRangeWithCustom("custom", tc.from, tc.to, nowUTC); err == nil {
+			t.Fatalf("case %s (%s..%s): expected error, got nil", tc.name, tc.from, tc.to)
+		}
+	}
+
+	// 5. HTTP 400 validation on both GetAnalyticsSummary and ExportAnalyticsCSV
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.GET("/api/admin/analytics/summary", GetAnalyticsSummary)
+	r.GET("/api/admin/analytics/export", ExportAnalyticsCSV)
+
+	badURLs := []string{
+		"/api/admin/analytics/summary?range=custom&from=2026-12-20&to=2026-12-10",
+		"/api/admin/analytics/summary?range=custom&from=bad-date&to=2026-12-10",
+		"/api/admin/analytics/export?range=custom&from=2026-12-20&to=2026-12-10",
+		"/api/admin/analytics/export?range=custom",
+	}
+	for _, url := range badURLs {
+		req := httptest.NewRequest(http.MethodGet, url, nil)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusBadRequest {
+			t.Fatalf("GET %s: expected 400 Bad Request, got %d (%s)", url, w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), `"error"`) {
+			t.Fatalf("GET %s: expected JSON error body, got %s", url, w.Body.String())
+		}
+	}
+}
+
+func TestAnalyticsCustomWindowFilteringAndCSVExport(t *testing.T) {
+	nowUTC := time.Date(2026, 12, 25, 7, 0, 0, 0, time.UTC)
+	dr, err := resolveAnalyticsRangeWithCustom("custom", "2026-12-01", "2026-12-15", nowUTC)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Boundary timestamps around [2026-12-01 00:00:00 +07:00, 2026-12-16 00:00:00 +07:00)
+	beforeStartUTC := time.Date(2026, 11, 30, 16, 59, 59, 0, time.UTC) // 2026-11-30 23:59:59 +07:00 -> OUT
+	exactStartUTC := time.Date(2026, 11, 30, 17, 0, 0, 0, time.UTC)    // 2026-12-01 00:00:00 +07:00 -> IN
+	exactEndInUTC := time.Date(2026, 12, 15, 16, 59, 59, 0, time.UTC)  // 2026-12-15 23:59:59 +07:00 -> IN
+	exactAfterUTC := time.Date(2026, 12, 15, 17, 0, 0, 0, time.UTC)    // 2026-12-16 00:00:00 +07:00 -> OUT
+
+	// 1. Analytics events filtering + continuous 15-day DailyTrend
+	allAnalytics := []models.AnalyticsEvent{
+		{EventType: "page_view", SessionID: "out-before", DeviceOS: "android", BrowserContext: "browser", CreatedAt: beforeStartUTC},
+		{EventType: "page_view", SessionID: "in-start", DeviceOS: "android", BrowserContext: "line", CreatedAt: exactStartUTC},
+		{EventType: "nav_start", SessionID: "in-end", TargetNodeID: uintPtr(5), DeviceOS: "ios", BrowserContext: "browser", CreatedAt: exactEndInUTC},
+		{EventType: "page_view", SessionID: "out-after", DeviceOS: "desktop", BrowserContext: "browser", CreatedAt: exactAfterUTC},
+	}
+
+	acc := newAnalyticsAccumulator()
+	filteredEvents := make([]models.AnalyticsEvent, 0)
+	for _, evt := range allAnalytics {
+		if isWithinTimeWindow(evt.CreatedAt, dr.since, dr.until) {
+			acc.add(evt)
+			filteredEvents = append(filteredEvents, evt)
+		}
+	}
+	summary := acc.finalizeWithQRNames(dr.rangeKey, nowUTC, dr.startDay, dr.endDay, map[uint]string{5: "อาคาร OPD"}, nil, AnalyticsSystemStatus{})
+
+	if summary.KPIs.PageViews != 1 || summary.KPIs.NavStarts != 1 || summary.KPIs.UniqueSessions != 2 {
+		t.Fatalf("expected only in-window analytics events, got KPIs=%+v", summary.KPIs)
+	}
+	if len(summary.DailyTrend) != 15 {
+		t.Fatalf("expected 15 continuous daily points for Dec 1..15, got %d", len(summary.DailyTrend))
+	}
+	if summary.DailyTrend[0].Date != "2026-12-01" || summary.DailyTrend[0].PageViews != 1 {
+		t.Fatalf("expected Dec 1 to have 1 page_view, got %+v", summary.DailyTrend[0])
+	}
+	if summary.DailyTrend[7].Date != "2026-12-08" || summary.DailyTrend[7].PageViews != 0 {
+		t.Fatalf("expected Dec 8 zero-filled day, got %+v", summary.DailyTrend[7])
+	}
+	if summary.DailyTrend[14].Date != "2026-12-15" || summary.DailyTrend[14].NavStarts != 1 {
+		t.Fatalf("expected Dec 15 to have 1 nav_start, got %+v", summary.DailyTrend[14])
+	}
+
+	// 2. Search events filtering within the exact same [since, until) window (popular search_select only)
+	allSearch := []models.SearchEvent{
+		{EventType: "search_select", TargetType: "building", TargetLabel: "นอกช่วงก่อน", CreatedAt: beforeStartUTC},
+		{EventType: "search_select", TargetType: "building", TargetLabel: "อาคาร OPD", CreatedAt: exactStartUTC},
+		{EventType: "search_submit", QueryText: "คลินิกนอกเวลา", MatchedCount: 0, CreatedAt: exactEndInUTC},
+		{EventType: "search_select", TargetType: "building", TargetLabel: "นอกช่วงหลัง", CreatedAt: exactAfterUTC},
+	}
+	searchAcc := newSearchSummaryAccumulator()
+	for _, se := range allSearch {
+		if isWithinTimeWindow(se.CreatedAt, dr.since, dr.until) {
+			searchAcc.add(se)
+		}
+	}
+	topSelected := searchAcc.finalize()
+	if len(topSelected) != 1 || topSelected[0].Label != "อาคาร OPD" {
+		t.Fatalf("expected only in-window search_select, got %+v", topSelected)
+	}
+
+	// 3. CSV export filename & rows for custom range
+	if got := buildAnalyticsCSVFilename(dr, nowUTC); got != "analytics_2026-12-01_to_2026-12-15.csv" {
+		t.Fatalf("unexpected custom CSV filename: %q", got)
+	}
+	legacy7d, _ := resolveAnalyticsRangeWithCustom("7d", "", "", nowUTC)
+	if got := buildAnalyticsCSVFilename(legacy7d, nowUTC); got != "hospital-nav-analytics-7d-20261225.csv" {
+		t.Fatalf("unexpected legacy CSV filename: %q", got)
+	}
+
+	var buf bytes.Buffer
+	if err := writeAnalyticsEventsCSV(&buf, filteredEvents, map[uint]string{5: "อาคาร OPD"}); err != nil {
+		t.Fatalf("writeAnalyticsEventsCSV failed: %v", err)
+	}
+	records, err := csv.NewReader(bytes.NewReader(buf.Bytes()[3:])).ReadAll()
+	if err != nil {
+		t.Fatalf("csv parse failed: %v", err)
+	}
+	if len(records) != 3 { // header + 2 in-window rows
+		t.Fatalf("expected header + 2 in-window CSV rows, got %d", len(records))
+	}
+	if records[1][0] != "2026-12-01 00:00:00" || records[2][0] != "2026-12-15 23:59:59" {
+		t.Fatalf("unexpected Bangkok CSV timestamps: %q, %q", records[1][0], records[2][0])
 	}
 }
