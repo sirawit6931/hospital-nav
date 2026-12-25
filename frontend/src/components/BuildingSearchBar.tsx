@@ -2,15 +2,13 @@
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Building2,
   CornerDownLeft,
-  MapPin,
   Navigation,
   Search,
   X,
 } from "lucide-react";
-import type { Category, MapNode } from "@/lib/api";
-import { classifyBuilding } from "@/lib/hospital";
+import type { Category, Department, MapNode } from "@/lib/api";
+import SearchResultLabel from "./SearchResultLabel";
 import {
   QUICK_SEARCH_TERMS,
   buildSearchSuggestions,
@@ -24,36 +22,8 @@ interface BuildingSearchBarProps {
   onChange: (nextValue: string) => void;
   onSubmit: (query: string) => void;
   onClear: () => void;
-  onSelectSuggestion: (building: MapNode, fillText: string) => void;
-  onRouteSuggestion: (building: MapNode) => void;
-}
-
-function HighlightMatch({ text, query }: { text: string; query: string }) {
-  const trimmed = query.trim();
-  if (!trimmed) return <>{text}</>;
-
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const regex = new RegExp(`(${escaped})`, "gi");
-  const parts = text.split(regex);
-
-  if (parts.length <= 1) return <>{text}</>;
-
-  return (
-    <>
-      {parts.map((part, i) =>
-        part.toLowerCase() === trimmed.toLowerCase() ? (
-          <mark
-            key={i}
-            className="bg-[#CCFBF1] text-[#0F766E] font-bold rounded px-0.5"
-          >
-            {part}
-          </mark>
-        ) : (
-          <span key={i}>{part}</span>
-        )
-      )}
-    </>
-  );
+  onSelectSuggestion: (building: MapNode, fillText: string, department?: Department) => void;
+  onRouteSuggestion: (building: MapNode, department?: Department) => void;
 }
 
 export default function BuildingSearchBar({
@@ -71,8 +41,8 @@ export default function BuildingSearchBar({
   const wrapperRef = useRef<HTMLDivElement | null>(null);
 
   const suggestions = useMemo<SearchSuggestion[]>(
-    () => buildSearchSuggestions(allBuildings, value, 6),
-    [allBuildings, value]
+    () => buildSearchSuggestions(allBuildings, value, 6, "th", categories),
+    [allBuildings, value, categories]
   );
 
   // Close dropdown when clicking outside
@@ -110,8 +80,8 @@ export default function BuildingSearchBar({
       e.preventDefault();
       const picked = suggestions[highlightedIndex];
       if (picked) {
-        onSelectSuggestion(picked.building, picked.primaryText);
-        onRouteSuggestion(picked.building);
+        onSelectSuggestion(picked.building, picked.primaryText, picked.matchedDepartment);
+        onRouteSuggestion(picked.building, picked.matchedDepartment);
         setIsOpen(false);
         setHighlightedIndex(-1);
       }
@@ -144,6 +114,8 @@ export default function BuildingSearchBar({
             onKeyDown={handleKeyDown}
             placeholder="พิมพ์ชื่อตึก, แผนก เช่น ร่มเย็น, NICU, ตา, MRI"
             aria-label="ค้นหาอาคารหรือแผนก"
+            role="combobox"
+            aria-controls="building-search-results"
             aria-expanded={isOpen}
             aria-autocomplete="list"
             autoComplete="off"
@@ -175,8 +147,8 @@ export default function BuildingSearchBar({
       {/* Autocomplete Suggestions Dropdown */}
       {isOpen && (
         <div
-          role="listbox"
-          className="absolute left-0 right-0 top-[calc(100%+6px)] z-[600] rounded-2xl bg-white border border-slate-200 shadow-[0_14px_34px_rgba(15,23,42,0.14)] overflow-hidden"
+          id="building-search-results" role="listbox"
+          className="absolute left-0 right-0 top-[calc(100%+6px)] z-[600] rounded-2xl bg-[#F7F8F5] border-[1.5px] border-[#B2BFB8] shadow-xl overflow-hidden"
         >
           {!hasTyped ? (
             /* Quick popular department suggestions when focused & empty */
@@ -221,9 +193,8 @@ export default function BuildingSearchBar({
                 </span>
               </div>
 
-              <ul className="max-h-72 overflow-y-auto divide-y divide-slate-100">
+              <ul className="max-h-72 overflow-y-auto divide-y divide-[#D6DFDA]">
                 {suggestions.map((item, idx) => {
-                  const badge = classifyBuilding(item.building, categories);
                   const isHighlighted = idx === highlightedIndex;
 
                   return (
@@ -238,55 +209,14 @@ export default function BuildingSearchBar({
                       <button
                         type="button"
                         onClick={() => {
-                          onSelectSuggestion(item.building, item.primaryText);
-                          onRouteSuggestion(item.building);
+                          onSelectSuggestion(item.building, item.primaryText, item.matchedDepartment);
+                          onRouteSuggestion(item.building, item.matchedDepartment);
                           setIsOpen(false);
                           setHighlightedIndex(-1);
                         }}
                         className="flex-1 min-w-0 flex items-start gap-2.5 text-left cursor-pointer"
                       >
-                        <div className="w-8 h-8 rounded-lg bg-slate-100 text-[#0F766E] flex items-center justify-center shrink-0 mt-0.5">
-                          {item.matchType === "building" ||
-                          item.matchType === "fuzzy" ? (
-                            <Building2 className="w-4 h-4" />
-                          ) : (
-                            <MapPin className="w-4 h-4" />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="text-sm font-bold text-[#0F172A] leading-snug">
-                              <HighlightMatch
-                                text={item.primaryText}
-                                query={value}
-                              />
-                            </span>
-                            {item.matchedFloor && (
-                              <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-teal-50 border border-teal-200 text-[10px] font-bold text-[#0F766E]">
-                                {item.matchedFloor}
-                              </span>
-                            )}
-                            <span
-                              className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-bold border"
-                              style={{
-                                color: badge.badgeStyle.text,
-                                backgroundColor: badge.badgeStyle.bg,
-                                borderColor: badge.badgeStyle.border,
-                              }}
-                            >
-                              {badge.badgeLabel}
-                            </span>
-                          </div>
-                          {item.secondaryText && (
-                            <p className="text-xs text-slate-500 truncate mt-0.5">
-                              {item.matchedRoom ? "อาคาร: " : ""}
-                              <HighlightMatch
-                                text={item.secondaryText}
-                                query={value}
-                              />
-                            </p>
-                          )}
-                        </div>
+                        <SearchResultLabel item={item} query={value} lang="th" />
                       </button>
 
                       <button
@@ -295,10 +225,10 @@ export default function BuildingSearchBar({
                           ev.stopPropagation();
                           setIsOpen(false);
                           setHighlightedIndex(-1);
-                          onRouteSuggestion(item.building);
+                          onRouteSuggestion(item.building, item.matchedDepartment);
                         }}
-                        title={`นำทางไป ${item.building.name}`}
-                        aria-label={`นำทางไป ${item.building.name}`}
+                        title={`นำทางไป ${item.primaryText}`}
+                        aria-label={`นำทางไป ${item.primaryText}`}
                         className="min-h-[38px] px-2.5 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-semibold inline-flex items-center gap-1 shrink-0 cursor-pointer"
                       >
                         <Navigation className="w-3.5 h-3.5" />

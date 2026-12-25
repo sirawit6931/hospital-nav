@@ -261,6 +261,16 @@ h3,
   box-shadow: 0 4px 16px rgba(15, 23, 42, 0.12) !important;
 }
 
+.public-map-controls .maplibregl-ctrl-group {
+  background: rgb(247 248 245 / 95%) !important;
+  border: 1.5px solid #B2BFB8 !important;
+  backdrop-filter: blur(12px);
+}
+
+.public-map-controls .maplibregl-ctrl-group button + button {
+  border-top-color: #C3CEC8;
+}
+
 .maplibregl-ctrl-group button {
   width: 38px !important;
   height: 38px !important;

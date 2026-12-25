@@ -1147,62 +1147,8 @@ export function formatFloorCount(
 // 5. BILINGUAL SEARCH SUPPORT
 // ============================================================================
 
-const aliasCache = new WeakMap<object, string[]>();
-
-/**
- * Returns extra English & Thai search terms for a building so users can type
- * in either Thai or English ("ER", "Emergency", "OPD", "Surgery", "Romyen", or
- * Thai names for English-entered admin buildings) regardless of the UI language.
- */
+/** Only curated building aliases. Department translations belong to their own rows. */
 export function getBuildingSearchAliases(node: MapNode): string[] {
-  let base = aliasCache.get(node);
-  if (!base) {
-    const terms = new Set<string>();
-    const add = (s: string | null | undefined) => {
-      const v = (s || "").trim();
-      if (v) terms.add(v);
-    };
-
-    add(pickEnglishField(node, "name_en"));
-    add(pickEnglishField(node, "keywords_en"));
-
-    const entry = findBuildingEntry(node.name || "", true);
-    if (entry) {
-      add(entry.en);
-      entry.aliases?.forEach(add);
-    } else {
-      const trEn = translatePlaceName(node.name, "en");
-      if (trEn && trEn !== node.name) add(trEn);
-      const trTh = translatePlaceName(node.name, "th");
-      if (trTh && trTh !== node.name) add(trTh);
-    }
-
-    for (const dept of node.departments || []) {
-      add(pickEnglishField(dept, "name_en"));
-      const en = translateText(dept.name, "en");
-      if (en && en !== dept.name) add(en);
-      const th = translateText(dept.name, "th");
-      if (th && th !== dept.name) add(th);
-    }
-
-    const kwEn = translateKeywordList(node.keywords, "en");
-    if (kwEn) {
-      kwEn.split(",").forEach((k) => {
-        const v = k.trim();
-        if (v && !hasThai(v)) add(v);
-      });
-    }
-
-    base = Array.from(terms);
-    aliasCache.set(node, base);
-  }
-
-  // Also include any dynamically translated name (TH <-> EN) that arrived after initial caching
-  const dynEn = dynamicEnCache.get((node.name || "").trim());
-  const dynTh = dynamicThCache.get((node.name || "").trim());
-  if (!dynEn && !dynTh) return base;
-  const extra: string[] = [];
-  if (dynEn && !base.includes(dynEn)) extra.push(dynEn);
-  if (dynTh && !base.includes(dynTh)) extra.push(dynTh);
-  return extra.length > 0 ? [...base, ...extra] : base;
+  const entry = findBuildingEntry(node.name || "", true);
+  return entry ? [entry.en, ...(entry.aliases ?? [])] : [];
 }

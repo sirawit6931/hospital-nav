@@ -294,7 +294,7 @@ export default function ArrivalModal({
       return (
         <section
           aria-label={t("จุดหมายปลายทางของคุณ", "Your destination floor")}
-          className="rounded-2xl border-2 border-emerald-500 bg-emerald-50/75 p-4 shadow-sm ring-2 ring-emerald-500/15 space-y-3"
+          className="rounded-2xl border-[1.5px] border-emerald-500 bg-emerald-50/75 p-4 overflow-hidden space-y-3"
         >
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0 space-y-1">
@@ -532,11 +532,8 @@ export default function ArrivalModal({
 
           {/* LEFT COLUMN (Desktop md:col-span-7): Single mounted PublicDepartmentFloorList in "arrival" mode */}
           <div className="md:col-span-7 md:min-h-0 md:overflow-y-auto md:overscroll-contain md:pr-1.5 space-y-3">
-            {/* Compact Building Subtitle & Badge */}
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-xs text-slate-500 leading-snug min-w-0 truncate">
-                {translateText(badge.subtitle, lang)}
-              </p>
+            {/* Compact Building Badge */}
+            <div className="flex items-center justify-end gap-2">
               <span
                 className="shrink-0 whitespace-nowrap inline-flex items-center px-2.5 py-0.5 rounded-lg text-[11px] font-bold border"
                 style={{

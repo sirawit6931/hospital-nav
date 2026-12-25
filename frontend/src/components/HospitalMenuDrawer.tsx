@@ -9,6 +9,7 @@ import {
   Globe,
   HelpCircle,
   Megaphone,
+  MessageSquarePlus,
   Navigation,
   Palette,
   PhoneCall,
@@ -27,6 +28,7 @@ interface HospitalMenuDrawerProps {
   onOpenServices: () => void;
   onOpenAnnouncements: () => void;
   onOpenColorLegend: () => void;
+  onOpenFeedback: () => void;
 }
 
 export default function HospitalMenuDrawer({
@@ -37,6 +39,7 @@ export default function HospitalMenuDrawer({
   onOpenServices,
   onOpenAnnouncements,
   onOpenColorLegend,
+  onOpenFeedback,
 }: HospitalMenuDrawerProps) {
   const { lang, setLang, t } = useLanguage();
   const [mounted, setMounted] = useState(false);
@@ -277,6 +280,25 @@ export default function HospitalMenuDrawer({
                   <HelpCircle className={iconClassName} strokeWidth={1.75} />
                   <span className="truncate">
                     {t("วิธีใช้งานเบื้องต้น", "Quick Start Guide")}
+                  </span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  onClose();
+                  onOpenFeedback();
+                }}
+                className={rowClassName}
+              >
+                <span className="flex items-center gap-3 min-w-0">
+                  <MessageSquarePlus
+                    className={iconClassName}
+                    strokeWidth={1.75}
+                  />
+                  <span className="truncate">
+                    {t("ข้อเสนอแนะ", "Feedback & Report")}
                   </span>
                 </span>
               </button>

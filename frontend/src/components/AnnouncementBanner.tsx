@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import {
   ArrowUpRight,
   ChevronLeft,
@@ -73,6 +73,39 @@ function isAnnouncementActiveNow(item: Announcement): boolean {
   return expMs > now;
 }
 
+type BannerPosition = { activeAnnouncementIndex: number; activeImageIndex: number };
+type BannerAction =
+  | { type: "announcement"; delta: number; total: number }
+  | { type: "select"; index: number }
+  | { type: "image"; delta: number; total: number };
+
+export function resolveHorizontalSwipeDelta(
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+  threshold = 40
+): -1 | 0 | 1 {
+  const deltaX = endX - startX;
+  const deltaY = endY - startY;
+  if (Math.abs(deltaX) < threshold || Math.abs(deltaX) <= Math.abs(deltaY)) {
+    return 0;
+  }
+  return deltaX < 0 ? 1 : -1;
+}
+
+export function bannerReducer(state: BannerPosition, action: BannerAction): BannerPosition {
+  if (action.type === "select") {
+    return { activeAnnouncementIndex: action.index, activeImageIndex: 0 };
+  }
+  if (action.total < 2) return state;
+  const shift = (index: number) => (index + action.delta + action.total) % action.total;
+  if (action.type === "image") {
+    return { ...state, activeImageIndex: shift(state.activeImageIndex) };
+  }
+  return { activeAnnouncementIndex: shift(state.activeAnnouncementIndex), activeImageIndex: 0 };
+}
+
 export default function AnnouncementBanner({
   announcements,
   buildings = [],
@@ -92,9 +125,11 @@ export default function AnnouncementBanner({
   );
   const dismissedIdsRef = useRef<Set<number>>(dismissedIds);
   const seenIdsRef = useRef<Set<number>>(seenIds);
-  const [currentIdx, setCurrentIdx] = useState(0);
-  const [imageIdx, setImageIdx] = useState(0);
-  const swipeStartXRef = useRef<number | null>(null);
+  const [{ activeAnnouncementIndex, activeImageIndex }, dispatch] = useReducer(bannerReducer, {
+    activeAnnouncementIndex: 0,
+    activeImageIndex: 0,
+  });
+  const swipeStartRef = useRef<{ x: number; y: number } | null>(null);
   const didSwipeRef = useRef(false);
 
   useEffect(() => {
@@ -113,12 +148,12 @@ export default function AnnouncementBanner({
     dismissedIdsRef.current = empty;
     setDismissedIds(empty);
     saveIdSet("session", DISMISSED_STORAGE_KEY, empty);
-    setCurrentIdx(0);
+    dispatch({ type: "select", index: 0 });
   }, [reopenSignal]);
 
   const activeList = announcements.filter((a) => isAnnouncementActiveNow(a));
   const visible = activeList.filter((a) => !dismissedIds.has(a.id));
-  const safeIdx = visible.length > 0 ? currentIdx % visible.length : 0;
+  const safeIdx = visible.length > 0 ? activeAnnouncementIndex % visible.length : 0;
   const active = visible.length > 0 ? visible[safeIdx] : null;
   const activeId = active?.id ?? null;
   const isBannerExpanded = activeList.length > 0 && visible.length > 0 && Boolean(active);
@@ -134,7 +169,7 @@ export default function AnnouncementBanner({
 
   // Mark currently displayed announcement as seen/read automatically & reset photo carousel index
   useEffect(() => {
-    setImageIdx(0);
+    dispatch({ type: "select", index: safeIdx });
     if (activeId === null) return;
     if (seenIdsRef.current.has(activeId)) return;
     const next = new Set(seenIdsRef.current);
@@ -142,7 +177,7 @@ export default function AnnouncementBanner({
     seenIdsRef.current = next;
     setSeenIds(next);
     saveIdSet("local", SEEN_STORAGE_KEY, next);
-  }, [activeId]);
+  }, [activeId, safeIdx]);
 
   if (activeList.length === 0) return null;
 
@@ -155,7 +190,7 @@ export default function AnnouncementBanner({
     saveIdSet("session", DISMISSED_STORAGE_KEY, empty);
     // Open directly to the first unread announcement (if any), else index 0
     const firstUnreadIdx = activeList.findIndex((a) => !seenIds.has(a.id));
-    setCurrentIdx(firstUnreadIdx >= 0 ? firstUnreadIdx : 0);
+    dispatch({ type: "select", index: Math.max(0, firstUnreadIdx) });
   };
 
   if (visible.length === 0 || !active) {
@@ -183,10 +218,6 @@ export default function AnnouncementBanner({
     );
   }
 
-  const { title: activeTitle, message: activeMessage } = getAnnouncementText(
-    active,
-    lang
-  );
   const level = (active.level || "info").toLowerCase();
 
   const severity =
@@ -195,10 +226,8 @@ export default function AnnouncementBanner({
           label: t("ประกาศด่วน", "Urgent"),
           textCls: "text-[#B91C1C]",
           dotCls: "bg-[#DC2626]",
-          overlayDotCls: "bg-red-500",
-          ambientGlow:
-            "radial-gradient(circle at 0% 0%, rgba(239, 68, 68, 0.09), transparent 58%)",
-          barCls: "bg-[#DC2626]",
+          pillCls: "bg-amber-50 text-amber-800 border border-amber-200/90",
+          pillDotCls: "bg-amber-500",
           tintBgCls: "bg-[#FEF2F2]",
           borderCls: "border-[#FECACA]",
           leftBorderCls: "border-l-[#DC2626]",
@@ -208,74 +237,74 @@ export default function AnnouncementBanner({
             label: t("แจ้งเตือน", "Notice"),
             textCls: "text-[#B45309]",
             dotCls: "bg-[#D97706]",
-            overlayDotCls: "bg-amber-400",
-            ambientGlow:
-              "radial-gradient(circle at 0% 0%, rgba(245, 158, 11, 0.08), transparent 58%)",
-            barCls: "bg-[#D97706]",
+            pillCls: "bg-amber-50 text-amber-800 border border-amber-200/90",
+            pillDotCls: "bg-amber-500",
             tintBgCls: "bg-[#FFFBEB]",
             borderCls: "border-[#FDE68A]",
             leftBorderCls: "border-l-[#D97706]",
           }
         : {
             label: t("ข้อมูลทั่วไป", "General Info"),
-            textCls: "text-[#0369A1]",
-            dotCls: "bg-[#0284C7]",
-            overlayDotCls: "bg-sky-400",
-            ambientGlow:
-              "radial-gradient(circle at 0% 0%, rgba(56, 189, 248, 0.08), transparent 58%)",
-            barCls: "bg-[#0284C7]",
-            tintBgCls: "bg-[#F0F9FF]",
-            borderCls: "border-[#BAE6FD]",
-            leftBorderCls: "border-l-[#0284C7]",
+            textCls: "text-[#0B534D]",
+            dotCls: "bg-[#0D665F]",
+            pillCls: "bg-[#E6F3EF] text-[#0B534D] border border-[#BFE0D7]",
+            pillDotCls: "bg-[#0D665F]",
+            tintBgCls: "bg-[#E6F3EF]",
+            borderCls: "border-[#BFE0D7]",
+            leftBorderCls: "border-l-[#0D665F]",
           };
 
-  const activeImages = getAnnouncementImages(active);
-  const safeImgIdx = activeImages.length > 0 ? imageIdx % activeImages.length : 0;
-  const displayTitle =
-    activeTitle.trim() || t("ประกาศโรงพยาบาล", "Hospital Notice");
-  const trimmedMessage = activeMessage.trim();
-  const targetBuildingId = (active.target_building_id || "").trim();
-  const linkedBuilding = targetBuildingId
-    ? buildings.find((b) => String(b.id) === targetBuildingId) ?? null
-    : null;
+  const { title: rawTitle, message: rawMessage } = getAnnouncementText(active, lang);
+  const displayTitle = rawTitle.trim() || t("ประกาศโรงพยาบาล", "Hospital Notice");
+  const trimmedMessage = rawMessage.trim();
+  const images = getAnnouncementImages(active);
+  const targetBuildingId = active.target_building_id?.trim();
+  const activeBuilding = targetBuildingId
+    ? buildings.find((b) => String(b.id) === targetBuildingId)
+    : undefined;
+  const activeBuildingLabel = activeBuilding
+    ? getBuildingName(activeBuilding, lang) +
+      (activeBuilding.is_active === false
+        ? t(" (ปิดใช้งานชั่วคราว)", " (Temporarily Closed)")
+        : "")
+    : undefined;
+  const photo = activeImageIndex % (images.length || 1);
+  const changeAnnouncement = (delta: number) =>
+    dispatch({ type: "announcement", delta, total: visible.length });
+  const changeImage = (delta: number) =>
+    dispatch({ type: "image", delta, total: images.length });
 
-  const handlePrevImage = () => {
-    if (activeImages.length <= 1) return;
-    setImageIdx((prev) => (prev - 1 + activeImages.length) % activeImages.length);
-  };
-
-  const handleNextImage = () => {
-    if (activeImages.length <= 1) return;
-    setImageIdx((prev) => (prev + 1) % activeImages.length);
-  };
-
-  const handleImageTouchStart = (e: React.TouchEvent) => {
-    if (activeImages.length <= 1 || e.touches.length !== 1) return;
-    swipeStartXRef.current = e.touches[0].clientX;
+  const handleTouchStart = (e: React.TouchEvent) => {
     didSwipeRef.current = false;
-  };
-
-  const handleImageTouchEnd = (e: React.TouchEvent) => {
-    if (swipeStartXRef.current === null || e.changedTouches.length === 0) return;
-    const deltaX = e.changedTouches[0].clientX - swipeStartXRef.current;
-    swipeStartXRef.current = null;
-    if (Math.abs(deltaX) >= 36 && activeImages.length > 1) {
-      didSwipeRef.current = true;
-      if (deltaX < 0) handleNextImage();
-      else handlePrevImage();
+    if (e.touches.length === 1) {
+      swipeStartRef.current = {
+        x: e.touches[0].clientX,
+        y: e.touches[0].clientY,
+      };
+    } else {
+      swipeStartRef.current = null;
     }
   };
 
-  const handlePrevAnnouncement = () => {
-    if (visible.length <= 1) return;
-    setImageIdx(0);
-    setCurrentIdx((prev) => (prev - 1 + visible.length) % visible.length);
-  };
-
-  const handleNextAnnouncement = () => {
-    if (visible.length <= 1) return;
-    setImageIdx(0);
-    setCurrentIdx((prev) => (prev + 1) % visible.length);
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || !e.changedTouches.length) return;
+    const endTouch = e.changedTouches[0];
+    const delta = resolveHorizontalSwipeDelta(
+      start.x,
+      start.y,
+      endTouch.clientX,
+      endTouch.clientY
+    );
+    if (delta === 0) return;
+    didSwipeRef.current = true;
+    const isPhotoArea = Boolean((e.target as Element).closest("[data-photo]"));
+    if (isPhotoArea) {
+      if (images.length > 1) changeImage(delta);
+    } else {
+      changeAnnouncement(delta);
+    }
   };
 
   const handleDismiss = () => {
@@ -287,358 +316,203 @@ export default function AnnouncementBanner({
     dismissedIdsRef.current = next;
     setDismissedIds(next);
     saveIdSet("session", DISMISSED_STORAGE_KEY, next);
-    setCurrentIdx(0);
+    dispatch({ type: "select", index: 0 });
   };
 
   if (floating) {
-    // 1. Photo-Present Mode: Compact Full-Bleed Photo Overlay Card
-    if (activeImages.length > 0) {
-      return (
-        <div
-          role="status"
-          aria-live="polite"
-          className="pointer-events-auto relative group w-full max-w-[340px] sm:w-[360px] sm:max-w-[calc(100vw-24px)] h-[150px] sm:h-[224px] rounded-xl sm:rounded-2xl overflow-hidden bg-slate-900 border border-white/12 shadow-2xl select-none"
-        >
-          <div
-            key={active.id}
-            onTouchStart={handleImageTouchStart}
-            onTouchEnd={handleImageTouchEnd}
-            className="relative w-full h-full announcement-fade-in"
+    const photoButton =
+      "absolute top-1/2 -translate-y-1/2 w-7 h-7 rounded-full bg-white/85 hover:bg-white text-[#1A2421] shadow-sm flex items-center justify-center transition-all active:scale-90 cursor-pointer";
+    const announcementButton =
+      "w-7 h-7 rounded-full bg-white/85 hover:bg-white border border-[#CAD5CF] text-[#1E2E29] shadow-xs flex items-center justify-center transition-all active:scale-95 cursor-pointer";
+    const openDetail = () => {
+      if (!didSwipeRef.current) onOpenDetail?.(active);
+      didSwipeRef.current = false;
+    };
+
+    return (
+      <div
+        onClick={(e) => {
+          if (!(e.target as Element).closest("button, [data-footer]")) openDetail();
+        }}
+        role="status"
+        aria-live="polite"
+        className="pointer-events-auto flex flex-col w-[310px] sm:w-[332px] max-w-full h-auto max-h-[calc(100dvh-10rem)] rounded-2xl bg-white/58 backdrop-blur-lg backdrop-saturate-150 border border-white/80 ring-1 ring-[#A8B9B0]/45 shadow-[0_12px_32px_rgba(15,23,42,0.14)] overflow-hidden text-[#1A2421]"
+      >
+        <div className="px-3.5 pt-3 pb-2 flex items-center justify-between gap-2 shrink-0">
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold ${severity.pillCls}`}
           >
-            {/* Horizontal Sliding Image Track */}
-            <div
-              className="flex h-full w-full transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] will-change-transform"
-              style={{ transform: `translate3d(-${safeImgIdx * 100}%, 0, 0)` }}
-            >
-              {activeImages.map((imgUrl, idx) => {
-                const isCurrent = idx === safeImgIdx;
-                return (
+            <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${severity.pillDotCls}`} />
+            {severity.label}
+          </span>
+          <button
+            type="button"
+            onClick={handleDismiss}
+            aria-label={t("ปิดประกาศ", "Dismiss announcement")}
+            className="w-7 h-7 rounded-full text-[#64748B] hover:bg-[#E7EEEC] hover:text-[#1A2421] flex items-center justify-center transition-colors cursor-pointer"
+          >
+            <X size={16} />
+          </button>
+        </div>
+
+        <div
+          className="min-h-0 overflow-y-auto overscroll-contain"
+          onTouchStart={handleTouchStart}
+          onTouchEnd={handleTouchEnd}
+          onPointerDown={() => { didSwipeRef.current = false; }}
+        >
+          {images.length > 0 && (
+            <div className="px-3.5 pb-2.5">
+              <div
+                data-photo
+                className="relative h-[156px] w-full rounded-xl overflow-hidden bg-[#E8EEEC] border border-[#D4DDD8] group cursor-pointer"
+              >
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={openDetail}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                      e.preventDefault();
+                      openDetail();
+                    }
+                  }}
+                  aria-label={t(`เปิดดูรายละเอียด: ${displayTitle}`, `View details: ${displayTitle}`)}
+                  className="absolute inset-0 w-full h-full overflow-hidden cursor-pointer touch-pan-y"
+                >
                   <div
-                    key={`${active.id}-img-${idx}`}
-                    className="w-full h-full shrink-0 overflow-hidden"
+                    key={active.id}
+                    className="flex w-full h-full will-change-transform transition-transform duration-[280ms] ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:duration-[150ms]"
+                    style={{ transform: `translate3d(-${photo * 100}%, 0, 0)` }}
                   >
-                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                    <img
-                      src={imgUrl}
-                      alt={`${displayTitle} (${idx + 1}/${activeImages.length})`}
-                      draggable={false}
-                      className={`w-full h-full object-cover object-center block transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                        isCurrent
-                          ? "scale-100 opacity-100"
-                          : "scale-[1.03] opacity-90"
-                      }`}
-                    />
+                    {images.map((src, imageIndex) => (
+                      // eslint-disable-next-line @next/next/no-img-element
+                      <img
+                        key={`${active.id}-${imageIndex}-${src}`}
+                        src={src}
+                        alt={imageIndex === photo ? displayTitle : ""}
+                        draggable={false}
+                        className="min-w-full h-full shrink-0 object-cover select-none transition-transform duration-300 group-hover:scale-[1.02]"
+                      />
+                    ))}
                   </div>
-                );
-              })}
-            </div>
-
-            {/* Full-Bleed Tap Target for Detail Lightbox */}
-            <button
-              type="button"
-              onClick={() => {
-                if (didSwipeRef.current) {
-                  didSwipeRef.current = false;
-                  return;
-                }
-                onOpenDetail?.(active);
-              }}
-              aria-label={t(
-                `ขยายดูรูปภาพ ${displayTitle}`,
-                `Expand image for ${displayTitle}`
-              )}
-              className="absolute inset-0 z-[1] w-full h-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/70"
-            />
-
-            {/* Top & Bottom Readability Scrims */}
-            <div className="pointer-events-none absolute inset-x-0 top-0 h-14 sm:h-20 z-[2] bg-gradient-to-b from-slate-950/45 to-transparent" />
-            <div className="pointer-events-none absolute inset-0 z-[2] bg-gradient-to-t from-slate-950/95 via-slate-950/55 via-45% to-transparent" />
-
-            {/* Top Floating Controls Row */}
-            <div className="pointer-events-none absolute inset-x-0 top-0 z-10 p-2.5 sm:p-3 flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-slate-950/50 backdrop-blur-md text-white border border-white/15 text-[11px] sm:text-xs font-medium leading-none shadow-sm">
-                <span
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${severity.overlayDotCls}`}
-                />
-                <span>{severity.label}</span>
-              </span>
-
-              <div className="pointer-events-auto inline-flex items-center rounded-full bg-slate-950/50 backdrop-blur-md border border-white/15 text-white p-0.5 shadow-sm shrink-0">
-                {visible.length > 1 && (
+                </div>
+                {images.length > 1 && (
                   <>
                     <button
                       type="button"
+                      aria-label={t("รูปก่อนหน้า", "Previous photo")}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handlePrevAnnouncement();
+                        changeImage(-1);
                       }}
-                      aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
-                      className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                      className={`${photoButton} left-2`}
                     >
-                      <ChevronLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                      <ChevronLeft size={16} />
                     </button>
-                    <span className="px-1 text-[11px] sm:text-xs font-medium text-white/95 tabular-nums leading-none">
-                      {safeIdx + 1}/{visible.length}
-                    </span>
                     <button
                       type="button"
+                      aria-label={t("รูปถัดไป", "Next photo")}
                       onClick={(e) => {
                         e.stopPropagation();
-                        handleNextAnnouncement();
+                        changeImage(1);
                       }}
-                      aria-label={t("ประกาศถัดไป", "Next announcement")}
-                      className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
+                      className={`${photoButton} right-2`}
                     >
-                      <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
+                      <ChevronRight size={16} />
                     </button>
-                    <span
-                      className="w-px h-3 sm:h-3.5 bg-white/20 mx-0.5"
-                      aria-hidden="true"
-                    />
+                    <span className="pointer-events-none absolute right-2 bottom-2 bg-black/60 backdrop-blur-xs text-white text-[11px] font-medium px-2 py-0.5 rounded-full tabular-nums">
+                      {photo + 1}/{images.length}
+                    </span>
                   </>
                 )}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDismiss();
-                  }}
-                  aria-label={t("ปิดประกาศ", "Dismiss announcement")}
-                  className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
-                >
-                  <X className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                </button>
               </div>
             </div>
-
-            {/* Minimal Centered Edge Arrows (when > 1 image) */}
-            {activeImages.length > 1 && (
-              <>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handlePrevImage();
-                  }}
-                  aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                  className="absolute left-2 sm:left-2.5 top-1/2 -translate-y-1/2 z-10 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-950/40 hover:bg-slate-950/65 backdrop-blur-md border border-white/15 text-white flex items-center justify-center opacity-75 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
-                >
-                  <ChevronLeft className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleNextImage();
-                  }}
-                  aria-label={t("รูปถัดไป", "Next photo")}
-                  className="absolute right-2 sm:right-2.5 top-1/2 -translate-y-1/2 z-10 w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-950/40 hover:bg-slate-950/65 backdrop-blur-md border border-white/15 text-white flex items-center justify-center opacity-75 group-hover:opacity-100 transition-all duration-200 cursor-pointer"
-                >
-                  <ChevronRight className="w-3.5 h-3.5" />
-                </button>
-              </>
-            )}
-
-            {/* Bottom Text & Building Action Overlay */}
-            <div className="pointer-events-none absolute inset-x-0 bottom-0 z-10 px-2.5 pb-2.5 pt-3 sm:px-3.5 sm:pb-3 sm:pt-4 flex flex-col items-start">
-              {activeImages.length > 1 && (
-                <div
-                  className="pointer-events-auto flex items-center gap-1 sm:gap-1.5 mb-1.5 sm:mb-2"
-                  role="tablist"
-                  aria-label={t("เลือกรูปภาพประกาศ", "Select announcement photo")}
-                >
-                  {activeImages.map((_, idx) => {
-                    const isActiveDot = idx === safeImgIdx;
-                    return (
-                      <button
-                        key={`${active.id}-dot-${idx}`}
-                        type="button"
-                        role="tab"
-                        aria-selected={isActiveDot}
-                        aria-label={t(
-                          `รูปภาพที่ ${idx + 1} จาก ${activeImages.length}`,
-                          `Photo ${idx + 1} of ${activeImages.length}`
-                        )}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setImageIdx(idx);
-                        }}
-                        className={`h-1 sm:h-1.5 rounded-full transition-all duration-300 ease-out cursor-pointer ${
-                          isActiveDot
-                            ? "w-3.5 sm:w-[18px] bg-white"
-                            : "w-1 sm:w-1.5 bg-white/45 hover:bg-white/75"
-                        }`}
-                      />
-                    );
-                  })}
-                </div>
-              )}
-
-              <p className="text-[13.5px] sm:text-[15px] text-white font-semibold leading-snug line-clamp-1 sm:line-clamp-2 drop-shadow-[0_1px_2px_rgba(0,0,0,0.4)]">
-                {displayTitle}
-              </p>
-
-              {trimmedMessage && (
-                <p className="mt-0.5 text-white/85 text-[11.5px] sm:text-[12.5px] leading-snug sm:leading-relaxed line-clamp-1">
-                  {trimmedMessage}
-                </p>
-              )}
-
-              {linkedBuilding && onNavigateToBuilding && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onNavigateToBuilding(linkedBuilding);
-                  }}
-                  title={`${getBuildingName(linkedBuilding, lang)}${
-                    linkedBuilding.is_active === false
-                      ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
-                      : ""
-                  }`}
-                  className="pointer-events-auto mt-1.5 sm:mt-2 inline-flex items-center gap-1 sm:gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-md border border-white/15 text-white text-[11px] sm:text-xs font-medium max-w-full transition-colors cursor-pointer"
-                >
-                  <MapPin className="w-3 h-3 shrink-0 text-white/90" />
-                  <span className="truncate">
-                    {getBuildingName(linkedBuilding, lang)}
-                    {linkedBuilding.is_active === false
-                      ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
-                      : ""}
-                  </span>
-                  <ArrowUpRight className="w-3 h-3 shrink-0 text-white/80" />
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      );
-    }
-
-    // 2. Text-Only Mode: Unified Dark Frosted-Glass Card (seamless parity with Photo Card)
-    return (
-      <div
-        role="status"
-        aria-live="polite"
-        className="pointer-events-auto relative w-full max-w-[340px] sm:w-[360px] sm:max-w-[calc(100vw-24px)] min-h-[112px] sm:min-h-[156px] rounded-xl sm:rounded-2xl overflow-hidden bg-slate-900/90 backdrop-blur-xl text-white border border-white/12 shadow-2xl select-none flex flex-col"
-      >
-        {/* Subtle priority-tinted corner ambient whisper */}
-        <div
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-0"
-          style={{ background: severity.ambientGlow }}
-        />
-
-        <div
-          key={active.id}
-          className="relative flex-1 flex flex-col justify-between announcement-fade-in"
-        >
-          {/* Full-card tap target for opening the dark reading modal */}
-          {onOpenDetail && (
-            <button
-              type="button"
-              onClick={() => onOpenDetail(active)}
-              aria-label={t(
-                `อ่านรายละเอียดประกาศ ${displayTitle}`,
-                `Read announcement details for ${displayTitle}`
-              )}
-              className="absolute inset-0 z-[1] w-full h-full cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white/60"
-            />
           )}
 
-          {/* Top Controls Row — exact same padding & alignment as Photo Card */}
-          <div className="pointer-events-none relative z-10 p-2.5 sm:p-3 flex items-center justify-between gap-2">
-            <span className="inline-flex items-center gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-white/10 text-white border border-white/10 text-[11px] sm:text-xs font-medium leading-none">
-              <span
-                className={`w-1.5 h-1.5 rounded-full shrink-0 ${severity.overlayDotCls}`}
-              />
-              <span>{severity.label}</span>
-            </span>
-
-            <div className="pointer-events-auto inline-flex items-center rounded-full bg-white/10 border border-white/10 text-white p-0.5 shrink-0">
-              {visible.length > 1 && (
-                <>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handlePrevAnnouncement();
-                    }}
-                    aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
-                    className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    <ChevronLeft className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                  </button>
-                  <span className="px-1 text-[11px] sm:text-xs font-medium text-white/95 tabular-nums leading-none">
-                    {safeIdx + 1}/{visible.length}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleNextAnnouncement();
-                    }}
-                    aria-label={t("ประกาศถัดไป", "Next announcement")}
-                    className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
-                  >
-                    <ChevronRight className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-                  </button>
-                  <span
-                    className="w-px h-3 sm:h-3.5 bg-white/20 mx-0.5"
-                    aria-hidden="true"
-                  />
-                </>
-              )}
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  handleDismiss();
-                }}
-                aria-label={t("ปิดประกาศ", "Dismiss announcement")}
-                className="w-5 h-5 sm:w-6 sm:h-6 rounded-full text-white/85 hover:text-white hover:bg-white/15 flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <X className="w-3 h-3 sm:w-3.5 sm:h-3.5" />
-              </button>
-            </div>
-          </div>
-
-          {/* Title, Body & Optional Building Action */}
-          <div className="pointer-events-none relative z-10 px-2.5 pt-0.5 pb-2.5 sm:px-3.5 sm:pt-0.5 sm:pb-3.5 flex flex-col items-start">
-            <p className="text-[13.5px] sm:text-[15px] font-semibold text-white leading-snug line-clamp-1 sm:line-clamp-2">
-              {displayTitle}
-            </p>
-            {trimmedMessage && (
-              <p className="mt-0.5 sm:mt-1 text-[11.5px] sm:text-[12.5px] leading-snug sm:leading-relaxed text-slate-300 whitespace-pre-line line-clamp-1 sm:line-clamp-4">
-                {trimmedMessage}
-              </p>
-            )}
-
-            {linkedBuilding && onNavigateToBuilding && (
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onNavigateToBuilding(linkedBuilding);
-                }}
-                title={`${getBuildingName(linkedBuilding, lang)}${
-                  linkedBuilding.is_active === false
-                    ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
-                    : ""
-                }`}
-                className="pointer-events-auto mt-1.5 sm:mt-2.5 inline-flex items-center gap-1 sm:gap-1.5 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded-full bg-white/12 hover:bg-white/22 backdrop-blur-md border border-white/15 text-white text-[11px] sm:text-xs font-medium max-w-full transition-colors cursor-pointer"
-              >
-                <MapPin className="w-3 h-3 shrink-0 text-white/90" />
-                <span className="truncate">
-                  {getBuildingName(linkedBuilding, lang)}
-                  {linkedBuilding.is_active === false
-                    ? ` ${t("(ปิดใช้งานชั่วคราว)", "(Temporarily Closed)")}`
-                    : ""}
+          <div className="px-3.5 pb-3">
+            <button
+              type="button"
+              onClick={openDetail}
+              className="block w-full text-left break-words cursor-pointer"
+            >
+              <span className="block text-[15px] font-bold text-[#15221E] leading-snug line-clamp-2">
+                {displayTitle}
+              </span>
+              {trimmedMessage && (
+                <span className="block mt-1 text-[13px] text-[#4B5B56] leading-relaxed line-clamp-3 whitespace-pre-line">
+                  {trimmedMessage}
                 </span>
-                <ArrowUpRight className="w-3 h-3 shrink-0 text-white/80" />
+              )}
+            </button>
+            {activeBuilding && onNavigateToBuilding && (
+              <button
+                type="button"
+                title={activeBuildingLabel}
+                onClick={() => onNavigateToBuilding(activeBuilding)}
+                className="mt-2.5 inline-flex items-center gap-1.5 max-w-full rounded-xl bg-[#E2F0EC]/90 hover:bg-[#D2E8E1] border border-[#BDDBD2] px-3 py-1.5 text-[12.5px] font-semibold text-[#0B534D] transition-all active:scale-95 cursor-pointer"
+              >
+                <MapPin size={14} className="shrink-0" />
+                <span className="truncate">{activeBuildingLabel}</span>
+                <ArrowUpRight size={14} className="shrink-0" />
               </button>
             )}
           </div>
         </div>
+
+        {visible.length > 1 && (
+          <div
+            data-footer
+            className="shrink-0 px-3.5 py-2.5 bg-white/35 border-t border-white/55 flex items-center justify-between gap-2"
+          >
+            <div className="flex min-w-0 items-center">
+              <div className="flex items-center gap-1.5 overflow-x-auto">
+                {visible.map((item, index) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-label={t(
+                      `ประกาศที่ ${index + 1} จาก ${visible.length}`,
+                      `Announcement ${index + 1} of ${visible.length}`
+                    )}
+                    aria-pressed={index === safeIdx}
+                    onClick={() => dispatch({ type: "select", index })}
+                    className="group shrink-0 py-1.5 cursor-pointer"
+                  >
+                    <span
+                      className={`block h-1.5 rounded-full transition-all ${
+                        index === safeIdx
+                          ? "w-5 bg-[#0D665F]"
+                          : "w-1.5 bg-[#BCC8C2] group-hover:bg-[#7F938B]"
+                      }`}
+                    />
+                  </button>
+                ))}
+              </div>
+              <span className="shrink-0 text-[12px] font-medium text-[#52635D] tabular-nums ml-1.5">
+                {safeIdx + 1} / {visible.length}
+              </span>
+            </div>
+            <div className="flex shrink-0 gap-1.5">
+              <button
+                type="button"
+                aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
+                onClick={() => changeAnnouncement(-1)}
+                className={announcementButton}
+              >
+                <ChevronLeft size={16} />
+              </button>
+              <button
+                type="button"
+                aria-label={t("ประกาศถัดไป", "Next announcement")}
+                onClick={() => changeAnnouncement(1)}
+                className={announcementButton}
+              >
+                <ChevronRight size={16} />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
@@ -682,11 +556,7 @@ export default function AnnouncementBanner({
             <>
               <button
                 type="button"
-                onClick={() =>
-                  setCurrentIdx(
-                    (prev) => (prev - 1 + visible.length) % visible.length
-                  )
-                }
+                onClick={() => changeAnnouncement(-1)}
                 aria-label={t("ประกาศก่อนหน้า", "Previous announcement")}
                 className="w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
               >
@@ -694,9 +564,7 @@ export default function AnnouncementBanner({
               </button>
               <button
                 type="button"
-                onClick={() =>
-                  setCurrentIdx((prev) => (prev + 1) % visible.length)
-                }
+                onClick={() => changeAnnouncement(1)}
                 aria-label={t("ประกาศถัดไป", "Next announcement")}
                 className="w-7 h-7 rounded-md text-slate-400 hover:text-slate-700 hover:bg-slate-100 flex items-center justify-center transition-colors cursor-pointer"
               >

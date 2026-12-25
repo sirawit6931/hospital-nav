@@ -7,7 +7,6 @@ import {
   ChevronLeft,
   ChevronRight,
   ChevronUp,
-  Clock,
   Footprints,
   Image as ImageIcon,
   Info,
@@ -72,7 +71,6 @@ export default function BuildingCard({
 
   const buildingName = getBuildingName(building, lang);
   const badge = classifyBuilding(building, categories);
-  const subtitleText = translateText(badge.subtitle, lang);
   const images = useMemo(() => getBuildingImages(building), [building]);
   const structuredDepts = building.departments ?? [];
   const floorGroups = useMemo(() => {
@@ -109,7 +107,10 @@ export default function BuildingCard({
     building.lat,
     building.lng
   );
-  const { combinedLabel } = formatDistanceAndTimeLocalized(approxDistance, lang);
+  const { distanceLabel, combinedLabel } = formatDistanceAndTimeLocalized(
+    approxDistance,
+    lang
+  );
 
   const visibleFloorGroups = showAllFloors
     ? floorGroups
@@ -150,15 +151,15 @@ export default function BuildingCard({
   return (
     <>
       <article
-        className={`rounded-2xl bg-white border transition-all p-4 shadow-[0_1px_2px_rgba(15,23,42,0.04)] ${isSelected
-          ? "border-[#0F766E] ring-2 ring-teal-600/15"
-          : "border-slate-200 hover:border-teal-300"
+        className={`rounded-2xl bg-[#F7F8F5] border-[1.5px] transition-all p-3 min-[360px]:p-4 ${isSelected
+          ? "border-[#0D665F] shadow-md"
+          : "border-[#B9C5BE] shadow-2xs hover:border-[#8A9C93]"
           }`}
       >
         {/* Highlighted Room/Department Search Match Banner */}
         {matchedDepts.length > 0 && (
           <div className="mb-3 rounded-xl bg-[#CCFBF1]/70 border border-teal-300 px-3 py-2 space-y-1">
-            <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#0F766E]">
+            <div className="flex items-center gap-1.5 text-[13px] font-bold text-[#0F766E]">
               <SearchCheck className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {t(
@@ -179,7 +180,7 @@ export default function BuildingCard({
                     onClick={() => {
                       if (!isBuildingClosed) onSelectRoute(building, d);
                     }}
-                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-white border border-teal-200 text-xs font-bold text-[#0F172A] max-w-full min-w-0 transition-colors ${
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#F7F8F5] border border-teal-200 text-[13px] font-bold text-[#1A2421] max-w-full min-w-0 transition-colors ${
                       isBuildingClosed
                         ? "opacity-70 cursor-not-allowed"
                         : "hover:bg-teal-50 hover:border-teal-400 cursor-pointer"
@@ -205,15 +206,19 @@ export default function BuildingCard({
             onClick={() => onFocusOnMap?.(building)}
             className="text-left min-w-0 flex-1 cursor-pointer group"
           >
-            <h3 className="font-heading text-[16px] font-bold text-[#0F172A] leading-snug group-hover:text-[#0F766E] transition-colors">
+            <h3 className="font-heading text-base font-bold text-[#1A2421] leading-snug group-hover:text-[#0F766E] transition-colors">
               {buildingName}
             </h3>
-            <div className="mt-1 flex items-center flex-wrap gap-x-2 gap-y-1">
-              <p className="text-[12.5px] text-slate-500 leading-snug">
-                {subtitleText}
-              </p>
+            <div className="mt-1.5 flex items-center flex-wrap gap-1.5">
+              <span
+                title={combinedLabel}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#E5ECE8] border border-[#A9B7B0] text-[#263A35] leading-relaxed text-[13px] font-semibold whitespace-nowrap shrink-0 tabular-nums"
+              >
+                <Footprints className="w-3 h-3 shrink-0" />
+                <span>{distanceLabel}</span>
+              </span>
               {isBuildingClosed ? (
-                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-bold border bg-amber-50 text-amber-900 border-amber-300 max-w-[200px]">
+                <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[13px] font-bold border bg-amber-50 text-amber-900 border-amber-300 max-w-[200px]">
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-600 shrink-0" />
                   <span className="truncate">
                     {t("ปิดใช้งานชั่วคราว", "Temporarily Closed")}
@@ -224,7 +229,7 @@ export default function BuildingCard({
                   <span
                     title={statusBadge.label}
                     style={statusBadge.badgeStyle}
-                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10.5px] font-bold border max-w-[200px]"
+                    className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[13px] font-bold border max-w-[200px]"
                   >
                     <span
                       style={statusBadge.dotStyle}
@@ -247,7 +252,9 @@ export default function BuildingCard({
               `ดูรูปภาพและรายละเอียด ${buildingName}`,
               `View photos and details for ${buildingName}`
             )}
-            className="relative w-[88px] h-[68px] shrink-0 rounded-xl overflow-hidden border border-slate-200 bg-slate-50 hover:border-[#0F766E] transition-all cursor-pointer group"
+            className={`relative w-[84px] h-[64px] shrink-0 rounded-xl overflow-hidden border bg-[#EFF2EE] hover:border-[#0F766E] transition-all cursor-pointer group ${
+              images.length > 0 ? "border-[#A9B7B0]" : "border-[#C1CCC6]"
+            }`}
           >
             {images.length > 0 ? (
               <>
@@ -258,18 +265,15 @@ export default function BuildingCard({
                   className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
                 />
                 {images.length > 1 && (
-                  <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-md bg-slate-900/75 text-white text-[10px] font-bold inline-flex items-center gap-0.5 backdrop-blur-xs">
+                  <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded-md bg-slate-900/75 text-white text-[13px] font-bold inline-flex items-center gap-0.5 backdrop-blur-xs">
                     <ImageIcon className="w-2.5 h-2.5" />
                     <span>{images.length}</span>
                   </span>
                 )}
               </>
             ) : (
-              <div className="w-full h-full flex flex-col items-center justify-center gap-1 px-1.5 bg-gradient-to-br from-slate-50 to-slate-100/90 border border-dashed border-slate-300/80 rounded-xl text-slate-400 group-hover:text-[#0F766E] transition-colors">
-                <ImageIcon className="w-4 h-4 shrink-0" />
-                <span className="text-[9.5px] font-semibold leading-tight text-center line-clamp-2 w-full">
-                  {buildingName}
-                </span>
+              <div className="w-full h-full flex items-center justify-center bg-[#EFF2EE] text-[#52635D] group-hover:text-[#0F766E] transition-colors">
+                <Building2 className="w-6 h-6 shrink-0 stroke-[1.75]" />
               </div>
             )}
           </button>
@@ -277,15 +281,15 @@ export default function BuildingCard({
 
         {/* Compact Floor-by-Floor 2-Column Summary Grid */}
         {floorGroups.length > 0 && (
-          <div className="mt-3 rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5 space-y-2">
+          <div className="mt-3 rounded-xl bg-[#EFF2EE] border border-[#C1CCC6] px-3 py-2.5 space-y-2">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1.5">
               {visibleFloorGroups.map((fg) => (
                 <div
                   key={`${building.id}-fl-${fg.key}`}
-                  className="text-[12.5px] leading-snug text-slate-700 min-w-0 truncate"
+                  className="text-sm leading-relaxed text-[#2D3B37] min-w-0 truncate"
                   title={`${fg.gridLabel}: ${fg.summary}`}
                 >
-                  <span className="font-bold text-[#0F172A] mr-1 whitespace-nowrap">
+                  <span className="font-medium text-[#2D3B37] mr-1 whitespace-nowrap">
                     {fg.gridLabel}:
                   </span>
                   <span>{fg.summary}</span>
@@ -297,7 +301,7 @@ export default function BuildingCard({
               <button
                 type="button"
                 onClick={() => setShowAllFloors((prev) => !prev)}
-                className="w-full pt-1 border-t border-slate-200/70 text-xs font-bold text-[#0F766E] hover:text-[#115E59] inline-flex items-center justify-center gap-1 cursor-pointer"
+                className="w-full pt-1 border-t border-[#C3CEC8] text-[13px] font-bold text-[#0F766E] hover:text-[#115E59] inline-flex items-center justify-center gap-1 cursor-pointer"
               >
                 {showAllFloors ? (
                   <>
@@ -322,14 +326,14 @@ export default function BuildingCard({
 
         {/* Fallback keywords grid when building has no structured departments yet */}
         {floorGroups.length === 0 && fallbackKeywords.length > 0 && (
-          <div className="mt-3 rounded-xl bg-slate-50 border border-slate-100 px-3 py-2.5">
-            <div className="grid grid-cols-2 gap-x-3 gap-y-1.5">
+          <div className="mt-3 rounded-xl bg-[#EFF2EE] border border-[#C1CCC6] px-3 py-2.5">
+            <div className="grid grid-cols-2 gap-x-3 gap-y-2">
               {fallbackKeywords.map((dept, idx) => (
                 <div
                   key={`${building.id}-kw-${idx}`}
-                  className="flex items-start gap-1.5 text-[12.5px] text-slate-700 leading-snug min-w-0"
+                  className="flex items-center gap-1.5 text-sm text-[#2D3B37] leading-relaxed min-w-0"
                 >
-                  <MapPin className="w-3.5 h-3.5 text-[#0F766E] shrink-0 mt-0.5" />
+                  <MapPin className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
                   <span className="truncate" title={dept}>
                     {dept}
                   </span>
@@ -342,53 +346,49 @@ export default function BuildingCard({
         {building.indoor_guide &&
           floorGroups.length === 0 &&
           fallbackKeywords.length === 0 && (
-            <p className="mt-2.5 text-[13px] text-slate-600 line-clamp-2 leading-relaxed">
+            <p className="mt-2.5 text-[13px] text-[#2D3B37] line-clamp-2 leading-relaxed">
               {translateMultiline(building.indoor_guide, lang)}
             </p>
           )}
 
-        <div className="mt-3.5 pt-3 border-t border-slate-100 flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-slate-600 min-w-0 truncate">
-            <Footprints className="w-3.5 h-3.5 text-[#047857] shrink-0" />
-            <span className="truncate">{combinedLabel}</span>
-          </div>
+        <div className="mt-3 pt-2.5 border-t border-[#C5D0CA] flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() =>
+              onOpenDetail ? onOpenDetail(building) : openGalleryAt(0)
+            }
+            className="flex-1 h-10 px-1.5 min-[360px]:px-2 rounded-xl bg-[#F1F4F0] hover:bg-[#E4EAE6] text-[#1F2E2A] border border-[#A9B7B0] hover:border-[#8A9C93] text-[13px] min-[360px]:text-sm leading-relaxed font-medium whitespace-nowrap flex items-center justify-center gap-1 min-[360px]:gap-1.5 transition-colors cursor-pointer"
+          >
+            <Info className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
+            <span>{t("รายละเอียด", "Details")}</span>
+          </button>
 
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() =>
-                onOpenDetail ? onOpenDetail(building) : openGalleryAt(0)
+          <button
+            type="button"
+            disabled={isBuildingClosed}
+            onClick={() => {
+              if (!isBuildingClosed) {
+                onSelectRoute(
+                  building,
+                  matchedDepts.length === 1 ? matchedDepts[0] : undefined
+                );
               }
-              className="h-9 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-bold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Info className="w-3.5 h-3.5 text-[#0F766E] shrink-0" />
-              <span>{t("รายละเอียด", "Details")}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={isBuildingClosed}
-              onClick={() => {
-                if (!isBuildingClosed) {
-                  onSelectRoute(
-                    building,
-                    matchedDepts.length === 1 ? matchedDepts[0] : undefined
-                  );
-                }
-              }}
-              className={`h-9 px-3.5 rounded-xl text-xs font-bold inline-flex items-center gap-1.5 transition-colors whitespace-nowrap ${isBuildingClosed
-                  ? "bg-slate-200 text-slate-500 cursor-not-allowed"
-                  : "bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white shadow-sm cursor-pointer"
-                }`}
-            >
-              <Navigation className="w-3.5 h-3.5 shrink-0" />
-              <span>
-                {isBuildingClosed
-                  ? t("ปิดใช้งานชั่วคราว", "Closed")
-                  : t("นำทางไปอาคารนี้", "Directions")}
-              </span>
-            </button>
-          </div>
+            }}
+            className={`flex-[1.35] h-10 px-1.5 min-[360px]:px-2 rounded-xl text-[13px] min-[360px]:text-sm leading-relaxed font-semibold whitespace-nowrap flex items-center justify-center gap-1 min-[360px]:gap-1.5 transition-colors ${
+              isBuildingClosed
+                ? "bg-slate-200 text-[#52635D] cursor-not-allowed"
+                : isSelected
+                  ? "bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] shadow-2xs cursor-pointer"
+                  : "bg-[#DFEFEC] text-[#0B534D] border border-[#9DC9C2] hover:bg-[#0D665F] hover:text-[#F7F8F5] hover:border-[#0D665F] cursor-pointer"
+            }`}
+          >
+            <Navigation className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {isBuildingClosed
+                ? t("ปิดใช้งานชั่วคราว", "Closed")
+                : t("นำทางไปอาคารนี้", "Navigate here")}
+            </span>
+          </button>
         </div>
       </article>
 
@@ -401,15 +401,15 @@ export default function BuildingCard({
           onClick={() => setDetailModalOpen(false)}
         >
           <div
-            className="bg-white rounded-t-3xl sm:rounded-3xl border border-slate-200 shadow-2xl max-w-lg w-full max-h-[90dvh] flex flex-col overflow-hidden"
+            className="bg-[#F7F8F5] rounded-t-3xl sm:rounded-3xl border-[1.5px] border-[#B2BFB8] shadow-2xl max-w-lg w-full max-h-[90dvh] flex flex-col overflow-hidden"
             onClick={(e) => e.stopPropagation()}
           >
             {/* Header */}
-            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 shrink-0">
+            <div className="px-5 py-4 border-b border-[#C3CEC8] flex items-start justify-between gap-3 shrink-0">
               <div className="min-w-0">
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <span
-                    className="px-2 py-0.5 rounded-md text-[11px] font-bold border"
+                    className="px-2 py-0.5 rounded-md text-[13px] font-bold border"
                     style={{
                       color: badge.badgeStyle.text,
                       backgroundColor: badge.badgeStyle.bg,
@@ -421,7 +421,7 @@ export default function BuildingCard({
                   {statusBadge && (
                     <span
                       style={statusBadge.badgeStyle}
-                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[11px] font-bold border whitespace-nowrap"
+                      className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[13px] font-bold border whitespace-nowrap"
                     >
                       <span
                         style={statusBadge.dotStyle}
@@ -431,7 +431,7 @@ export default function BuildingCard({
                     </span>
                   )}
                 </div>
-                <h2 className="font-heading text-lg font-bold text-[#0F172A] mt-1 leading-snug">
+                <h2 className="font-heading text-lg font-bold text-[#1A2421] mt-1 leading-snug">
                   {buildingName}
                 </h2>
               </div>
@@ -439,7 +439,7 @@ export default function BuildingCard({
                 type="button"
                 onClick={() => setDetailModalOpen(false)}
                 aria-label={t("ปิดรายละเอียดอาคาร", "Close building details")}
-                className="w-9 h-9 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+                className="w-9 h-9 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#2D3B37] flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -450,7 +450,7 @@ export default function BuildingCard({
               {/* Interactive Multi-Photo Gallery */}
               {images.length > 0 ? (
                 <div className="space-y-2">
-                  <div className="relative rounded-2xl overflow-hidden bg-slate-100 border border-slate-200 aspect-[16/10] w-full">
+                  <div className="relative rounded-2xl overflow-hidden bg-slate-100 border border-[#C1CCC6] aspect-[16/10] w-full">
                     {/* eslint-disable-next-line @next/next/no-img-element */}
                     <img
                       src={images[galleryIdx] || images[0]}
@@ -460,7 +460,7 @@ export default function BuildingCard({
                       )}
                       className="w-full h-full object-cover"
                     />
-                    <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full bg-slate-900/75 text-white text-xs font-bold">
+                    <span className="absolute top-2.5 left-2.5 px-2.5 py-0.5 rounded-full bg-slate-900/75 text-white text-[13px] font-bold">
                       {galleryIdx + 1} / {images.length}
                     </span>
 
@@ -474,7 +474,7 @@ export default function BuildingCard({
                             )
                           }
                           aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                          className="w-9 h-9 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow-md absolute left-2.5 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
+                          className="w-9 h-9 rounded-full bg-[#F7F8F5]/90 hover:bg-[#E7ECE8] text-[#1A2421] shadow-md absolute left-2.5 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
                         >
                           <ChevronLeft className="w-5 h-5" />
                         </button>
@@ -486,7 +486,7 @@ export default function BuildingCard({
                             )
                           }
                           aria-label={t("รูปถัดไป", "Next photo")}
-                          className="w-9 h-9 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow-md absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
+                          className="w-9 h-9 rounded-full bg-[#F7F8F5]/90 hover:bg-[#E7ECE8] text-[#1A2421] shadow-md absolute right-2.5 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
                         >
                           <ChevronRight className="w-5 h-5" />
                         </button>
@@ -501,9 +501,9 @@ export default function BuildingCard({
                           key={`modal-img-${idx}`}
                           type="button"
                           onClick={() => setGalleryIdx(idx)}
-                          className={`w-16 h-12 rounded-xl overflow-hidden border-2 shrink-0 cursor-pointer transition-all ${idx === galleryIdx
-                            ? "border-[#0F766E] ring-2 ring-teal-500/20"
-                            : "border-slate-200 opacity-70 hover:opacity-100"
+                          className={`w-16 h-12 rounded-xl overflow-hidden border-[1.5px] shrink-0 cursor-pointer transition-all ${idx === galleryIdx
+                            ? "border-[#0D665F] ring-2 ring-[#0D665F]"
+                            : "border-[#A9B7B0] hover:border-[#8A9C93]"
                             }`}
                         >
                           {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -518,9 +518,9 @@ export default function BuildingCard({
                   )}
                 </div>
               ) : (
-                <div className="rounded-2xl border border-dashed border-slate-200 bg-slate-50 p-5 flex items-center gap-3 text-slate-500">
-                  <Building2 className="w-6 h-6 text-slate-400 shrink-0" />
-                  <p className="text-xs">
+                <div className="rounded-2xl border border-[#C1CCC6] bg-[#EFF2EE] p-5 flex items-center gap-3 text-[#52635D]">
+                  <Building2 className="w-6 h-6 text-[#52635D] shrink-0" />
+                  <p className="text-[13px]">
                     {t(
                       "ยังไม่มีรูปภาพสำหรับอาคารนี้",
                       "No photos available for this building"
@@ -548,10 +548,10 @@ export default function BuildingCard({
               {/* Indoor Guide */}
               {building.indoor_guide && (
                 <div className="rounded-xl bg-teal-50/80 border border-teal-200 p-3.5 space-y-1">
-                  <p className="text-xs font-bold text-[#0F766E]">
+                  <p className="text-[13px] font-bold text-[#0F766E]">
                     {t("คำแนะนำภายในอาคาร", "Indoor Guide")}
                   </p>
-                  <p className="text-xs sm:text-sm text-slate-700 leading-relaxed whitespace-pre-line">
+                  <p className="text-[13px] sm:text-sm text-[#2D3B37] leading-relaxed whitespace-pre-line">
                     {translateMultiline(building.indoor_guide, lang)}
                   </p>
                 </div>
@@ -559,8 +559,8 @@ export default function BuildingCard({
             </div>
 
             {/* Footer CTA */}
-            <div className="px-5 py-3.5 border-t border-slate-200 flex items-center justify-between gap-3 shrink-0 bg-white">
-              <div className="flex items-center gap-1.5 text-xs sm:text-sm font-semibold text-slate-700 min-w-0 truncate">
+            <div className="px-5 py-3.5 border-t border-[#C3CEC8] flex items-center justify-between gap-3 shrink-0 bg-[#F7F8F5]">
+              <div className="flex items-center gap-1.5 text-[13px] sm:text-sm font-semibold text-[#2D3B37] min-w-0 truncate">
                 <Footprints className="w-4 h-4 text-[#047857] shrink-0" />
                 <span className="truncate">{combinedLabel}</span>
               </div>
@@ -573,8 +573,8 @@ export default function BuildingCard({
                   onSelectRoute(building);
                 }}
                 className={`min-h-[44px] px-5 rounded-xl text-sm font-bold inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${isBuildingClosed
-                    ? "bg-slate-200 text-slate-500 cursor-not-allowed"
-                    : "bg-[#0F766E] hover:bg-[#115E59] text-white shadow-sm cursor-pointer"
+                    ? "bg-slate-200 text-[#52635D] cursor-not-allowed"
+                    : "bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] shadow-sm cursor-pointer"
                   }`}
               >
                 <Navigation className="w-4 h-4 shrink-0" />

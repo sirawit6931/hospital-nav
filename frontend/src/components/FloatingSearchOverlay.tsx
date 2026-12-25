@@ -10,7 +10,6 @@ import {
   ChevronRight,
   Headphones,
   HeartPulse,
-  MapPin,
   Menu,
   Navigation,
   PanelLeftClose,
@@ -23,8 +22,9 @@ import {
 } from "lucide-react";
 import type { Category, Department, MapNode, QuickMenuButton } from "@/lib/api";
 import { useLanguage } from "@/contexts/LanguageContext";
-import { classifyBuilding } from "@/lib/hospital";
-import { getBuildingName, translateText } from "@/lib/hospitalTranslations";
+import SearchResultLabel from "./SearchResultLabel";
+import { bindHorizontalWheel } from "@/lib/horizontalWheel";
+import { translateText } from "@/lib/hospitalTranslations";
 import { getQuickMenuIcon } from "@/lib/quickMenuIcons";
 import {
   QUICK_SEARCH_TERMS,
@@ -142,30 +142,6 @@ interface FloatingSearchOverlayProps {
   onOpenMenu?: () => void;
 }
 
-function HighlightMatch({ text, query }: { text: string; query: string }) {
-  const trimmed = query.trim();
-  if (!trimmed) return <>{text}</>;
-  const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const parts = text.split(new RegExp(`(${escaped})`, "gi"));
-  if (parts.length <= 1) return <>{text}</>;
-  return (
-    <>
-      {parts.map((part, i) =>
-        part.toLowerCase() === trimmed.toLowerCase() ? (
-          <mark
-            key={i}
-            className="bg-teal-100/90 text-[#0F766E] font-semibold rounded px-0.5"
-          >
-            {part}
-          </mark>
-        ) : (
-          <span key={i}>{part}</span>
-        )
-      )}
-    </>
-  );
-}
-
 const ADMIN_SECRET_TAPS = 5;
 const TAP_WINDOW_MS = 1800;
 
@@ -228,6 +204,7 @@ export default function FloatingSearchOverlay({
 
     return [allChip, ...dynamicMiddle, servicesChip];
     // translationVersion triggers recalculation as soon as /api/translate fills dynamic cache
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [quickMenus, quickMenusLoaded, translationVersion]);
 
   const updateChipsScrollState = () => {
@@ -239,11 +216,15 @@ export default function FloatingSearchOverlay({
 
   useEffect(() => {
     if (chipsCollapsed) return;
+    const el = chipsRailRef.current;
+    if (!el) return;
+    const unbindWheel = bindHorizontalWheel(el);
     updateChipsScrollState();
     const timer = window.setTimeout(updateChipsScrollState, 150);
     window.addEventListener("resize", updateChipsScrollState);
     return () => {
       window.clearTimeout(timer);
+      unbindWheel();
       window.removeEventListener("resize", updateChipsScrollState);
     };
   }, [chipsCollapsed, lang, displayedChips.length]);
@@ -273,8 +254,10 @@ export default function FloatingSearchOverlay({
   };
 
   const suggestions = useMemo<SearchSuggestion[]>(
-    () => buildSearchSuggestions(allBuildings, value, 6, lang),
-    [allBuildings, value, lang]
+    () => buildSearchSuggestions(allBuildings, value, 6, lang, categories),
+    // Dynamic translations change independently of the building objects.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [allBuildings, value, lang, categories, translationVersion]
   );
 
   useEffect(() => {
@@ -335,7 +318,7 @@ export default function FloatingSearchOverlay({
         <form
           onSubmit={handleFormSubmit}
           suppressHydrationWarning
-          className="flex items-center h-12 rounded-2xl bg-white/96 border border-black/[0.08] shadow-[0_2px_10px_rgba(15,23,42,0.08),0_8px_24px_rgba(15,23,42,0.08)] pl-1.5 pr-2 transition-shadow focus-within:shadow-[0_4px_16px_rgba(15,118,110,0.16),0_10px_28px_rgba(15,23,42,0.10)] focus-within:border-[#0F766E]/40"
+          className="flex items-center h-12 rounded-2xl bg-[#F7F8F5]/95 backdrop-blur-md border-[1.5px] border-[#B2BFB8] shadow-sm pl-1.5 pr-2 transition-shadow focus-within:shadow-md focus-within:border-[#0F766E]/40"
         >
           {onOpenMenu && (
             <button
@@ -346,7 +329,7 @@ export default function FloatingSearchOverlay({
               }}
               title={t("เมนูหลัก", "Main menu")}
               aria-label={t("เปิดเมนูหลัก", "Open main menu")}
-              className="w-9 h-9 rounded-lg text-slate-600 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-center shrink-0 transition cursor-pointer"
+              className="w-9 h-9 rounded-lg text-[#2D3B37] hover:text-[#1A2421] hover:bg-slate-100 flex items-center justify-center shrink-0 transition cursor-pointer"
             >
               <Menu className="w-[18px] h-[18px]" strokeWidth={1.85} />
             </button>
@@ -368,7 +351,7 @@ export default function FloatingSearchOverlay({
             />
           </button>
 
-          <Search className="w-4 h-4 text-slate-400 shrink-0 mr-1.5 pointer-events-none" />
+          <Search className="w-4 h-4 text-[#52635D] shrink-0 mr-1.5 pointer-events-none" />
 
           <input
             type="text"
@@ -392,10 +375,12 @@ export default function FloatingSearchOverlay({
               "ค้นหาอาคารหรือแผนกในโรงพยาบาลสกลนคร",
               "Search buildings or departments at Sakon Nakhon Hospital"
             )}
+            role="combobox"
+            aria-controls="map-search-results"
             aria-expanded={dropdownOpen}
             aria-autocomplete="list"
             autoComplete="off"
-            className="flex-1 min-w-0 bg-transparent text-[16px] sm:text-sm font-medium text-[#0F172A] placeholder:text-slate-400 focus:outline-none"
+            className="flex-1 min-w-0 bg-transparent text-[16px] sm:text-sm leading-relaxed font-medium text-[#1A2421] placeholder:text-[#52635D] focus:outline-none"
           />
 
           {value ? (
@@ -406,7 +391,7 @@ export default function FloatingSearchOverlay({
                 setHighlightedIndex(-1);
               }}
               aria-label={t("ล้างคำค้นหา", "Clear search")}
-              className="w-8 h-8 rounded-full hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center shrink-0 cursor-pointer"
+              className="w-8 h-8 rounded-full hover:bg-slate-100 text-[#52635D] hover:text-[#2D3B37] flex items-center justify-center shrink-0 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -419,7 +404,7 @@ export default function FloatingSearchOverlay({
                   ? t("กำลังหาพิกัด GPS", "Locating GPS")
                   : t("ใช้พิกัดเริ่มต้น รพ.", "Using hospital default location")
               }
-              className="flex items-center gap-1.5 pl-2 pr-2 text-[11px] font-semibold text-slate-500 shrink-0 whitespace-nowrap"
+              className="flex items-center gap-1.5 pl-2 pr-2 text-[13px] font-semibold text-[#52635D] shrink-0 whitespace-nowrap"
             >
               <span
                 className={`w-2 h-2 rounded-full shrink-0 ${
@@ -440,19 +425,19 @@ export default function FloatingSearchOverlay({
         {/* Live Autocomplete Dropdown */}
         {dropdownOpen && (
           <div
-            role="listbox"
-            className="absolute left-0 right-0 top-[calc(100%+6px)] z-[620] rounded-2xl bg-white/98 border border-black/[0.08] shadow-[0_14px_38px_rgba(15,23,42,0.16)] overflow-hidden"
+            id="map-search-results" role="listbox"
+            className="absolute left-0 right-0 top-[calc(100%+6px)] z-[620] rounded-2xl bg-[#F7F8F5] border-[1.5px] border-[#B2BFB8] shadow-xl overflow-hidden"
           >
             {!hasTyped ? (
               <div className="p-3 space-y-2">
                 <div className="flex items-center justify-between px-1">
-                  <span className="text-[11px] font-semibold text-slate-400">
+                  <span className="text-[13px] font-semibold text-[#52635D]">
                     {t("ค้นหายอดนิยม", "Popular searches")}
                   </span>
                   <button
                     type="button"
                     onClick={() => setDropdownOpen(false)}
-                    className="text-[11px] font-medium text-slate-400 hover:text-slate-600 cursor-pointer"
+                    className="text-[13px] font-medium text-[#52635D] hover:text-[#2D3B37] cursor-pointer"
                   >
                     {t("ปิด", "Close")}
                   </button>
@@ -473,7 +458,7 @@ export default function FloatingSearchOverlay({
                           onSubmit(displayTerm);
                           setDropdownOpen(false);
                         }}
-                        className="h-8 px-3 rounded-full bg-slate-100/90 hover:bg-teal-50 text-xs font-semibold text-slate-700 hover:text-[#0F766E] transition-colors cursor-pointer whitespace-nowrap"
+                        className="h-8 px-3 rounded-full bg-slate-100/90 hover:bg-teal-50 text-[13px] font-semibold text-[#2D3B37] hover:text-[#0F766E] transition-colors cursor-pointer whitespace-nowrap"
                       >
                         {displayTerm}
                       </button>
@@ -482,11 +467,10 @@ export default function FloatingSearchOverlay({
                 </div>
               </div>
             ) : suggestions.length > 0 ? (
-              <ul className="max-h-72 overflow-y-auto divide-y divide-slate-100 py-1">
+              <ul className="max-h-72 overflow-y-auto divide-y divide-[#D6DFDA] py-1">
                 {suggestions.map((item, idx) => {
-                  const badge = classifyBuilding(item.building, categories);
                   const isHighlighted = idx === highlightedIndex;
-                  const targetName = getBuildingName(item.building, lang);
+                  const targetName = item.primaryText;
                   return (
                     <li
                       key={item.id}
@@ -512,40 +496,7 @@ export default function FloatingSearchOverlay({
                         }}
                         className="flex-1 min-w-0 flex items-center gap-2.5 text-left cursor-pointer"
                       >
-                        <div className="w-8 h-8 rounded-full bg-slate-100 flex items-center justify-center shrink-0">
-                          {item.matchType === "building" ||
-                          item.matchType === "fuzzy" ? (
-                            <Building2
-                              className="w-4 h-4"
-                              style={{ color: badge.accentColor }}
-                            />
-                          ) : (
-                            <MapPin
-                              className="w-4 h-4"
-                              style={{ color: badge.accentColor }}
-                            />
-                          )}
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            <span className="text-[13.5px] font-semibold text-[#0F172A] truncate">
-                              <HighlightMatch
-                                text={item.primaryText}
-                                query={value}
-                              />
-                            </span>
-                            {item.building.is_active === false && (
-                              <span className="px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-900 border border-amber-200 text-[10px] font-bold shrink-0">
-                                {t("ปิดใช้งานชั่วคราว", "Closed")}
-                              </span>
-                            )}
-                          </div>
-                          {item.secondaryText && (
-                            <div className="text-[11.5px] text-slate-500 truncate">
-                              {item.secondaryText}
-                            </div>
-                          )}
-                        </div>
+                        <SearchResultLabel item={item} query={value} lang={lang} />
                       </button>
 
                       <button
@@ -570,12 +521,12 @@ export default function FloatingSearchOverlay({
                             : t("นำทาง", "Navigate")
                         }
                         aria-label={t(
-                          `นำทางไป ${item.building.name}`,
+                          `นำทางไป ${targetName}`,
                           `Navigate to ${targetName}`
                         )}
                         className={`w-8 h-8 rounded-full flex items-center justify-center shrink-0 transition-colors ${
                           item.building.is_active === false
-                            ? "bg-slate-100 text-slate-400 cursor-not-allowed"
+                            ? "bg-slate-100 text-[#52635D] cursor-not-allowed"
                             : "bg-teal-50 hover:bg-[#0F766E] text-[#0F766E] hover:text-white cursor-pointer"
                         }`}
                       >
@@ -586,7 +537,7 @@ export default function FloatingSearchOverlay({
                 })}
               </ul>
             ) : (
-              <div className="px-4 py-5 text-center text-xs text-slate-500">
+              <div className="px-4 py-5 text-center text-[13px] text-[#52635D]">
                 {t(
                   "ไม่พบอาคารหรือแผนกที่ตรงกับ",
                   "No buildings or departments matching"
@@ -615,7 +566,7 @@ export default function FloatingSearchOverlay({
               : t("ย่อแถบเมนูหมวดด่วน", "Collapse quick categories")
           }
           aria-expanded={!chipsCollapsed}
-          className="h-9 w-9 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.10)] text-slate-600 hover:text-[#0F766E] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+          className="h-9 w-9 rounded-full bg-[#F7F8F5]/95 hover:bg-[#E7ECE8] border-[1.5px] border-[#B2BFB8] shadow-[0_2px_8px_rgba(15,23,42,0.10)] text-[#2D3B37] hover:text-[#0F766E] flex items-center justify-center shrink-0 transition-colors cursor-pointer"
         >
           {chipsCollapsed ? (
             <PanelLeftOpen className="w-4 h-4" />
@@ -631,7 +582,7 @@ export default function FloatingSearchOverlay({
                 type="button"
                 onClick={() => scrollChipsBy(-220)}
                 aria-label={t("เลื่อนแท็บไปทางซ้าย", "Scroll categories left")}
-                className="hidden md:flex shrink-0 mr-1.5 w-8 h-8 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
+                className="hidden md:flex shrink-0 mr-1.5 w-8 h-8 rounded-full bg-[#F7F8F5]/95 hover:bg-[#E7ECE8] border-[1.5px] border-[#B2BFB8] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-[#2D3B37] hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
               >
                 <ChevronLeft className="w-4 h-4" />
               </button>
@@ -640,13 +591,6 @@ export default function FloatingSearchOverlay({
             <div
               ref={chipsRailRef}
               onScroll={updateChipsScrollState}
-              onWheel={(e) => {
-                const el = chipsRailRef.current;
-                if (!el || el.scrollWidth <= el.clientWidth) return;
-                if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-                  el.scrollLeft += e.deltaY;
-                }
-              }}
               style={
                 canScrollLeft || canScrollRight
                   ? {
@@ -667,7 +611,7 @@ export default function FloatingSearchOverlay({
                     }
                   : undefined
               }
-              className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar px-1 pb-0.5 pr-4 md:pr-2 scroll-smooth"
+              className="flex-1 min-w-0 flex items-center gap-2 overflow-x-auto no-scrollbar px-1 pb-0.5 pr-4 md:pr-2"
             >
               {displayedChips.map((chip) => {
                 const Icon = chip.icon;
@@ -680,15 +624,15 @@ export default function FloatingSearchOverlay({
                       setDropdownOpen(false);
                       onSelectPoiChip(chip);
                     }}
-                    className={`h-9 px-3.5 rounded-full text-[12.5px] font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border transition-colors cursor-pointer shrink-0 ${
+                    className={`h-9 px-3.5 rounded-full text-sm leading-relaxed font-semibold whitespace-nowrap inline-flex items-center gap-1.5 border-[1.5px] transition-colors cursor-pointer shrink-0 ${
                       isActive
-                        ? "bg-[#0F766E] border-[#0F766E] text-white shadow-[0_4px_12px_rgba(15,118,110,0.28)]"
-                        : "bg-white/96 border-black/[0.07] text-slate-700 shadow-[0_2px_8px_rgba(15,23,42,0.08)] hover:bg-white hover:text-[#0F172A]"
+                        ? "bg-[#1D3B38] text-[#F7F8F5] border-[#1D3B38] shadow-2xs"
+                        : "bg-[#F7F8F5] text-[#2A3834] border-[#A9B7B0] hover:bg-[#E7ECE8] shadow-sm"
                     }`}
                   >
                     <Icon
                       className="w-3.5 h-3.5 shrink-0"
-                      style={{ color: isActive ? "#FFFFFF" : chip.iconColor }}
+                      style={{ color: isActive ? "#F7F8F5" : chip.iconColor }}
                     />
                     <span>{t(chip.label, chip.labelEn)}</span>
                   </button>
@@ -701,7 +645,7 @@ export default function FloatingSearchOverlay({
                 type="button"
                 onClick={() => scrollChipsBy(220)}
                 aria-label={t("เลื่อนแท็บไปทางขวา", "Scroll categories right")}
-                className="hidden md:flex shrink-0 ml-1.5 w-8 h-8 rounded-full bg-white/95 hover:bg-white border border-black/[0.08] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-slate-700 hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
+                className="hidden md:flex shrink-0 ml-1.5 w-8 h-8 rounded-full bg-[#F7F8F5]/95 hover:bg-[#E7ECE8] border-[1.5px] border-[#B2BFB8] shadow-[0_2px_8px_rgba(15,23,42,0.14)] text-[#2D3B37] hover:text-[#0F766E] items-center justify-center cursor-pointer transition-colors"
               >
                 <ChevronRight className="w-4 h-4" />
               </button>

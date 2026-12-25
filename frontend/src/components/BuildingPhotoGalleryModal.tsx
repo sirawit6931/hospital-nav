@@ -3,10 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowLeft,
   ChevronLeft,
   ChevronRight,
-  Map,
   X,
   ZoomIn,
   ZoomOut,
@@ -33,6 +31,7 @@ export default function BuildingPhotoGalleryModal({
   const { t } = useLanguage();
   const [mounted, setMounted] = useState(false);
   const [isZoomed, setIsZoomed] = useState(false);
+  const activeThumbnailRef = useRef<HTMLButtonElement>(null);
   const touchStartXRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -46,6 +45,15 @@ export default function BuildingPhotoGalleryModal({
   useEffect(() => {
     setIsZoomed(false);
   }, [safeIdx, isOpen]);
+
+  useEffect(() => {
+    if (!mounted || !isOpen || images.length <= 1) return;
+    activeThumbnailRef.current?.scrollIntoView({
+      behavior: "smooth",
+      inline: "center",
+      block: "nearest",
+    });
+  }, [mounted, isOpen, safeIdx, images.length]);
 
   // Keyboard navigation (Escape, ArrowLeft, ArrowRight)
   useEffect(() => {
@@ -106,211 +114,60 @@ export default function BuildingPhotoGalleryModal({
     }
   };
 
+    const zoomLabel = isZoomed ? t("ย่อรูปภาพ", "Zoom out") : t("ขยายรูปภาพ", "Zoom in");
+
   return createPortal(
-    <div
-      role="dialog"
-      aria-modal="true"
-      aria-label={t(
-        `แกลเลอรีรูปภาพ ${buildingName}`,
-        `Photo gallery of ${buildingName}`
-      )}
-      className="fixed inset-0 z-[2000] select-none"
-    >
-      {/* ================= DESKTOP LAYOUT (>= 768px): GOOGLE MAPS SPLIT-SCREEN ================= */}
-      <div className="hidden md:flex w-full h-full">
-        {/* Left Gallery Sidebar */}
-        <aside className="w-[380px] lg:w-[400px] h-full bg-white border-r border-slate-200 flex flex-col shrink-0">
-          {/* Sticky Top Header */}
-          <div className="px-4 py-3.5 border-b border-slate-100 flex items-center gap-3 shrink-0 bg-white">
+    // Keep the portal above the map controls and the building panel (z-500).
+    <div className="fixed inset-0 z-[2000]">
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={t(
+          `แกลเลอรีรูปภาพ ${buildingName}`,
+          `Photo gallery of ${buildingName}`
+        )}
+        className="fixed inset-0 z-50 bg-[#121615]/95 backdrop-blur-md flex flex-col select-none"
+      >
+        <div className="h-14 shrink-0 px-4 sm:px-6 flex items-center justify-between border-b border-white/10">
+          <div className="flex min-w-0 items-center gap-2.5 mr-3">
+            <h2 className="text-sm sm:text-base font-semibold text-[#F7F8F5] truncate">
+              {buildingName}
+            </h2>
+            <span className="shrink-0 rounded-full bg-white/10 px-2.5 py-0.5 text-xs font-medium text-[#D8E2DD] tabular-nums">
+              {safeIdx + 1} / {images.length}
+            </span>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
-              aria-label={t("กลับไปรายละเอียดอาคาร", "Back to building details")}
-              title={t("ย้อนกลับ", "Back")}
-              className="w-9 h-9 rounded-full hover:bg-slate-100 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+              onClick={(e) => {
+                e.stopPropagation();
+                setIsZoomed((z) => !z);
+              }}
+              aria-label={zoomLabel}
+              title={zoomLabel}
+              className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
             >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-            <div className="min-w-0">
-              <h2 className="text-base font-semibold text-slate-900 truncate">
-                {buildingName}
-              </h2>
-              <p className="text-xs text-slate-500 tabular-nums">
-                {t(
-                  `รูปภาพทั้งหมด (${images.length})`,
-                  `All photos (${images.length})`
-                )}
-              </p>
-            </div>
-          </div>
-
-          {/* Scrollable 2-Column Photo Grid */}
-          <div className="p-3 grid grid-cols-2 gap-2.5 overflow-y-auto flex-1 content-start">
-            {images.map((url, idx) => {
-              const isActive = idx === safeIdx;
-              return (
-                <button
-                  key={`desktop-grid-thumb-${idx}`}
-                  type="button"
-                  onClick={() => onChangeIndex(idx)}
-                  aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
-                  aria-current={isActive ? "true" : undefined}
-                  className={`aspect-[4/3] rounded-xl overflow-hidden cursor-pointer transition-all bg-slate-100 ${
-                    isActive
-                      ? "ring-2 ring-teal-600 ring-offset-2"
-                      : "opacity-85 hover:opacity-100"
-                  }`}
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={url}
-                    alt={t(
-                      `${buildingName} รูปที่ ${idx + 1}`,
-                      `${buildingName} photo ${idx + 1}`
-                    )}
-                    className="w-full h-full object-cover"
-                  />
-                </button>
-              );
-            })}
-          </div>
-        </aside>
-
-        {/* Right Full-Bleed Dark Stage */}
-        <div className="flex-1 h-full bg-neutral-950 relative flex items-center justify-center overflow-hidden">
-          {/* Top-Left Floating Info Card */}
-          <div className="absolute top-4 left-4 z-20 bg-black/60 backdrop-blur-md text-white px-4 py-2.5 rounded-xl border border-white/10 max-w-[360px]">
-            <p className="text-sm font-semibold truncate">{buildingName}</p>
-            <p className="text-xs text-white/70 tabular-nums">
-              {t(
-                `รูปที่ ${safeIdx + 1} จาก ${images.length}`,
-                `Photo ${safeIdx + 1} of ${images.length}`
-              )}
-            </p>
-          </div>
-
-          {/* Top-Right Action Controls */}
-          <div className="absolute top-4 right-4 z-20 flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setIsZoomed((z) => !z)}
-              aria-label={
-                isZoomed
-                  ? t("ย่อรูปภาพ", "Zoom out")
-                  : t("ขยายรูปภาพ", "Zoom in")
-              }
-              title={
-                isZoomed
-                  ? t("ย่อรูปภาพ", "Zoom out")
-                  : t("ขยายรูปภาพ", "Zoom in")
-              }
-              className="w-10 h-10 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md border border-white/10 flex items-center justify-center cursor-pointer transition-colors"
-            >
-              {isZoomed ? (
-                <ZoomOut className="w-5 h-5" />
-              ) : (
-                <ZoomIn className="w-5 h-5" />
-              )}
+              {isZoomed ? <ZoomOut className="w-5 h-5" /> : <ZoomIn className="w-5 h-5" />}
             </button>
             <button
               type="button"
-              onClick={onClose}
+              onClick={(e) => {
+                e.stopPropagation();
+                onClose();
+              }}
               aria-label={t("ปิดแกลเลอรีรูปภาพ", "Close photo gallery")}
               title={t("ปิด", "Close")}
-              className="w-10 h-10 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md border border-white/10 flex items-center justify-center cursor-pointer transition-colors"
+              className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
-
-          {/* Main Centered Image */}
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            src={images[safeIdx]}
-            alt={t(
-              `${buildingName} ภาพขนาดเต็ม ${safeIdx + 1}`,
-              `${buildingName} full photo ${safeIdx + 1}`
-            )}
-            onClick={() => setIsZoomed((z) => !z)}
-            className={`max-h-[86vh] max-w-[90%] object-contain select-none transition-transform duration-200 ${
-              isZoomed
-                ? "scale-150 cursor-zoom-out"
-                : "scale-100 cursor-zoom-in"
-            }`}
-          />
-
-          {/* Navigation Arrows */}
-          {images.length > 1 && (
-            <>
-              <button
-                type="button"
-                onClick={handlePrev}
-                aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                title={t("รูปก่อนหน้า", "Previous photo")}
-                className="absolute left-4 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md border border-white/10 flex items-center justify-center cursor-pointer transition-colors"
-              >
-                <ChevronLeft className="w-6 h-6" />
-              </button>
-              <button
-                type="button"
-                onClick={handleNext}
-                aria-label={t("รูปถัดไป", "Next photo")}
-                title={t("รูปถัดไป", "Next photo")}
-                className="absolute right-4 top-1/2 -translate-y-1/2 z-20 w-11 h-11 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md border border-white/10 flex items-center justify-center cursor-pointer transition-colors"
-              >
-                <ChevronRight className="w-6 h-6" />
-              </button>
-            </>
-          )}
-
-          {/* Bottom-Left Back to Map Mini Button */}
-          <button
-            type="button"
-            onClick={onClose}
-            className="absolute bottom-4 left-4 z-20 bg-white/95 hover:bg-white text-slate-900 text-xs font-medium px-3 py-2 rounded-xl shadow-lg flex items-center gap-1.5 cursor-pointer transition-colors"
-          >
-            <Map className="w-4 h-4 text-teal-700 shrink-0" />
-            <span>{t("กลับไปที่แผนที่", "Back to map")}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* ================= MOBILE LAYOUT (< 768px): NATIVE FULL-SCREEN DARK VIEWER ================= */}
-      <div className="flex md:hidden flex-col w-full h-full bg-black">
-        {/* Top Bar */}
-        <div className="px-3 py-3 flex items-center justify-between gap-2 bg-black/80 border-b border-white/10 shrink-0">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={t("ย้อนกลับ", "Back")}
-              className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center shrink-0 cursor-pointer"
-            >
-              <ArrowLeft className="w-5 h-5" />
-            </button>
-            <div className="min-w-0">
-              <p className="text-sm font-semibold text-white truncate">
-                {buildingName}
-              </p>
-              <p className="text-xs text-white/70 tabular-nums">
-                {safeIdx + 1} / {images.length}
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t("ปิดแกลเลอรีรูปภาพ", "Close photo gallery")}
-            className="w-9 h-9 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center shrink-0 cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
         </div>
 
-        {/* Center Swipe Stage */}
         <div
-          className="flex-1 relative flex items-center justify-center overflow-hidden px-2"
+          className="flex-1 relative min-h-0 flex items-center justify-center px-14 sm:px-20 py-4 overflow-hidden"
+          onClick={onClose}
           onTouchStart={handleTouchStart}
           onTouchEnd={handleTouchEnd}
         >
@@ -318,60 +175,77 @@ export default function BuildingPhotoGalleryModal({
           <img
             src={images[safeIdx]}
             alt={t(
-              `${buildingName} รูปที่ ${safeIdx + 1}`,
-              `${buildingName} photo ${safeIdx + 1}`
+              `${buildingName} ภาพขนาดเต็ม ${safeIdx + 1}`,
+              `${buildingName} full photo ${safeIdx + 1}`
             )}
-            className="max-w-full max-h-full object-contain select-none"
+            onClick={(e) => {
+              e.stopPropagation();
+              if (e.detail <= 1) setIsZoomed((z) => !z);
+            }}
+            className={`max-h-full max-w-full object-contain rounded-xl transition-transform duration-200 ${
+              isZoomed ? "scale-150 cursor-zoom-out" : "scale-100 cursor-zoom-in"
+            }`}
           />
-
           {images.length > 1 && (
             <>
               <button
                 type="button"
-                onClick={handlePrev}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handlePrev();
+                }}
                 aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                className="absolute left-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/55 text-white border border-white/15 flex items-center justify-center cursor-pointer"
+                className="absolute left-3 sm:left-5 top-1/2 -translate-y-1/2 w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white flex items-center justify-center"
               >
-                <ChevronLeft className="w-5 h-5" />
+                <ChevronLeft className="w-6 h-6" />
               </button>
               <button
                 type="button"
-                onClick={handleNext}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handleNext();
+                }}
                 aria-label={t("รูปถัดไป", "Next photo")}
-                className="absolute right-2 top-1/2 -translate-y-1/2 w-9 h-9 rounded-full bg-black/55 text-white border border-white/15 flex items-center justify-center cursor-pointer"
+                className="absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 w-10 h-10 sm:w-11 sm:h-11 rounded-full bg-white/10 hover:bg-white/20 border border-white/15 text-white flex items-center justify-center"
               >
-                <ChevronRight className="w-5 h-5" />
+                <ChevronRight className="w-6 h-6" />
               </button>
             </>
           )}
         </div>
 
-        {/* Bottom Thumbnail Strip */}
         {images.length > 1 && (
-          <div className="px-3 py-3 bg-black/90 border-t border-white/10 flex items-center gap-2 overflow-x-auto no-scrollbar shrink-0">
-            {images.map((url, idx) => {
-              const isActive = idx === safeIdx;
-              return (
-                <button
-                  key={`mobile-strip-thumb-${idx}`}
-                  type="button"
-                  onClick={() => onChangeIndex(idx)}
-                  aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
-                  className={`h-14 aspect-[4/3] rounded-lg overflow-hidden shrink-0 cursor-pointer transition-all ${
-                    isActive
-                      ? "ring-2 ring-white"
-                      : "opacity-55 hover:opacity-90"
-                  }`}
-                >
-                  {/* eslint-disable-next-line @next/next/no-img-element */}
-                  <img
-                    src={url}
-                    alt={t(`รูปย่อ ${idx + 1}`, `Thumbnail ${idx + 1}`)}
-                    className="w-full h-full object-cover"
-                  />
-                </button>
-              );
-            })}
+          <div className="shrink-0 border-t border-white/10 bg-[#0D100F]/80 px-4 py-3">
+            <div className="mx-auto flex w-fit max-w-full items-center gap-2 overflow-x-auto">
+              {images.map((url, idx) => {
+                const isActive = idx === safeIdx;
+                return (
+                  <button
+                    key={idx}
+                    ref={isActive ? activeThumbnailRef : undefined}
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onChangeIndex(idx);
+                    }}
+                    aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
+                    aria-current={isActive ? "true" : undefined}
+                    className={`w-16 h-12 sm:w-20 sm:h-14 shrink-0 rounded-lg overflow-hidden border-2 transition-all ${
+                      isActive
+                        ? "border-[#2DD4BF] opacity-100"
+                        : "border-transparent opacity-50 hover:opacity-85"
+                    }`}
+                  >
+                    {/* eslint-disable-next-line @next/next/no-img-element */}
+                    <img
+                      src={url}
+                      alt={t(`รูปย่อ ${idx + 1}`, `Thumbnail ${idx + 1}`)}
+                      className="w-full h-full object-cover"
+                    />
+                  </button>
+                );
+              })}
+            </div>
           </div>
         )}
       </div>

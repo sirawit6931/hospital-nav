@@ -1,419 +1,181 @@
-import type { Department, MapNode } from "./api";
+import type { Category, Department, MapNode } from "./api";
 import {
-  getBuildingName,
-  getBuildingSearchAliases,
-  translateKeywordList,
-  translateText,
+  getBuildingName, getBuildingSearchAliases, getDepartmentName,
+  getCategoryName, translateFloor, translateText, type TranslationLang,
 } from "./hospitalTranslations";
-
-export interface SearchSuggestion {
-  id: string;
-  building: MapNode;
-  primaryText: string;
-  secondaryText: string;
-  matchedRoom?: string;
-  matchedFloor?: string;
-  matchedDepartment?: Department;
-  matchType: "building" | "keyword" | "floor" | "fuzzy";
-  score: number;
-}
 
 export interface RankedBuildingMatch {
   building: MapNode;
-  score: number;
-  matchedHint?: string;
-  matchedRoom?: string;
-  matchedFloor?: string;
   matchedDepartment?: Department;
+  score: number;
+  snippet?: string;
 }
 
-/**
- * Strips Thai tone marks (่ ้ ๊ ๋ ์) and ไม้ไต่คู้ (็) and normalizes whitespace/case so
- * "ร่มเยน" matches "ตึกร่มเย็น" and "เอกซเรย์" matches "เอ็กซ์เรย์" or "[ห้องเอกซเรย์]".
- */
+export interface SearchSuggestion extends RankedBuildingMatch {
+  id: string;
+  primaryText: string;
+  secondaryText: string;
+  matchType: "building" | "department";
+}
+
+const officialAliases = [
+  { name: /^อาคารร่มเย็น(?:\s|\(|$)/, aliases: ["ตึก 10 ชั้น", "ตึกร่มเย็น"] },
+  { name: /^อาคารร่มธรรม(?:\s|\(|$)/, aliases: ["ตึกร่มธรรม", "ตึก 8 ชั้น"] },
+  { name: /^อาคารใจภักดี$/, aliases: ["ตึกใจภักดี"] },
+];
+
+// Resolve ties for the two broad campus queries before applying the six-row limit.
+function prefixOrder(building: MapNode, query: string) {
+  const index = query === "ตึก"
+    ? officialAliases.findIndex(entry => entry.name.test(building.name))
+    : query === "อาคาร"
+      ? ["อาคารอุบัติเหตุฉุกเฉินและผู้ป่วยนอก", "อาคารหัวใจเพื่อแผ่นดิน", "อาคารรังสีรักษา"].indexOf(building.name)
+      : -1;
+  return index < 0 ? Number.MAX_SAFE_INTEGER : index;
+}
+
+const separators = /[-_\/().,•\[\]\s]+/g;
 export function normalizeSearchText(input: string): string {
-  return input
-    .toLowerCase()
-    .replace(/[\u0E47-\u0E4C]/g, "")
-    .replace(/[-_/().,•\[\]]+/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return input.toLowerCase().replace(/[\u0E47-\u0E4C]/g, "").replace(separators, " ").trim();
 }
 
-/**
- * Finds structured departments/rooms inside a building matching a partial query.
- */
-export function findMatchingDepartments(
-  building: MapNode,
-  query: string
-): Department[] {
-  const rawQuery = query.toLowerCase().trim();
-  const normQuery = normalizeSearchText(query);
-  if (!normQuery) return [];
-
-  const depts = building.departments ?? [];
-  const matches: { dept: Department; score: number }[] = [];
-
-  for (const dept of depts) {
-    const nameScore = scoreTermMatch(rawQuery, normQuery, dept.name);
-    const combinedScore = scoreTermMatch(
-      rawQuery,
-      normQuery,
-      `${dept.name} ${dept.floor} ${dept.keywords}`
-    );
-    const best = Math.max(nameScore, combinedScore);
-    if (best >= 52) {
-      matches.push({ dept, score: best });
-    }
-  }
-
-  matches.sort((a, b) => b.score - a.score);
-  return matches.map((m) => m.dept);
+// Keep offsets in the original string even when Thai tone marks are omitted.
+export function searchRanges(text: string, query: string): [number, number][] {
+  const tokens = normalizeSearchText(query).split(" ").filter(Boolean);
+  if (!tokens.length) return [];
+  const escaped = tokens.sort((a, b) => b.length - a.length).map(token =>
+    token.split("").map(c => c.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[\\u0E47-\\u0E4C]*").join("")
+  );
+  return Array.from(text.matchAll(new RegExp(escaped.join("|"), "gi")), m => [m.index, m.index + m[0].length]);
 }
 
-function getBigrams(str: string): Set<string> {
-  const clean = str.replace(/\s+/g, "");
-  const set = new Set<string>();
-  if (clean.length < 2) {
-    if (clean.length === 1) set.add(clean);
-    return set;
-  }
-  for (let i = 0; i < clean.length - 1; i++) {
-    set.add(clean.slice(i, i + 2));
-  }
-  return set;
+function excerpt(text: string, term: string): string {
+  const [start, end] = searchRanges(text, term)[0] ?? [0, 0];
+  const offset = Math.max(0, start - 24);
+  const boundary = text.indexOf(" ", offset);
+  const left = offset && boundary >= offset && boundary < start ? boundary + 1 : offset;
+  const right = Math.min(text.length, end + 36);
+  return (left ? "…" : "") + text.slice(left, right).trim() + (right < text.length ? "…" : "");
 }
 
-function diceSimilarity(a: string, b: string): number {
-  if (!a || !b) return 0;
-  if (a === b) return 1;
-  const biA = getBigrams(a);
-  const biB = getBigrams(b);
-  if (biA.size === 0 || biB.size === 0) return 0;
-
-  let intersection = 0;
-  for (const g of biA) {
-    if (biB.has(g)) intersection++;
-  }
-  return (2 * intersection) / (biA.size + biB.size);
+function contains(text: string, term: string) {
+  // Short codes such as ER should not match the end of "Center".
+  return /^[a-z]{1,3}$/.test(term)
+    ? text.split(" ").some(word => word.startsWith(term))
+    : text.includes(term);
 }
 
-function levenshtein(a: string, b: string): number {
-  const m = a.length;
-  const n = b.length;
-  if (m === 0) return n;
-  if (n === 0) return m;
-  if (Math.abs(m - n) > 3) return 4;
+const legacyLabels = [
+  "อาคาร", "ตึก", "building", "ตึก 8 ชั้น / เฉพาะทาง", "เด็ก / สูติฯ (ตึกร่มเย็น)",
+  "ฉุกเฉิน / OPD", "ตรวจ / รังสี / กายภาพ", "ศูนย์หัวใจเพื่อแผ่นดิน", "อาคารบริการและสนับสนุน",
+];
 
-  const dp = new Array<number>(n + 1);
-  for (let j = 0; j <= n; j++) dp[j] = j;
-
-  for (let i = 1; i <= m; i++) {
-    let prev = dp[0];
-    dp[0] = i;
-    for (let j = 1; j <= n; j++) {
-      const temp = dp[j];
-      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      dp[j] = Math.min(dp[j] + 1, dp[j - 1] + 1, prev + cost);
-      prev = temp;
-    }
-  }
-  return dp[n];
+function buildingKeywords(b: MapNode, excluded: Set<string>) {
+  const embedded = new Set([b.name, b.badge_label ?? "", ...(b.departments ?? []).map(d => d.name)]
+    .flatMap(value => value.split(/[,|\n;•]+/)).map(normalizeSearchText));
+  return [b.keywords, b.keywords_en ?? "", ...getBuildingSearchAliases(b)]
+    .flatMap(value => (value || "").split(/[,|\n;•]+/))
+    .map(normalizeSearchText)
+    .filter(value => value && !excluded.has(value) && !embedded.has(value));
 }
 
-function scoreTermMatch(rawQuery: string, normQuery: string, candidate: string): number {
-  if (!candidate) return 0;
-  const rawCand = candidate.toLowerCase().trim();
-  const normCand = normalizeSearchText(candidate);
-  if (!normCand) return 0;
+function matchDestination(
+  building: MapNode, department: Department | undefined, query: string,
+  buildingNames: string[], keywords: string[]
+): RankedBuildingMatch | undefined {
+  const names = department
+    ? [department.name, getDepartmentName(department, "en")].map(normalizeSearchText)
+    : buildingNames;
+  const match = { building, matchedDepartment: department };
+  if (names.includes(query)) return { ...match, score: department ? 80 : 100 };
+  if (names.some(n => n.startsWith(query))) return { ...match, score: department ? 70 : 90 };
 
-  // Exact or prefix match
-  if (rawCand === rawQuery || normCand === normQuery) return 100;
-  if (rawCand.startsWith(rawQuery) || normCand.startsWith(normQuery)) return 92;
-
-  // Direct substring match
-  if (rawCand.includes(rawQuery)) return 86;
-  if (normCand.includes(normQuery)) return 80;
-
-  // Multi-word AND match (e.g. "ชั้น 6 ตา" or "ชำระเงิน หัวใจ")
-  const queryTokens = normQuery.split(" ").filter((t) => t.length > 0);
-  if (queryTokens.length > 1) {
-    const matchedTokens = queryTokens.filter((t) => normCand.includes(t));
-    if (matchedTokens.length === queryTokens.length) return 78;
-    if (matchedTokens.length > 0) {
-      return Math.round(45 + (matchedTokens.length / queryTokens.length) * 25);
+  const descriptions = (department ? [department.description] : [building.description, building.indoor_guide])
+    .flatMap(value => value?.split(/\n+/) ?? []).map(line => line.trim()).filter(Boolean);
+  let score = 60;
+  let snippet: string | undefined;
+  let ownMatch = false;
+  for (const term of query.split(" ")) {
+    if (names.some(name => contains(name, term))) {
+      ownMatch = true;
+      continue;
     }
+    // Parent names can narrow a department search, never create a match by themselves.
+    if (department && buildingNames.some(name => contains(name, term))) continue;
+    const line = descriptions.find(value => contains(normalizeSearchText(value), term));
+    if (line) {
+      ownMatch = true;
+      score = Math.min(score, 40);
+      snippet ??= excerpt(line, term);
+      continue;
+    }
+    if (!department && keywords.some(k => contains(k, term))) {
+      ownMatch = true;
+      score = 20;
+      continue;
+    }
+    return;
   }
-
-  // Fuzzy similarity on tokens & full string (handles slight typos)
-  if (normQuery.length >= 2) {
-    const candTokens = normCand.split(" ").filter((t) => t.length >= 2);
-    let bestFuzzy = diceSimilarity(normQuery, normCand);
-
-    for (const token of candTokens) {
-      const sim = diceSimilarity(normQuery, token);
-      if (sim > bestFuzzy) bestFuzzy = sim;
-
-      if (normQuery.length >= 3 && token.length >= 3) {
-        const dist = levenshtein(normQuery, token);
-        const maxAllowed = normQuery.length >= 5 ? 2 : 1;
-        if (dist <= maxAllowed) {
-          const levScore = 1 - dist / Math.max(normQuery.length, token.length);
-          if (levScore > bestFuzzy) bestFuzzy = levScore;
-        }
-      }
-    }
-
-    if (bestFuzzy >= 0.42) {
-      return Math.round(bestFuzzy * 65);
-    }
-  }
-
-  return 0;
+  if (ownMatch) return { ...match, score, snippet };
 }
 
-/**
- * Scores English/Thai aliases. Very short queries ("ER", "OR", "OPD") only match whole
- * words or word prefixes so "er" doesn't hit every "Center" / "Heart".
- */
-function scoreAliasMatch(rawQuery: string, normQuery: string, alias: string): number {
-  if (normQuery.length > 3) return scoreTermMatch(rawQuery, normQuery, alias);
-  const normAlias = normalizeSearchText(alias);
-  if (!normAlias) return 0;
-  if (normAlias === normQuery) return 100;
-  const tokens = normAlias.split(" ").filter(Boolean);
-  if (tokens.some((t) => t === normQuery)) return 94;
-  if (tokens.some((t) => t.startsWith(normQuery))) return 84;
-  return 0;
-}
-
-/**
- * Ranks all hospital buildings against the current search query using exact, partial,
- * tone-insensitive Thai, floor-line, and fuzzy near-match scoring.
- */
-export function rankBuildingsByQuery(
-  buildings: MapNode[],
-  query: string
-): RankedBuildingMatch[] {
-  const rawQuery = query.toLowerCase().trim();
-  const normQuery = normalizeSearchText(query);
-
-  if (!normQuery) {
-    return buildings.map((building) => ({ building, score: 100 }));
+function rankDestinations(buildings: MapNode[], query: string, categories: Category[] = []) {
+  const q = normalizeSearchText(query);
+  if (!q) return [];
+  const excluded = new Set([...legacyLabels, ...categories.flatMap(c => [c.name, c.name_en ?? ""])]
+    .map(normalizeSearchText));
+  const results = new Map<string, RankedBuildingMatch>();
+  function add(key: string, item?: RankedBuildingMatch) {
+    if (item && item.score > (results.get(key)?.score ?? 0)) results.set(key, item);
   }
-
-  const ranked: RankedBuildingMatch[] = [];
-
-  for (const building of buildings) {
-    let bestScore = scoreTermMatch(rawQuery, normQuery, building.name);
-    let matchedHint: string | undefined;
-    let matchedRoom: string | undefined;
-    let matchedFloor: string | undefined;
-    let matchedDepartment: Department | undefined;
-
-    // Bilingual aliases (English building name, ER / OPD / Lab / Romyen ...) so users can
-    // search in Thai or English regardless of the active UI language
-    const aliases = getBuildingSearchAliases(building);
-    for (const alias of aliases) {
-      const s = scoreAliasMatch(rawQuery, normQuery, alias);
-      if (s > bestScore) {
-        bestScore = s;
-      }
-    }
-
-    // Check structured departments attached from /api/buildings
-    const depts = building.departments || [];
-    for (const dept of depts) {
-      const deptLabel = dept.floor ? `${dept.name} (${dept.floor})` : dept.name;
-      const deptNameScore = scoreTermMatch(rawQuery, normQuery, dept.name);
-      if (deptNameScore > bestScore) {
-        bestScore = deptNameScore;
-        matchedHint = deptLabel;
-        matchedRoom = dept.name;
-        matchedFloor = dept.floor || undefined;
-        matchedDepartment = dept;
-      } else if (!matchedRoom && deptNameScore >= 52) {
-        matchedHint = deptLabel;
-        matchedRoom = dept.name;
-        matchedFloor = dept.floor || undefined;
-        matchedDepartment = dept;
-      }
-
-      const deptKeywords = (dept.keywords || "")
-        .split(/[,|\n;•]+/)
-        .map((k) => k.trim())
-        .filter(Boolean);
-      for (const dkw of deptKeywords) {
-        const s = scoreTermMatch(rawQuery, normQuery, dkw);
-        if (s > bestScore) {
-          bestScore = s;
-          matchedHint = deptLabel;
-          matchedRoom = dept.name;
-          matchedFloor = dept.floor || undefined;
-          matchedDepartment = dept;
-        } else if (!matchedRoom && s >= 55) {
-          matchedHint = deptLabel;
-          matchedRoom = dept.name;
-          matchedFloor = dept.floor || undefined;
-          matchedDepartment = dept;
-        }
-      }
-
-      const deptCombined = scoreTermMatch(
-        rawQuery,
-        normQuery,
-        `${dept.name} ${dept.floor} ${dept.keywords}`
-      );
-      if (deptCombined > bestScore) {
-        bestScore = deptCombined;
-        matchedHint = deptLabel;
-        matchedRoom = dept.name;
-        matchedFloor = dept.floor || undefined;
-        matchedDepartment = dept;
-      }
-    }
-
-    // Check keywords / departments
-    const keywords = (building.keywords || "")
-      .split(/[,|\n;•]+/)
-      .map((k) => k.trim())
-      .filter(Boolean);
-
-    for (const kw of keywords) {
-      const s = scoreTermMatch(rawQuery, normQuery, kw);
-      if (s > bestScore) {
-        bestScore = s;
-        matchedHint = kw;
-      } else if (!matchedHint && s >= 60) {
-        matchedHint = kw;
-      }
-    }
-
-    // Check indoor_guide lines (e.g., "ชั้น 6: หอผู้ป่วยตา (Eye Ward)")
-    const guideLines = (building.indoor_guide || "")
-      .split(/\n+/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-
-    for (const line of guideLines) {
-      const s = scoreTermMatch(rawQuery, normQuery, line);
-      if (s > bestScore) {
-        bestScore = s;
-        matchedHint = line;
-      } else if (!matchedHint && s >= 65) {
-        matchedHint = line;
-      }
-    }
-
-    // Also test combined text for multi-word queries spanning building name + department
-    const deptCombinedText = depts
-      .map((d) => `${d.name} ${d.floor} ${d.keywords}`)
-      .join(" ");
-    const combinedScore = scoreTermMatch(
-      rawQuery,
-      normQuery,
-      `${building.name} ${building.keywords} ${building.indoor_guide} ${deptCombinedText}${normQuery.length > 3 ? ` ${aliases.join(" ")}` : ""}`
-    );
-    if (combinedScore > bestScore) {
-      bestScore = combinedScore;
-    }
-
-    if (bestScore >= 28) {
-      ranked.push({
-        building,
-        score: bestScore,
-        matchedHint,
-        matchedRoom,
-        matchedFloor,
-        matchedDepartment,
-      });
+  for (const b of buildings) {
+    const aliases = officialAliases.find(entry => entry.name.test(b.name))?.aliases ?? [];
+    const names = [b.name, getBuildingName(b, "en"), ...aliases].map(normalizeSearchText);
+    add(String(b.id), matchDestination(b, undefined, q, names, buildingKeywords(b, excluded)));
+    for (const d of b.departments ?? []) {
+      add(`${b.id}:${d.id}`, matchDestination(b, d, q, names, []));
     }
   }
-
-  ranked.sort((a, b) => {
-    if (b.score !== a.score) return b.score - a.score;
-    return a.building.name.localeCompare(b.building.name, "th");
-  });
-
-  return ranked;
+  return [...results.values()].sort((a, b) => b.score - a.score ||
+    prefixOrder(a.building, q) - prefixOrder(b.building, q) || a.building.name.localeCompare(b.building.name, "th"));
 }
 
-/**
- * Generates concise autocomplete suggestions (building names, matching departments, and floor lines)
- * for instant display in the dropdown while typing.
- */
+export function findMatchingDepartments(building: MapNode, query: string): Department[] {
+  return rankDestinations([building], query).flatMap(m => m.matchedDepartment ?? []);
+}
+
+export function rankBuildingsByQuery(buildings: MapNode[], query: string, categories?: Category[]): RankedBuildingMatch[] {
+  if (!normalizeSearchText(query)) return buildings.map(building => ({ building, score: 100 }));
+  const best = new Map<number, RankedBuildingMatch>();
+  for (const item of rankDestinations(buildings, query, categories)) {
+    if (!best.has(item.building.id)) best.set(item.building.id, item);
+  }
+  return [...best.values()];
+}
+
 export function buildSearchSuggestions(
-  buildings: MapNode[],
-  query: string,
-  limit = 6,
-  lang: "th" | "en" = "th"
+  buildings: MapNode[], query: string, limit = 6, lang: TranslationLang = "th", categories: Category[] = []
 ): SearchSuggestion[] {
-  const rawQuery = query.toLowerCase().trim();
-  const normQuery = normalizeSearchText(query);
-  if (!normQuery) return [];
-
-  const isEn = lang === "en";
-  const suggestions: SearchSuggestion[] = [];
-  const seenBuildingIds = new Set<number>();
-
-  const ranked = rankBuildingsByQuery(buildings, query);
-
-  for (const item of ranked) {
-    const b = item.building;
-    if (seenBuildingIds.has(b.id)) continue;
-    seenBuildingIds.add(b.id);
-
-    const displayName = getBuildingName(b, lang);
-    const nameScore = Math.max(
-      scoreTermMatch(rawQuery, normQuery, b.name),
-      scoreTermMatch(rawQuery, normQuery, getBuildingName(b, "en"))
-    );
-    const hint = item.matchedHint ? translateText(item.matchedHint, lang) : undefined;
-    const room = item.matchedRoom ? translateText(item.matchedRoom, lang) : undefined;
-    const kwList = isEn
-      ? translateKeywordList(b.keywords, lang)
-      : b.keywords || "";
-    let matchType: SearchSuggestion["matchType"] = "fuzzy";
-    let primaryText = displayName;
-    let secondaryText = hint || kwList.split(",")[0]?.trim() || "";
-
-    if (room && nameScore < 85) {
-      matchType = "floor";
-      primaryText = room;
-      secondaryText = displayName;
-    } else if (nameScore >= 70) {
-      matchType = "building";
-      primaryText = displayName;
-      secondaryText = hint
-        ? `${isEn ? "Matches" : "ตรงกับ"}: ${hint}`
-        : kwList.split(",").slice(0, 3).map((s) => s.trim()).join(", ");
-    } else if (hint) {
-      matchType =
-        item.matchedHint?.includes("ชั้น") || /floor/i.test(hint) ? "floor" : "keyword";
-      primaryText = hint;
-      secondaryText = displayName;
-    } else {
-      matchType = "fuzzy";
-      primaryText = displayName;
-      secondaryText = isEn ? "Similar match found" : "คำใกล้เคียงที่พบในระบบ";
-    }
-
-    suggestions.push({
-      id: `sug-${b.id}`,
-      building: b,
-      primaryText,
-      secondaryText,
-      matchedRoom: item.matchedRoom,
-      matchedFloor: item.matchedFloor,
-      matchedDepartment: item.matchedDepartment,
-      matchType,
-      score: item.score,
-    });
-
-    if (suggestions.length >= limit) break;
-  }
-
-  return suggestions;
+  return rankDestinations(buildings, query, categories).slice(0, limit).map(item => {
+    const { building: b, matchedDepartment: d, snippet } = item;
+    const name = getBuildingName(b, lang);
+    const floor = d?.floor?.trim().replace(/^(ชั้น|floors?)\s*/i, "");
+    const location = floor && !/ไม่มีชั้น|ไม่ระบุ|^-$/.test(floor) ? translateFloor("ชั้น " + floor, lang) : "";
+    const category = categories.find(c => c.id === b.category_id);
+    const summary = (b.description || b.indoor_guide || "").trim().split("\n")[0];
+    const details = [
+      category ? getCategoryName(category, lang) : translateText(b.badge_label, lang),
+      b.floor_range && translateFloor("ชั้น " + b.floor_range, lang),
+    ];
+    return {
+      ...item,
+      id: d ? `dept-${b.id}-${d.id}` : `building-${b.id}`,
+      matchType: d ? "department" : "building",
+      primaryText: d ? getDepartmentName(d, lang) : name,
+      secondaryText: d ? [name, location, snippet].filter(Boolean).join(" · ")
+        : snippet || translateText(summary, lang) || details.filter(Boolean).join(" · "),
+    };
+  });
 }
 
 export const QUICK_SEARCH_TERMS = [

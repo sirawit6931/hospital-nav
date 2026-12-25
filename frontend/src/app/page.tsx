@@ -82,6 +82,8 @@ import {
   getNavigationSpeechSpeedProfile,
   type SpeechVerbosity,
 } from "@/lib/speechText";
+import { buildUnifiedCategoryIndex } from "@/utils/adminHelpers";
+import { getQuickMenuIcon } from "@/lib/quickMenuIcons";
 import {
   doesDepartmentBelongToBuilding,
   findMatchingDepartment,
@@ -110,10 +112,12 @@ import BuildingDetailView from "@/components/BuildingDetailView";
 import RoutePanel from "@/components/RoutePanel";
 import ServiceDirectory from "@/components/ServiceDirectory";
 import ArrivalModal from "@/components/ArrivalModal";
+import BuildingCategoryRail from "@/components/BuildingCategoryRail";
 import FloatingSearchOverlay, {
   type QuickPoiChip,
 } from "@/components/FloatingSearchOverlay";
 import HospitalMenuDrawer from "@/components/HospitalMenuDrawer";
+import FeedbackModal from "@/components/FeedbackModal";
 import MobileBottomSheet, {
   type SheetDetent,
 } from "@/components/MobileBottomSheet";
@@ -681,6 +685,7 @@ function HomePageContent() {
   // Mobile 3-detent iOS-style Bottom Sheet state ("peek" | "half" | "full")
   const [sheetDetent, setSheetDetent] = useState<SheetDetent>("peek");
   const [menuDrawerOpen, setMenuDrawerOpen] = useState(false);
+  const [feedbackModalOpen, setFeedbackModalOpen] = useState(false);
   const [announcementsReopenSignal, setAnnouncementsReopenSignal] = useState(0);
   const [activeAnnouncementModalId, setActiveAnnouncementModalId] = useState<
     number | null
@@ -4473,7 +4478,7 @@ function HomePageContent() {
     }
 
     if (liveQuery) {
-      const ranked = rankBuildingsByQuery(sourceList, liveQuery).map(
+      const ranked = rankBuildingsByQuery(sourceList, liveQuery, categories).map(
         (m) => m.building
       );
       if (activeFilter === "all") return ranked;
@@ -4630,45 +4635,117 @@ function HomePageContent() {
       </div>
     ) : null;
 
+  // Unified public categories (active quickMenus intersected with actually loaded buildings)
+  const publicSourceBuildings = useMemo(
+    () => (allBuildings.length > 0 ? allBuildings : buildings),
+    [allBuildings, buildings]
+  );
+
+  const publicCategoryIndex = useMemo(() => {
+    const activePublicMenus = quickMenus.filter((qm) => qm.is_active !== false);
+    return buildUnifiedCategoryIndex(activePublicMenus, publicSourceBuildings);
+  }, [quickMenus, publicSourceBuildings]);
+
   // Category Filter Tabs (pinned in Fixed Sub-Header so scrolling building cards never eats tabs)
   const buildingCategoryTabs = (
-    <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-      {filterChips.map((chip) => {
-        const isActive = !activeQuickMenu && activeFilter === chip.id;
-        const totalCount =
-          allBuildings.length > 0 ? allBuildings.length : buildings.length;
-        const countSuffix =
-          chip.id === "all" && totalCount > 0 ? ` (${totalCount})` : "";
-        return (
+    <BuildingCategoryRail>
+      {quickMenusLoaded && publicCategoryIndex.sortedCategories.length > 0 ? (
+        <>
           <button
-            key={chip.id}
             type="button"
             onClick={() => {
               setActiveQuickMenu(null);
-              setActiveChipId(null);
-              setActiveFilter(chip.id);
+              setActiveChipId("all");
+              setActiveFilter("all");
             }}
-            className={`h-8 px-3 rounded-full text-xs font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer ${isActive
-              ? "bg-[#0F766E] border-[#0F766E] text-white"
-              : "bg-slate-50 border-slate-200/90 text-slate-700 hover:border-teal-300 hover:text-[#0F766E]"
-              }`}
+            className={`h-9 px-3 rounded-full text-sm leading-relaxed font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer tabular-nums ${
+              !activeQuickMenu && activeFilter === "all"
+                ? "bg-[#1D3B38] text-[#F7F8F5] border-[#1D3B38] shadow-2xs"
+                : "bg-[#F7F8F5] text-[#2A3834] border-[#A9B7B0] hover:bg-[#E7ECE8]"
+            }`}
           >
-            {chip.colorHex && (
-              <span
-                className="w-2 h-2 rounded-full shrink-0 border border-black/15"
-                style={{
-                  backgroundColor: isActive ? "#FFFFFF" : chip.colorHex,
-                }}
-              />
-            )}
             <span>
-              {chip.label}
-              {countSuffix}
+              {t("ทั้งหมด", "All")}
+              {publicSourceBuildings.length > 0
+                ? ` (${publicSourceBuildings.length})`
+                : ""}
             </span>
           </button>
-        );
-      })}
-    </div>
+          {publicCategoryIndex.sortedCategories.map((qm) => {
+            const isActive = activeQuickMenu?.id === qm.id;
+            const validCount =
+              publicCategoryIndex.validBuildingIdsByCategoryId.get(qm.id)
+                ?.length ?? 0;
+            const QmIcon = getQuickMenuIcon(qm.icon);
+            const label =
+              lang === "en"
+                ? qm.label_en?.trim() || translateText(qm.label, "en")
+                : translateText(qm.label, "th") || qm.label;
+            return (
+              <button
+                key={qm.id}
+                type="button"
+                onClick={() => {
+                  setActiveQuickMenu(qm);
+                  setActiveChipId(`qm-${qm.id}`);
+                  setActiveFilter("all");
+                }}
+                className={`h-9 px-3 rounded-full text-sm leading-relaxed font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer tabular-nums ${
+                  isActive
+                    ? "bg-[#1D3B38] text-[#F7F8F5] border-[#1D3B38] shadow-2xs"
+                    : "bg-[#F7F8F5] text-[#2A3834] border-[#A9B7B0] hover:bg-[#E7ECE8]"
+                }`}
+              >
+                <QmIcon
+                  className="w-3.5 h-3.5 shrink-0"
+                  style={{
+                    color: isActive ? "#F7F8F5" : qm.icon_color || "#0F766E",
+                  }}
+                />
+                <span>
+                  {label} ({validCount})
+                </span>
+              </button>
+            );
+          })}
+        </>
+      ) : (
+        filterChips.map((chip) => {
+          const isActive = !activeQuickMenu && activeFilter === chip.id;
+          const totalCount = publicSourceBuildings.length;
+          const countSuffix =
+            chip.id === "all" && totalCount > 0 ? ` (${totalCount})` : "";
+          return (
+            <button
+              key={chip.id}
+              type="button"
+              onClick={() => {
+                setActiveQuickMenu(null);
+                setActiveChipId(null);
+                setActiveFilter(chip.id);
+              }}
+              className={`h-9 px-3 rounded-full text-sm leading-relaxed font-semibold whitespace-nowrap border transition-colors inline-flex items-center gap-1.5 shrink-0 cursor-pointer ${isActive
+                ? "bg-[#1D3B38] text-[#F7F8F5] border-[#1D3B38] shadow-2xs"
+                : "bg-[#F7F8F5] text-[#2A3834] border-[#A9B7B0] hover:bg-[#E7ECE8]"
+                }`}
+            >
+              {chip.colorHex && (
+                <span
+                  className="w-2 h-2 rounded-full shrink-0 border border-black/15"
+                  style={{
+                    backgroundColor: isActive ? "#F7F8F5" : chip.colorHex,
+                  }}
+                />
+              )}
+              <span>
+                {chip.label}
+                {countSuffix}
+              </span>
+            </button>
+          );
+        })
+      )}
+    </BuildingCategoryRail>
   );
 
   // Building List Content (cards only — tabs are pinned in Fixed Sub-Header above)
@@ -4678,7 +4755,7 @@ function HomePageContent() {
 
       {/* Building Cards List */}
       {isLoadingBuildings ? (
-        <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-8 flex flex-col items-center justify-center gap-2 text-slate-500">
+        <div className="rounded-2xl bg-slate-50 border-[1.5px] border-[#B9C5BE] p-8 flex flex-col items-center justify-center gap-2 text-[#52635D]">
           <Loader2 className="w-6 h-6 animate-spin text-[#0F766E]" />
           <span className="text-sm">
             {t("กำลังโหลดข้อมูลอาคาร...", "Loading buildings...")}
@@ -4694,21 +4771,21 @@ function HomePageContent() {
             <button
               type="button"
               onClick={() => fetchBuildings(appliedQuery)}
-              className="min-h-[38px] px-3.5 rounded-xl bg-white border border-rose-200 text-xs font-bold text-[#BE123C] cursor-pointer"
+              className="min-h-[38px] px-3.5 rounded-xl bg-[#F7F8F5] border border-rose-200 text-[13px] font-bold text-[#BE123C] cursor-pointer"
             >
               {t("ลองใหม่", "Retry")}
             </button>
           </div>
         </div>
       ) : filteredBuildings.length === 0 ? (
-        <div className="rounded-2xl bg-slate-50 border border-slate-200/80 p-7 text-center space-y-2">
-          <p className="font-heading text-sm font-bold text-slate-800">
+        <div className="rounded-2xl bg-slate-50 border-[1.5px] border-[#B9C5BE] p-7 text-center space-y-2">
+          <p className="font-heading text-sm font-bold text-[#1A2421]">
             {t(
               "ไม่พบอาคารหรือแผนกที่ค้นหา",
               "No matching buildings or departments found"
             )}
           </p>
-          <p className="text-xs text-slate-500">
+          <p className="text-[13px] text-[#52635D]">
             {t(
               "ลองล้างคำค้นหาหรือเลือกดูอาคารทั้งหมด",
               "Try clearing your search or view all buildings"
@@ -4721,7 +4798,7 @@ function HomePageContent() {
                 setActiveFilter("all");
                 handleClearSearch();
               }}
-              className="mt-2 h-9 px-4 rounded-full bg-teal-50 text-[#0F766E] text-xs font-bold cursor-pointer"
+              className="mt-2 h-9 px-4 rounded-full bg-teal-50 text-[#0F766E] text-[13px] font-bold cursor-pointer"
             >
               {t("แสดงทั้งหมด", "Show All")}
             </button>
@@ -5012,10 +5089,10 @@ function HomePageContent() {
       sheetDetent === "peek" ? (
         <div className="flex items-center justify-between gap-2.5">
           <div className="min-w-0 flex-1">
-            <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+            <div className="font-heading text-lg font-bold text-[#1A2421] truncate">
               {getBuildingName(detailBuilding, lang)}
             </div>
-            <p className="text-[11.5px] text-slate-500 truncate">
+            <p className="text-[13px] text-[#52635D] truncate">
               {t("ลากขึ้นเพื่อดูรูปภาพและแผนก", "Swipe up for photos & departments")}
             </p>
           </div>
@@ -5028,9 +5105,9 @@ function HomePageContent() {
                   handleSelectRoute(detailBuilding);
                 }
               }}
-              className={`h-9 px-3.5 rounded-full text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap ${detailBuilding.is_active === false
-                  ? "bg-slate-200 text-slate-500 cursor-not-allowed"
-                  : "bg-[#0F766E] hover:bg-[#115E59] text-white shadow-sm cursor-pointer"
+              className={`h-9 px-3.5 rounded-full text-[13px] font-bold inline-flex items-center gap-1.5 whitespace-nowrap ${detailBuilding.is_active === false
+                  ? "bg-slate-200 text-[#52635D] cursor-not-allowed"
+                  : "bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] shadow-sm cursor-pointer"
                 }`}
             >
               <Navigation className="w-3.5 h-3.5" />
@@ -5044,7 +5121,7 @@ function HomePageContent() {
               type="button"
               onClick={handleClosePanel}
               aria-label={t("ปิดรายละเอียดอาคาร", "Close building details")}
-              className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+              className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-[#2D3B37] flex items-center justify-center cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -5054,13 +5131,13 @@ function HomePageContent() {
     ) : panelView === "route" && targetBuilding ? (
       <div className="flex items-center justify-between gap-2.5">
         <div className="min-w-0 flex-1">
-          <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+          <div className="font-heading text-lg font-bold text-[#1A2421] truncate">
             {getBuildingName(
               routeData?.target_building || targetBuilding,
               lang
             )}
           </div>
-          <div className="text-xs font-medium text-slate-500 mt-0.5 tabular-nums truncate">
+          <div className="text-[13px] font-medium text-[#52635D] mt-0.5 tabular-nums truncate">
             {isLoadingRoute
               ? t("กำลังคำนวณเส้นทาง...", "Calculating route...")
               : routeData
@@ -5079,7 +5156,7 @@ function HomePageContent() {
             <button
               type="button"
               onClick={handleStartNavigation}
-              className="h-9 px-3.5 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer whitespace-nowrap"
+              className="h-9 px-3.5 rounded-full bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] text-[13px] font-bold inline-flex items-center gap-1.5 shadow-sm cursor-pointer whitespace-nowrap"
             >
               <Navigation className="w-3.5 h-3.5" />
               <span>{t("เริ่มนำทาง", "Start")}</span>
@@ -5089,7 +5166,7 @@ function HomePageContent() {
             type="button"
             onClick={handleClosePanel}
             aria-label={t("ปิดเส้นทาง", "Close route")}
-            className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center cursor-pointer"
+            className="w-9 h-9 rounded-full bg-slate-100 hover:bg-slate-200 text-[#2D3B37] flex items-center justify-center cursor-pointer"
           >
             <X className="w-4 h-4" />
           </button>
@@ -5098,10 +5175,10 @@ function HomePageContent() {
     ) : panelView === "buildings" || panelView === "services" ? (
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <h2 className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+          <h2 className="font-heading text-lg font-bold text-[#1A2421] truncate">
             {activePanelTitle}
           </h2>
-          <p className="text-[11.5px] text-slate-500 truncate">
+          <p className="text-[13px] text-[#52635D] truncate">
             {sheetDetent === "peek"
               ? t("ลากขึ้นเพื่อดูรายการ", "Swipe up to view list")
               : t("แตะที่รายการเพื่อดูเส้นทาง", "Tap an item for directions")}
@@ -5111,7 +5188,7 @@ function HomePageContent() {
           type="button"
           onClick={handleClosePanel}
           aria-label={t("ปิดแผง", "Close panel")}
-          className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+          className="w-8 h-8 rounded-full bg-slate-100 hover:bg-slate-200 text-[#2D3B37] flex items-center justify-center shrink-0 cursor-pointer"
         >
           <X className="w-4 h-4" />
         </button>
@@ -5119,10 +5196,10 @@ function HomePageContent() {
     ) : (
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
-          <div className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+          <div className="font-heading text-lg font-bold text-[#1A2421] truncate">
             {t("โรงพยาบาลสกลนคร", "Sakon Nakhon Hospital")}
           </div>
-          <p className="text-[11.5px] text-slate-500 truncate">
+          <p className="text-[13px] text-[#52635D] truncate">
             {t("แตะตึกบนแผนที่ หรือลากขึ้น", "Tap a building on the map or swipe up")}
           </p>
         </div>
@@ -5259,14 +5336,14 @@ function HomePageContent() {
 
           {/* Honest GPS Status Chip (shown when outside hospital, coarse desktop IP, or permission blocked) */}
           {gpsStatusNotice && (
-            <div className="pointer-events-auto inline-flex items-center gap-2 max-w-[360px] rounded-xl bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-slate-200/90 shadow-md px-3 py-2 text-xs text-slate-700">
+            <div className="pointer-events-auto inline-flex items-center gap-2 max-w-[360px] rounded-xl bg-[#F7F8F5]/95 md:bg-[#F7F8F5]/95 md:backdrop-blur-md border-[1.5px] border-[#B2BFB8] shadow-md px-3 py-2 text-[13px] text-[#2D3B37]">
               <LocateFixed className="w-3.5 h-3.5 text-amber-600 shrink-0" />
               <span className="leading-snug flex-1">{gpsStatusNotice.message}</span>
               <button
                 type="button"
                 onClick={() => setGpsStatusNotice(null)}
                 aria-label={t("ปิดการแจ้งเตือนตำแหน่ง", "Dismiss location notice")}
-                className="w-6 h-6 rounded-md hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+                className="w-6 h-6 rounded-md hover:bg-slate-100 text-[#52635D] hover:text-[#2D3B37] flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -5275,7 +5352,7 @@ function HomePageContent() {
 
           {/* Compact Floating Hospital Announcement / Reopen Pill (pointer-events-none wrapper so map beside pill stays draggable) */}
           {panelView === "none" && announcements.length > 0 && (
-            <div className="pointer-events-none w-full pr-[52px] sm:w-fit sm:pr-0 max-w-full">
+            <div className="pointer-events-none pt-1 w-full pr-[52px] sm:w-fit sm:pr-0 max-w-full">
               <AnnouncementBanner
                 announcements={announcements}
                 buildings={mapBuildings}
@@ -5297,10 +5374,10 @@ function HomePageContent() {
         panelView !== "none" &&
         isDesktopViewport === true && (
         <aside className="hidden md:flex fixed top-[72px] left-4 bottom-4 z-[500] w-[380px] flex-col pointer-events-none">
-          <div className="pointer-events-auto rounded-[20px] bg-white/98 border border-black/[0.08] shadow-[0_8px_32px_rgba(15,23,42,0.14)] flex flex-col max-h-full overflow-hidden">
+          <div className="pointer-events-auto rounded-[20px] bg-white/58 backdrop-blur-lg backdrop-saturate-150 border border-white/80 ring-1 ring-[#A8B9B0]/45 shadow-[0_12px_32px_rgba(15,23,42,0.14)] flex flex-col max-h-full overflow-hidden">
             {/* Clean Floating Card Header (omitted in "detail" view because BuildingDetailView has Google Maps edge-to-edge hero image with floating Back/Close buttons) */}
             {panelView !== "detail" && (
-              <div className="shrink-0 px-4 py-3 border-b border-slate-100 flex items-center justify-between gap-2">
+              <div className="shrink-0 px-4 py-3 border-b border-white/55 bg-white/40 flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 min-w-0">
                   {panelView === "route" && (
                     <button
@@ -5308,12 +5385,12 @@ function HomePageContent() {
                       onClick={() => setPanelView("buildings")}
                       title={t("กลับไปรายชื่ออาคาร", "Back to buildings list")}
                       aria-label={t("กลับไปรายชื่ออาคาร", "Back to buildings list")}
-                      className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+                      className="w-7 h-7 rounded-full hover:bg-white/70 text-[#2D3B37] flex items-center justify-center shrink-0 cursor-pointer"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
                   )}
-                  <h2 className="font-heading text-[15px] font-bold text-[#0F172A] truncate">
+                  <h2 className="font-heading text-lg font-bold text-[#1A2421] truncate">
                     {activePanelTitle}
                   </h2>
                 </div>
@@ -5322,7 +5399,7 @@ function HomePageContent() {
                   onClick={handleClosePanel}
                   aria-label={t("ปิดแผงข้อมูล", "Close panel")}
                   title={t("ปิด", "Close")}
-                  className="w-7 h-7 rounded-full hover:bg-slate-100 text-slate-500 hover:text-slate-800 flex items-center justify-center shrink-0 cursor-pointer"
+                  className="w-7 h-7 rounded-full hover:bg-white/70 text-[#52635D] hover:text-[#1A2421] flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <X className="w-4 h-4" />
                 </button>
@@ -5331,7 +5408,7 @@ function HomePageContent() {
 
             {/* Fixed Sub-Header for Category Filter Tabs on Desktop */}
             {panelView === "buildings" && (
-              <div className="shrink-0 px-3.5 py-2.5 border-b border-slate-100 bg-white">
+              <div className="shrink-0 px-3.5 py-2.5 border-b border-white/55 bg-white/30">
                 {buildingCategoryTabs}
               </div>
             )}
@@ -5408,6 +5485,15 @@ function HomePageContent() {
           setSheetDetent("peek");
           setOpenLegendTrigger((n) => n + 1);
         }}
+        onOpenFeedback={() => {
+          setFeedbackModalOpen(true);
+        }}
+      />
+
+      {/* Anonymous PDPA-Safe User Feedback & Issue Report Modal */}
+      <FeedbackModal
+        open={feedbackModalOpen}
+        onClose={() => setFeedbackModalOpen(false)}
       />
 
       {/* Full Announcement Reader Modal + Zoomable Lightbox */}

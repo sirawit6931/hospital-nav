@@ -278,7 +278,7 @@ export default function MobileBottomSheet({
         maxHeight: `calc(100dvh - ${topClearancePx}px)`,
         transform: `translate3d(0, ${Math.round(currentTranslateY)}px, 0)`,
       }}
-      className={`fixed inset-x-0 bottom-0 z-[500] md:hidden bg-white/98 rounded-t-[24px] border-t border-black/[0.08] shadow-[0_-8px_32px_rgba(15,23,42,0.16)] flex flex-col overflow-hidden will-change-transform ${
+      className={`fixed inset-x-0 bottom-0 z-[500] md:hidden bg-[#ECEFE9] rounded-t-[24px] border-t-[1.5px] border-[#B2BFB8] shadow-[0_-4px_18px_rgba(15,23,42,0.08)] flex flex-col overflow-hidden will-change-transform ${
         isDragging
           ? ""
           : "transition-transform duration-300 ease-[cubic-bezier(0.32,0.72,0,1)]"
@@ -291,7 +291,7 @@ export default function MobileBottomSheet({
         onPointerUp={handlePointerEnd}
         onPointerCancel={handlePointerEnd}
         style={{ touchAction: "none" }}
-        className={`shrink-0 pt-2.5 px-4 select-none cursor-grab active:cursor-grabbing bg-white ${
+        className={`shrink-0 pt-2.5 px-4 select-none cursor-grab active:cursor-grabbing bg-[#F7F8F5] ${
           headerContent ? "pb-2" : "pb-2"
         }`}
       >
@@ -312,7 +312,7 @@ export default function MobileBottomSheet({
 
       {/* Zone 2: Fixed Sub-Header (e.g. Category Filter Tabs — never scrolls away) */}
       {stickySubHeader && detent !== "peek" && (
-        <div className="shrink-0 px-4 pt-1 pb-2.5 border-b border-slate-100 bg-white">
+        <div className="shrink-0 px-4 pt-1 pb-2.5 border-b border-[#C3CEC8] bg-[#F7F8F5]">
           {stickySubHeader}
         </div>
       )}

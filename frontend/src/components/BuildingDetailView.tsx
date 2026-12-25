@@ -76,7 +76,6 @@ export default function BuildingDetailView({
     () => classifyBuilding(building, categories),
     [building, categories]
   );
-  const subtitleText = badge.subtitle ? translateText(badge.subtitle, lang) : "";
 
   // Reset gallery index whenever user switches to another building
   useEffect(() => {
@@ -197,10 +196,10 @@ export default function BuildingDetailView({
 
   return (
     <>
-      <div className="flex flex-col">
+      <div className="flex flex-col bg-[#ECEFE9]">
         {/* ================= 1. TOP HERO IMAGE AREA (Edge-to-Edge Google Maps Style) ================= */}
         <div
-          className="relative w-full h-[212px] bg-slate-100 shrink-0 select-none overflow-hidden"
+          className="relative w-full h-[212px] bg-[#ECEFE9] shrink-0 select-none overflow-hidden"
           onTouchStart={handleTouchStart}
           onTouchEnd={handleTouchEnd}
         >
@@ -215,7 +214,7 @@ export default function BuildingDetailView({
                 className={`pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full bg-transparent border-0 shadow-none hover:scale-105 transition cursor-pointer ${
                   images.length > 0
                     ? "text-white hover:bg-black/20"
-                    : "text-slate-700 hover:bg-slate-200/70"
+                    : "text-[#2D3B37] hover:bg-slate-200/70"
                 }`}
               >
                 <ChevronLeft
@@ -239,7 +238,7 @@ export default function BuildingDetailView({
               className={`pointer-events-auto w-9 h-9 flex items-center justify-center rounded-full bg-transparent border-0 shadow-none hover:scale-105 transition cursor-pointer ${
                 images.length > 0
                   ? "text-white hover:bg-black/20"
-                  : "text-slate-700 hover:bg-slate-200/70"
+                  : "text-[#2D3B37] hover:bg-slate-200/70"
               }`}
             >
               <X
@@ -316,7 +315,7 @@ export default function BuildingDetailView({
                   `ดูรูปทั้งหมด (${images.length})`,
                   `See all photos (${images.length})`
                 )}
-                className="absolute bottom-2.5 left-3 z-20 px-2.5 py-1 rounded-full bg-slate-900/75 hover:bg-slate-900/90 backdrop-blur-xs text-white text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+                className="absolute bottom-2.5 left-3 z-20 px-2.5 py-1 rounded-full bg-slate-900/75 hover:bg-slate-900/90 backdrop-blur-xs text-white text-[13px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors"
               >
                 <ImageIcon className="w-3.5 h-3.5 shrink-0" />
                 <span>
@@ -330,7 +329,7 @@ export default function BuildingDetailView({
               {/* Bottom-Right Image Counter & Expand Pill */}
               <div className="absolute bottom-2.5 right-3 z-20 flex items-center gap-1.5">
                 {images.length > 1 && (
-                  <span className="px-2.5 py-1 rounded-full bg-slate-900/75 backdrop-blur-xs text-white text-[11px] font-semibold tabular-nums">
+                  <span className="px-2.5 py-1 rounded-full bg-slate-900/75 backdrop-blur-xs text-white text-[13px] font-semibold tabular-nums">
                     {safeIdx + 1} / {images.length}
                   </span>
                 )}
@@ -348,14 +347,14 @@ export default function BuildingDetailView({
           ) : (
             /* Empty Image Placeholder (NEVER hidden) */
             <div className="w-full h-full bg-gradient-to-br from-slate-100 via-slate-50 to-slate-100/90 p-3 flex items-center justify-center">
-              <div className="w-full h-full rounded-2xl border border-dashed border-slate-300/90 bg-white/60 flex flex-col items-center justify-center text-center px-5 gap-1.5">
-                <div className="w-11 h-11 rounded-full bg-slate-100 border border-slate-200/80 text-slate-400 flex items-center justify-center">
+              <div className="w-full h-full rounded-2xl bg-[#EFF2EE] border border-[#C1CCC6] flex flex-col items-center justify-center text-center px-5 gap-1.5">
+                <div className="w-11 h-11 rounded-full bg-slate-100 border border-[#D4DBD6] text-[#52635D] flex items-center justify-center">
                   <ImageIcon className="w-5 h-5" />
                 </div>
-                <p className="text-[13px] font-semibold text-slate-600">
+                <p className="text-[13px] font-semibold text-[#2D3B37]">
                   {t("ยังไม่มีรูปภาพอาคาร", "No building photos yet")}
                 </p>
-                <p className="text-[11px] text-slate-400 leading-snug max-w-[240px]">
+                <p className="text-[13px] text-[#52635D] leading-snug max-w-[240px]">
                   {t(
                     "รองรับรูปภาพหน้าตึกและมุมต่างๆ (เพิ่มได้จากระบบหลังบ้าน)",
                     "Supports exterior and multiple angles (can be added in Admin)"
@@ -368,7 +367,7 @@ export default function BuildingDetailView({
 
         {/* Thumbnail Strip (when building has > 1 photo) */}
         {images.length > 1 && (
-          <div className="px-4 pt-2.5 pb-1 flex items-center gap-2 overflow-x-auto no-scrollbar bg-white border-b border-slate-100">
+          <div className="px-4 pt-2.5 pb-1 flex items-center gap-2 overflow-x-auto no-scrollbar bg-[#F7F8F5]">
             {images.map((url, idx) => (
               <button
                 key={`${building.id}-hero-thumb-${idx}`}
@@ -378,10 +377,10 @@ export default function BuildingDetailView({
                   setLightboxOpen(true);
                 }}
                 aria-label={t(`ดูรูปที่ ${idx + 1}`, `View photo ${idx + 1}`)}
-                className={`relative w-16 h-12 rounded-xl overflow-hidden shrink-0 border-2 transition-all cursor-pointer ${
+                className={`relative w-16 h-12 rounded-xl overflow-hidden shrink-0 border-[1.5px] transition-all cursor-pointer ${
                   idx === safeIdx
-                    ? "border-[#0F766E] ring-2 ring-teal-600/20"
-                    : "border-transparent opacity-70 hover:opacity-100"
+                    ? "border-[#0D665F] ring-2 ring-[#0D665F]"
+                    : "border-[#A9B7B0] hover:border-[#8A9C93]"
                 }`}
               >
                 {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -396,16 +395,16 @@ export default function BuildingDetailView({
         )}
 
         {/* ================= 2. GOOGLE MAPS CONTENT HIERARCHY ================= */}
-        <div className="p-4 space-y-4">
+        <div className="p-4 space-y-4 border-t border-[#C3CEC8]">
           {/* Building Name + Category / Floor / Status Badges */}
           <div className="space-y-2">
-            <h2 className="font-heading text-[18px] font-bold text-[#0F172A] leading-snug">
+            <h2 className="font-heading text-lg sm:text-xl font-bold text-[#1A2421] leading-snug">
               {buildingName}
             </h2>
 
             <div className="flex items-center flex-wrap gap-1.5">
               <span
-                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-bold border"
+                className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[13px] font-bold border"
                 style={{
                   color: badge.badgeStyle.text,
                   backgroundColor: badge.badgeStyle.bg,
@@ -420,14 +419,14 @@ export default function BuildingDetailView({
               </span>
 
               {floorRangeLabel && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold bg-slate-100 text-slate-700 border border-slate-200/80 whitespace-nowrap">
-                  <Building2 className="w-3 h-3 text-slate-500 shrink-0" />
+                <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[13px] font-semibold bg-[#EFF2EE] text-[#2D3B37] border border-[#C1CCC6] whitespace-nowrap">
+                  <Building2 className="w-3 h-3 text-[#52635D] shrink-0" />
                   <span>{floorRangeLabel}</span>
                 </span>
               )}
 
               {isBuildingClosed ? (
-                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-bold border bg-amber-50 text-amber-900 border-amber-300 max-w-full">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[13px] font-bold border bg-amber-50 text-amber-900 border-amber-300 max-w-full">
                   <span className="w-1.5 h-1.5 rounded-full bg-amber-600 shrink-0" />
                   <span className="truncate">
                     {t("ปิดใช้งานชั่วคราว", "Temporarily Closed")}
@@ -437,7 +436,7 @@ export default function BuildingDetailView({
                 <span
                   title={statusBadge.label}
                   style={statusBadge.badgeStyle}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11.5px] font-semibold border max-w-full"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[13px] font-semibold border max-w-full"
                 >
                   <span
                     style={statusBadge.dotStyle}
@@ -447,16 +446,10 @@ export default function BuildingDetailView({
                 </span>
               )}
             </div>
-
-            {subtitleText && (
-              <p className="text-xs text-slate-500 leading-relaxed">
-                {subtitleText}
-              </p>
-            )}
           </div>
 
           {/* Primary Actions Row (Directions CTA + Share Link) */}
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 pb-4 border-b border-[#C3CEC8]">
             <button
               type="button"
               disabled={isBuildingClosed}
@@ -465,8 +458,8 @@ export default function BuildingDetailView({
               }}
               className={`flex-1 h-11 px-4 rounded-full text-sm font-bold inline-flex items-center justify-center gap-2 transition-colors whitespace-nowrap min-w-0 ${
                 isBuildingClosed
-                  ? "bg-slate-200 text-slate-500 cursor-not-allowed"
-                  : "bg-[#0F766E] hover:bg-[#115E59] active:bg-[#134E4A] text-white shadow-[0_4px_14px_rgba(15,118,110,0.28)] cursor-pointer"
+                  ? "bg-slate-200 text-[#52635D] cursor-not-allowed"
+                  : "bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] shadow-sm cursor-pointer"
               }`}
             >
               <Navigation className="w-4 h-4 shrink-0" />
@@ -480,10 +473,10 @@ export default function BuildingDetailView({
             <button
               type="button"
               onClick={handleShareBuilding}
-              className={`h-11 px-4 rounded-full border text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              className={`h-11 px-4 rounded-full border-[1.5px] text-sm font-semibold inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
                 copiedShare
                   ? "bg-teal-50 border-teal-300 text-[#0F766E]"
-                  : "bg-slate-50 hover:bg-slate-100 border-slate-200 text-slate-700"
+                  : "bg-[#F1F4F0] hover:bg-[#E4EAE6] text-[#1F2E2A] border-[#A9B7B0] hover:border-[#8A9C93]"
               }`}
             >
               {copiedShare ? (
@@ -501,23 +494,23 @@ export default function BuildingDetailView({
           </div>
 
           {/* Distance & Entrance / Indoor Guide */}
-          <div className="rounded-2xl bg-slate-50/90 border border-slate-200/75 p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between gap-2 text-xs">
-              <div className="flex items-center gap-2 font-semibold text-slate-700 min-w-0">
+          <div className="rounded-2xl bg-[#F2F5F0] border-[1.5px] border-[#B9C5BE] p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm leading-relaxed not-last:pb-2.5 not-last:border-b not-last:border-[#C3CEC8]">
+              <div className="flex items-center gap-2 font-semibold text-[#2D3B37] min-w-0">
                 <Footprints className="w-4 h-4 text-[#0F766E] shrink-0" />
                 <span className="truncate">
                   {t("ระยะทางจากจุดเริ่มต้น", "Distance from start")}
                 </span>
               </div>
-              <span className="font-bold text-[#0F172A] tabular-nums shrink-0 whitespace-nowrap">
+              <span className="font-semibold text-[#263A35] bg-[#E5ECE8] border border-[#AEBBB4] rounded-full px-2 py-0.5 tabular-nums shrink-0 whitespace-nowrap">
                 {combinedLabel}
               </span>
             </div>
 
             {building.indoor_guide && (
-              <div className="pt-2.5 border-t border-slate-200/70 flex items-start gap-2">
+              <div className="flex items-start gap-2">
                 <Info className="w-4 h-4 text-[#0F766E] shrink-0 mt-0.5" />
-                <p className="text-xs text-slate-600 leading-relaxed whitespace-pre-line">
+                <p className="text-[13px] text-[#2D3B37] leading-relaxed whitespace-pre-line">
                   {translateMultiline(building.indoor_guide, lang)}
                 </p>
               </div>
@@ -525,6 +518,9 @@ export default function BuildingDetailView({
           </div>
 
           {/* Floor-by-Floor Departments & Rooms List */}
+          {(structuredDepts.length > 0 || fallbackKeywords.length > 0) && (
+            <div aria-hidden="true" className="border-b border-[#C3CEC8]" />
+          )}
           {structuredDepts.length > 0 ? (
             <PublicDepartmentFloorList
               departments={structuredDepts}
@@ -548,7 +544,7 @@ export default function BuildingDetailView({
             />
           ) : fallbackKeywords.length > 0 ? (
             <div className="space-y-2">
-              <h3 className="font-heading text-sm font-bold text-[#0F172A] flex items-center gap-1.5">
+              <h3 className="font-heading text-sm font-bold text-[#1A2421] flex items-center gap-1.5">
                 <MapPin className="w-4 h-4 text-[#0F766E] shrink-0" />
                 <span>
                   {t(
@@ -561,7 +557,7 @@ export default function BuildingDetailView({
                 {fallbackKeywords.map((kw, i) => (
                   <span
                     key={`detail-kw-${i}`}
-                    className="px-2.5 py-1 rounded-xl bg-slate-50 border border-slate-200/80 text-xs font-medium text-slate-700"
+                    className="px-2.5 py-1 rounded-xl bg-[#EFF2EE] border border-[#C1CCC6] text-[13px] font-medium text-[#2D3B37]"
                   >
                     {kw}
                   </span>

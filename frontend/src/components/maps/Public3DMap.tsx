@@ -12,6 +12,7 @@ import {
   type MutableRefObject,
 } from "react";
 import * as maplibregl from "maplibre-gl";
+import { mergeVisualRoads, visualRoadLayers, visualRoadLayerIds } from "@/lib/visualRoads";
 import {
   Box,
   Building2,
@@ -50,6 +51,8 @@ import {
   getTeardropPinMetrics,
   smoothPathWithFillets,
 } from "@/lib/hospital";
+import { buildPublicWalkwayFeatures, publicWalkwayPaint } from "@/utils/publicWalkways";
+import { mergeBuildingFootprints } from "@/lib/building2dMerge";
 import {
   BUILDING_OPACITY_BUCKETS,
   apply3DOverrides,
@@ -670,7 +673,7 @@ const PUBLIC_OPACITY_BUCKET_LAYER_IDS = BUILDING_OPACITY_BUCKETS.map(
   (b) => `buildings-3d-op-${b}`
 );
 
-const VECTOR_3D_ONLY_LAYERS = [
+const CAMPUS_SURFACE_LAYERS = [
   "campus-ground",
   "greens-fill",
   "greens-outline",
@@ -678,10 +681,18 @@ const VECTOR_3D_ONLY_LAYERS = [
   "water-outline",
   "parking-fill",
   "parking-outline",
-  "roads-external-casing",
-  "roads-external-fill",
-  "roads-internal-casing",
-  "roads-internal-fill",
+  ...visualRoadLayerIds,
+];
+
+const STREET_ONLY_LAYERS = [
+  "street-walkways",
+  "street-walkways-outline",
+  "street-trees",
+  "street-buildings",
+  "street-outline",
+];
+
+const VECTOR_3D_ONLY_LAYERS = [
   "buildings-shadow",
   "trees-3d",
   "walkways-3d",
@@ -910,6 +921,7 @@ const BUILDING_INTERACTIVE_LAYERS = [
   ...PUBLIC_OPACITY_BUCKET_LAYER_IDS,
   "buildings-3d-translucent",
   "buildings-2d-fill",
+  "street-buildings",
 ];
 
 let cachedDataset: SakonHospital3DDataset | null = null;
@@ -1065,53 +1077,6 @@ function Public3DMap({
   const [legendOpen, setLegendOpen] = useState(false);
   const [navCameraView, setNavCameraView] = useState<NavCameraView>("top");
 
-  // Memoize Admin-created routing network edges into a single static GeoJSON FeatureCollection (zero per-frame allocations)
-  const walkwayNetworkGeoJson = useMemo<GeoJSON.FeatureCollection>(() => {
-    if (!walkwayEdges || walkwayEdges.length === 0) return EMPTY_FC;
-    const features: GeoJSON.Feature<GeoJSON.LineString>[] = [];
-    for (const edge of walkwayEdges) {
-      if (
-        !edge ||
-        !Array.isArray(edge.from) ||
-        !Array.isArray(edge.to) ||
-        edge.from.length < 2 ||
-        edge.to.length < 2
-      ) {
-        continue;
-      }
-      const [fromLat, fromLng] = edge.from;
-      const [toLat, toLng] = edge.to;
-      if (
-        !Number.isFinite(fromLat) ||
-        !Number.isFinite(fromLng) ||
-        !Number.isFinite(toLat) ||
-        !Number.isFinite(toLng)
-      ) {
-        continue;
-      }
-      features.push({
-        type: "Feature",
-        properties: { id: edge.id },
-        geometry: {
-          type: "LineString",
-          coordinates: [
-            [fromLng, fromLat],
-            [toLng, toLat],
-          ],
-        },
-      });
-    }
-    return {
-      type: "FeatureCollection",
-      features,
-    };
-  }, [walkwayEdges]);
-
-  const walkwayNetworkGeoJsonRef = useRef<GeoJSON.FeatureCollection>(
-    walkwayNetworkGeoJson
-  );
-  walkwayNetworkGeoJsonRef.current = walkwayNetworkGeoJson;
-
   const hasActiveRoute = Boolean(
     routeData && Array.isArray(routeData.path) && routeData.path.length >= 2
   );
@@ -1238,6 +1203,7 @@ function Public3DMap({
   const activeOpacityBucketsRef = useRef<Set<number>>(new Set());
   const forceTranslucentRef = useRef(forceTranslucent);
   const mapViewModeRef = useRef(mapViewMode);
+  const hoverSourceRef = useRef("buildings");
   const hoveredIdRef = useRef<string | number | null>(null);
   const hoveredIdsRef = useRef<(string | number)[]>([]);
   const groupFeatureIdsRef = useRef<Map<string, (string | number)[]>>(new Map());
@@ -2004,13 +1970,13 @@ function Public3DMap({
     ) {
       for (const hid of hoveredIdsRef.current) {
         mapRef.current.setFeatureState(
-          { source: "buildings", id: hid },
+          { source: hoverSourceRef.current, id: hid },
           { hover: false }
         );
       }
       if (hoveredIdRef.current !== null) {
         mapRef.current.setFeatureState(
-          { source: "buildings", id: hoveredIdRef.current },
+          { source: hoverSourceRef.current, id: hoveredIdRef.current },
           { hover: false }
         );
       }
@@ -2876,6 +2842,7 @@ function Public3DMap({
         }
       });
 
+    setOverrides3D(null);
     const overridesUrl = previewVersionId
       ? `/api/map-3d-overrides?preview_version_id=${previewVersionId}`
       : "/api/map-3d-overrides";
@@ -2899,6 +2866,37 @@ function Public3DMap({
     if (!dataset) return null;
     return apply3DOverrides(dataset, overrides3D);
   }, [dataset, overrides3D]);
+
+  // Geometry is independent of GPS, routing, selection and the current language.
+  const streetFootprints = useMemo(() => {
+    if (!effectiveDataset) return [];
+    const paths = [
+      ...effectiveDataset.roads.features.map(f => f.geometry.coordinates),
+      ...(effectiveDataset.covered_walkway_lines?.features ?? []).map(f => f.geometry.coordinates),
+    ].map(line => line.map(([lng, lat]): [number, number] => [lat, lng]));
+    // Keep the original paths as barriers to footprint merging, independent of drawing.
+    for (const edge of walkwayEdges) {
+      if (Array.isArray(edge?.from) && Array.isArray(edge.to) &&
+          [...edge.from, ...edge.to].every(Number.isFinite)) {
+        paths.push([edge.from, edge.to]);
+      }
+    }
+    return mergeBuildingFootprints(effectiveDataset.buildings.features, paths);
+  }, [effectiveDataset, walkwayEdges]);
+
+  const useStreetShapes = mapViewMode === "street";
+  const walkwayNetworkGeoJson = useMemo(() => {
+    if (!effectiveDataset) return EMPTY_FC;
+    const footprints = useStreetShapes
+      ? streetFootprints.flatMap(f => f.outline)
+      : effectiveDataset.buildings.features.map(f => f.geometry.coordinates);
+    return buildPublicWalkwayFeatures(
+      walkwayEdges, footprints, effectiveDataset.walkways.features.map(f => f.geometry.coordinates),
+      effectiveDataset.covered_walkway_lines?.features
+    );
+  }, [effectiveDataset, streetFootprints, useStreetShapes, walkwayEdges]);
+  const walkwayNetworkGeoJsonRef = useRef(walkwayNetworkGeoJson);
+  walkwayNetworkGeoJsonRef.current = walkwayNetworkGeoJson;
 
   // Bind PostgreSQL map_nodes to 3D buildings and attach guaranteed __xrayKey + polygon bounds
   const boundBuildings = useMemo(() => {
@@ -3086,7 +3084,7 @@ function Public3DMap({
           },
           roads: {
             type: "geojson",
-            data: dataset.roads as unknown as GeoJSON.FeatureCollection,
+            data: mergeVisualRoads(dataset.roads) as GeoJSON.FeatureCollection,
           },
           walkwayNetwork: {
             type: "geojson",
@@ -3109,6 +3107,12 @@ function Public3DMap({
           buildings: {
             type: "geojson",
             data: dataset.buildings as unknown as GeoJSON.FeatureCollection,
+          },
+          streetBuildings: {
+            type: "geojson",
+            data: EMPTY_FC,
+            promoteId: "footprint",
+            tolerance: 0,
           },
           buildingLabels: {
             type: "geojson",
@@ -3237,108 +3241,23 @@ function Public3DMap({
               "line-dasharray": [2, 2],
             },
           },
-          // External major & neighborhood roads
-          {
-            id: "roads-external-casing",
-            type: "line",
-            source: "roads",
-            filter: ["!=", ["get", "scope"], "internal"],
-            layout: { "line-cap": "round", "line-join": "round" },
-            paint: {
-              "line-color": "#CBD5E1",
-              "line-width": [
-                "case",
-                ["==", ["get", "scope"], "major"],
-                12,
-                7,
-              ],
-            },
-          },
-          {
-            id: "roads-external-fill",
-            type: "line",
-            source: "roads",
-            filter: ["!=", ["get", "scope"], "internal"],
-            layout: { "line-cap": "round", "line-join": "round" },
-            paint: {
-              "line-color": "#FFFFFF",
-              "line-width": [
-                "case",
-                ["==", ["get", "scope"], "major"],
-                9,
-                5,
-              ],
-            },
-          },
-          // Internal Hospital Roads
-          {
-            id: "roads-internal-casing",
-            type: "line",
-            source: "roads",
-            filter: ["==", ["get", "scope"], "internal"],
-            layout: { "line-cap": "round", "line-join": "round" },
-            paint: {
-              "line-color": "#CBD5E1",
-              "line-width": 8.5,
-            },
-          },
-          {
-            id: "roads-internal-fill",
-            type: "line",
-            source: "roads",
-            filter: ["==", ["get", "scope"], "internal"],
-            layout: { "line-cap": "round", "line-join": "round" },
-            paint: {
-              "line-color": "#FFFFFF",
-              "line-width": 6,
-            },
-          },
+          ...visualRoadLayers,
           // Admin-created Ground-Level Walkway / Hospital Road Network (subtle light-gray footpaths below 3D buildings & active route)
           {
             id: "walkway-network-casing",
             type: "line",
             source: "walkwayNetwork",
+            filter: ["==", ["get", "segment_kind"], "outdoor"],
             layout: { "line-cap": "round", "line-join": "round" },
-            paint: {
-              "line-color": "#CBD5E1",
-              "line-opacity": 0.85,
-              "line-width": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                15,
-                2.8,
-                17,
-                4.8,
-                19,
-                7.6,
-                21,
-                10.5,
-              ],
-            },
+            paint: publicWalkwayPaint(mapViewMode, hasActiveRoute, "casing"),
           },
           {
             id: "walkway-network-fill",
             type: "line",
             source: "walkwayNetwork",
+            filter: ["==", ["get", "segment_kind"], "outdoor"],
             layout: { "line-cap": "round", "line-join": "round" },
-            paint: {
-              "line-color": "#E2E8F0",
-              "line-opacity": 0.94,
-              "line-width": [
-                "interpolate",
-                ["linear"],
-                ["zoom"],
-                15,
-                1.6,
-                17,
-                3.0,
-                19,
-                5.2,
-                21,
-                7.5,
-              ],
-            },
+            paint: publicWalkwayPaint(mapViewMode, hasActiveRoute, "outdoor"),
           },
           // Covered Walkway Network (ทางเชื่อมอาคารมีหลังคา — warm amber-orange & sky glow)
           {
@@ -3364,6 +3283,28 @@ function Public3DMap({
               "line-dasharray": [2.2, 1.2],
             },
           },
+          // Flat roofs and canopies reuse the actual Studio polygons in world units.
+          {
+            id: "street-walkways",
+            type: "fill",
+            source: "walkways",
+            layout: { visibility: "none" },
+            paint: { "fill-color": ["coalesce", ["get", "color"], "#FDBA74"] },
+          },
+          {
+            id: "street-walkways-outline",
+            type: "line",
+            source: "walkways",
+            layout: { visibility: "none" },
+            paint: { "line-color": "#FB923C", "line-width": 0.8 },
+          },
+          {
+            id: "street-trees",
+            type: "fill",
+            source: "trees",
+            layout: { visibility: "none" },
+            paint: { "fill-color": ["coalesce", ["get", "color"], "#4D9A3D"] },
+          },
           // Subtle ground shadows underneath 3D buildings
           {
             id: "buildings-shadow",
@@ -3375,7 +3316,32 @@ function Public3DMap({
               "fill-translate": [5, 6],
             },
           },
-          // 2D Building Footprint Fill (shown in Satellite & 2D Road modes so buildings remain clickable & readable)
+          {
+            id: "street-buildings",
+            type: "fill",
+            source: "streetBuildings",
+            filter: ["==", ["get", "surface"], "fill"],
+            layout: { visibility: "none" },
+            paint: {
+              "fill-antialias": false,
+              "fill-color": [
+                "case",
+                ["boolean", ["get", "is_target"], false], "#BE123C",
+                ["any", ["boolean", ["feature-state", "hover"], false],
+                  ["boolean", ["get", "is_selected"], false]], "#14B8A6",
+                ["get", "color"],
+              ],
+            },
+          },
+          {
+            id: "street-outline",
+            type: "line",
+            source: "streetBuildings",
+            filter: ["==", ["get", "surface"], "outline"],
+            layout: { visibility: "none", "line-join": "round" },
+            paint: { "line-color": "#334155", "line-width": 1.5, "line-opacity": 0.85 },
+          },
+          // Satellite keeps the original translucent, per-block footprints.
           {
             id: "buildings-2d-fill",
             type: "fill",
@@ -3436,6 +3402,108 @@ function Public3DMap({
               "line-width": 1.25,
               "line-opacity": 0.36,
             },
+          },
+          // Solid 3D Buildings (Opaque 1.0 avoids offscreen FBO compositing; dynamically filtered via applyGhost)
+          {
+            id: "buildings-3d",
+            type: "fill-extrusion",
+            source: "buildings",
+            filter: [
+              "all",
+              ["!=", ["get", "__xrayKey"], "__none__"],
+              ["==", ["coalesce", ["get", "opacity_bucket"], 10], 10],
+            ],
+            paint: {
+              "fill-extrusion-color": [
+                "case",
+                ["boolean", ["get", "is_target"], false],
+                "#BE123C",
+                ["boolean", ["feature-state", "hover"], false],
+                "#14B8A6",
+                ["coalesce", ["get", "color"], "#94A3B8"],
+              ],
+              "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
+              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
+              "fill-extrusion-opacity": 1,
+              "fill-extrusion-vertical-gradient": true,
+            },
+          },
+          // Covered 3D Walkways Canopy (placed above solid buildings & below translucent layers)
+          {
+            id: "walkways-3d",
+            type: "fill-extrusion",
+            source: "walkways",
+            paint: {
+              "fill-extrusion-color": ["coalesce", ["get", "color"], "#FDBA74"],
+              "fill-extrusion-height": ["coalesce", ["get", "height"], 4.0],
+              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 2.6],
+              "fill-extrusion-opacity": 0.48,
+            },
+          },
+          // Per-Block Opacity Bucket Layers (10% - 90% stepped layers; default hidden until features populate a bucket)
+          ...BUILDING_OPACITY_BUCKETS.map((bucket) => ({
+            id: `buildings-3d-op-${bucket}`,
+            type: "fill-extrusion" as const,
+            source: "buildings",
+            layout: { visibility: "none" as const },
+            filter: [
+              "all",
+              ["!=", ["get", "__xrayKey"], "__none__"],
+              ["==", ["get", "opacity_bucket"], bucket],
+            ] as maplibregl.FilterSpecification,
+            paint: {
+              "fill-extrusion-color": [
+                "case",
+                ["boolean", ["get", "is_target"], false],
+                "#BE123C",
+                ["boolean", ["feature-state", "hover"], false],
+                "#14B8A6",
+                ["coalesce", ["get", "color"], "#94A3B8"],
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-height": [
+                "coalesce",
+                ["get", "height"],
+                12,
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-base": [
+                "coalesce",
+                ["get", "base_height"],
+                0,
+              ] as maplibregl.ExpressionSpecification,
+              "fill-extrusion-opacity": bucket / 10,
+              "fill-extrusion-vertical-gradient": true,
+            },
+          })),
+          // Translucent 3D Buildings (clean glass 0.18 opacity when occluding camera-to-character ray)
+          {
+            id: "buildings-3d-translucent",
+            type: "fill-extrusion",
+            source: "buildings",
+            layout: { visibility: "none" },
+            filter: ["==", ["get", "__xrayKey"], "__none__"],
+            paint: {
+              "fill-extrusion-color": [
+                "case",
+                ["boolean", ["get", "is_target"], false],
+                "#BE123C",
+                ["boolean", ["feature-state", "hover"], false],
+                "#14B8A6",
+                ["coalesce", ["get", "color"], "#94A3B8"],
+              ],
+              "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
+              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
+              "fill-extrusion-opacity": 0.18,
+              "fill-extrusion-vertical-gradient": true,
+            },
+          },
+          // Indoor paths overlay roofs, while navigation and labels stay on top.
+          {
+            id: "walkway-network-indoor-fill",
+            type: "line",
+            source: "walkwayNetwork",
+            filter: ["==", ["get", "segment_kind"], "indoor"],
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: publicWalkwayPaint(mapViewMode, hasActiveRoute, "indoor"),
           },
           // Already-walked Navigation Segment (Faded Slate Gray during Active Navigation)
           {
@@ -3545,99 +3613,6 @@ function Public3DMap({
               "line-color": "#F59E0B",
               "line-width": 2.5,
               "line-dasharray": [2, 2],
-            },
-          },
-          // Solid 3D Buildings (Opaque 1.0 avoids offscreen FBO compositing; dynamically filtered via applyGhost)
-          {
-            id: "buildings-3d",
-            type: "fill-extrusion",
-            source: "buildings",
-            filter: [
-              "all",
-              ["!=", ["get", "__xrayKey"], "__none__"],
-              ["==", ["coalesce", ["get", "opacity_bucket"], 10], 10],
-            ],
-            paint: {
-              "fill-extrusion-color": [
-                "case",
-                ["boolean", ["get", "is_target"], false],
-                "#BE123C",
-                ["boolean", ["feature-state", "hover"], false],
-                "#14B8A6",
-                ["coalesce", ["get", "color"], "#94A3B8"],
-              ],
-              "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
-              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
-              "fill-extrusion-opacity": 1,
-              "fill-extrusion-vertical-gradient": true,
-            },
-          },
-          // Covered 3D Walkways Canopy (placed above solid buildings & below translucent layers)
-          {
-            id: "walkways-3d",
-            type: "fill-extrusion",
-            source: "walkways",
-            paint: {
-              "fill-extrusion-color": ["coalesce", ["get", "color"], "#FDBA74"],
-              "fill-extrusion-height": ["coalesce", ["get", "height"], 4.0],
-              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 2.6],
-              "fill-extrusion-opacity": 0.48,
-            },
-          },
-          // Per-Block Opacity Bucket Layers (10% - 90% stepped layers; default hidden until features populate a bucket)
-          ...BUILDING_OPACITY_BUCKETS.map((bucket) => ({
-            id: `buildings-3d-op-${bucket}`,
-            type: "fill-extrusion" as const,
-            source: "buildings",
-            layout: { visibility: "none" as const },
-            filter: [
-              "all",
-              ["!=", ["get", "__xrayKey"], "__none__"],
-              ["==", ["get", "opacity_bucket"], bucket],
-            ] as maplibregl.FilterSpecification,
-            paint: {
-              "fill-extrusion-color": [
-                "case",
-                ["boolean", ["get", "is_target"], false],
-                "#BE123C",
-                ["boolean", ["feature-state", "hover"], false],
-                "#14B8A6",
-                ["coalesce", ["get", "color"], "#94A3B8"],
-              ] as maplibregl.ExpressionSpecification,
-              "fill-extrusion-height": [
-                "coalesce",
-                ["get", "height"],
-                12,
-              ] as maplibregl.ExpressionSpecification,
-              "fill-extrusion-base": [
-                "coalesce",
-                ["get", "base_height"],
-                0,
-              ] as maplibregl.ExpressionSpecification,
-              "fill-extrusion-opacity": bucket / 10,
-              "fill-extrusion-vertical-gradient": true,
-            },
-          })),
-          // Translucent 3D Buildings (clean glass 0.18 opacity when occluding camera-to-character ray)
-          {
-            id: "buildings-3d-translucent",
-            type: "fill-extrusion",
-            source: "buildings",
-            layout: { visibility: "none" },
-            filter: ["==", ["get", "__xrayKey"], "__none__"],
-            paint: {
-              "fill-extrusion-color": [
-                "case",
-                ["boolean", ["get", "is_target"], false],
-                "#BE123C",
-                ["boolean", ["feature-state", "hover"], false],
-                "#14B8A6",
-                ["coalesce", ["get", "color"], "#94A3B8"],
-              ],
-              "fill-extrusion-height": ["coalesce", ["get", "height"], 12],
-              "fill-extrusion-base": ["coalesce", ["get", "base_height"], 0],
-              "fill-extrusion-opacity": 0.18,
-              "fill-extrusion-vertical-gradient": true,
             },
           },
           // X-Ray Route Overlay (renders above 3D buildings so walking path stays readable even behind building corners)
@@ -4136,7 +4111,8 @@ function Public3DMap({
 
     // Single throttled hover handler across active building layers only (desktop fine-pointer devices only)
     const activeHoverLayers = () => {
-      if (mapViewModeRef.current !== "3d") return ["buildings-2d-fill"];
+      if (mapViewModeRef.current === "street") return ["street-buildings"];
+      if (mapViewModeRef.current === "satellite") return ["buildings-2d-fill"];
       const activeBucketLayers = Array.from(
         activeOpacityBucketsRef.current,
         (b) => `buildings-3d-op-${b}`
@@ -4170,14 +4146,14 @@ function Public3DMap({
         const clearHovered = () => {
           for (const hid of hoveredIdsRef.current) {
             map.setFeatureState(
-              { source: "buildings", id: hid },
+              { source: hoverSourceRef.current, id: hid },
               { hover: false }
             );
           }
           hoveredIdsRef.current = [];
           if (hoveredIdRef.current !== null) {
             map.setFeatureState(
-              { source: "buildings", id: hoveredIdRef.current },
+              { source: hoverSourceRef.current, id: hoveredIdRef.current },
               { hover: false }
             );
             hoveredIdRef.current = null;
@@ -4199,21 +4175,23 @@ function Public3DMap({
           feat.properties.group_id.trim().length > 0
             ? feat.properties.group_id
             : null;
-        const nextHoverIds = featGroupId
+        const nextHoverIds = feat.source === "buildings" && featGroupId
           ? groupFeatureIdsRef.current.get(featGroupId) || [feat.id]
           : [feat.id];
         if (
+          hoverSourceRef.current === feat.source &&
           hoveredIdRef.current === feat.id &&
           hoveredIdsRef.current.length === nextHoverIds.length
         ) {
           return;
         }
         clearHovered();
+        hoverSourceRef.current = feat.source;
         hoveredIdRef.current = feat.id;
         hoveredIdsRef.current = nextHoverIds;
         for (const hid of nextHoverIds) {
           map.setFeatureState(
-            { source: "buildings", id: hid },
+            { source: hoverSourceRef.current, id: hid },
             { hover: true }
           );
         }
@@ -4225,14 +4203,14 @@ function Public3DMap({
       map.getCanvas().style.cursor = mockGpsRef.current ? "crosshair" : "";
       for (const hid of hoveredIdsRef.current) {
         map.setFeatureState(
-          { source: "buildings", id: hid },
+          { source: hoverSourceRef.current, id: hid },
           { hover: false }
         );
       }
       hoveredIdsRef.current = [];
       if (hoveredIdRef.current !== null) {
         map.setFeatureState(
-          { source: "buildings", id: hoveredIdRef.current },
+          { source: hoverSourceRef.current, id: hoveredIdRef.current },
           { hover: false }
         );
         hoveredIdRef.current = null;
@@ -4472,7 +4450,23 @@ function Public3DMap({
     setVis("raster-street", isStreet);
     setVis("campus-inverse-mask", isSat || isStreet);
 
-    // 2. Toggle 3D vector ground / extrusions vs 2D footprints (skip empty opacity buckets)
+    for (const layer of CAMPUS_SURFACE_LAYERS) setVis(layer, !isSat);
+    for (const layer of STREET_ONLY_LAYERS) setVis(layer, isStreet);
+    setVis("buildings-outline", !isStreet);
+    // Offer all Studio labels at the campus overview, keeping collision detection.
+    map.setLayerZoomRange("labels-entrances-parking", isStreet ? DEFAULT_3D_ZOOM : 16.9, 24);
+
+    // Never carry a street hover into another mode or back on return.
+    if (hoverSourceRef.current !== (isStreet ? "streetBuildings" : "buildings")) {
+      for (const id of hoveredIdsRef.current) {
+        map.setFeatureState({ source: hoverSourceRef.current, id }, { hover: false });
+      }
+      hoveredIdsRef.current = [];
+      hoveredIdRef.current = null;
+      map.getCanvas().style.cursor = "";
+    }
+
+    // Only 3D uses extrusion, shadows and opacity buckets.
     for (const id of VECTOR_3D_ONLY_LAYERS) {
       if (id === "buildings-3d-translucent") {
         setVis(id, is3D && hasTranslucentBuildingsRef.current);
@@ -4483,7 +4477,7 @@ function Public3DMap({
         setVis(id, is3D);
       }
     }
-    setVis("buildings-2d-fill", !is3D);
+    setVis("buildings-2d-fill", isSat);
 
     // 3. Tune 2D footprint & outline styling per mode
     if (map.getLayer("buildings-2d-fill")) {
@@ -4516,30 +4510,6 @@ function Public3DMap({
         "campus-outline",
         "line-width",
         is3D ? 2.2 : 2.6
-      );
-    }
-    if (map.getLayer("walkway-network-casing")) {
-      map.setPaintProperty(
-        "walkway-network-casing",
-        "line-color",
-        isSat ? "#94A3B8" : "#CBD5E1"
-      );
-      map.setPaintProperty(
-        "walkway-network-casing",
-        "line-opacity",
-        isSat ? 0.34 : isStreet ? 0.72 : 0.85
-      );
-    }
-    if (map.getLayer("walkway-network-fill")) {
-      map.setPaintProperty(
-        "walkway-network-fill",
-        "line-color",
-        isSat ? "#E2E8F0" : isStreet ? "#DCE3EC" : "#E2E8F0"
-      );
-      map.setPaintProperty(
-        "walkway-network-fill",
-        "line-opacity",
-        isSat ? 0.42 : isStreet ? 0.82 : 0.94
       );
     }
 
@@ -4577,6 +4547,43 @@ function Public3DMap({
     }
     return map;
   }, [buildings]);
+
+  // A shared promoted ID lets all visible roof colours respond to one hover.
+  // Keep the original Studio ID in properties for the existing click handler.
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!mapReady || !map || !boundBuildings || mapViewMode !== "street") return;
+    const source = map.getSource("streetBuildings") as maplibregl.GeoJSONSource | undefined;
+    if (!source) return;
+    const byId = new Map(boundBuildings.features.map(f => [f.properties.id, f.properties]));
+    const features: GeoJSON.Feature<GeoJSON.MultiPolygon>[] = [];
+    for (const { memberIds, outline, fills } of streetFootprints) {
+      const members = memberIds.flatMap(id => byId.get(id) ?? []);
+      const main = members.find(p => boundBuildings.nodeByFeatureId.has(p.id))
+        ?? members.find(p => !p.is_blank && !p.is_wing) ?? members[0];
+      if (!main) continue;
+      const props = {
+        ...main,
+        footprint: memberIds[0],
+        is_target: members.some(p => p.is_target),
+        is_selected: focusedNode?.id != null && members.some(p =>
+          boundBuildings.nodeByFeatureId.get(p.id)?.id === focusedNode.id),
+      };
+      features.push({
+        type: "Feature",
+        properties: { footprint: props.footprint, surface: "outline" },
+        geometry: { type: "MultiPolygon", coordinates: outline },
+      });
+      for (const { color, coordinates } of fills) {
+        features.push({
+          type: "Feature",
+          properties: { ...props, surface: "fill", color: main.is_disabled ? "#CBD5E1" : color },
+          geometry: { type: "MultiPolygon", coordinates },
+        });
+      }
+    }
+    source.setData({ type: "FeatureCollection", features });
+  }, [streetFootprints, boundBuildings, focusedNode?.id, mapReady, mapViewMode, webglRestoreTick]);
 
   // Sync bound 3D buildings & MapLibre Symbol Layer labels whenever DB buildings / route / target / lang changes
   useEffect(() => {
@@ -4773,6 +4780,7 @@ function Public3DMap({
       const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
       if (src && data) src.setData(data as GeoJSON.FeatureCollection);
     };
+    syncSource("roads", effectiveDataset.roads);
     syncSource("parking", effectiveDataset.parking);
     syncSource("greens", effectiveDataset.greens);
     syncSource("water", effectiveDataset.water);
@@ -4795,14 +4803,39 @@ function Public3DMap({
     syncSource("entrances", localizedEntrances);
   }, [effectiveDataset, lang, mapReady, translationVersion, webglRestoreTick]);
 
-  // Sync static ground-level walkway network GeoJSON whenever walkwayEdges or mapReady updates
+  // Apply the latest mode and route independently of camera and geometry changes.
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !mapReady) return;
-    const src = map.getSource("walkwayNetwork") as
-      | maplibregl.GeoJSONSource
-      | undefined;
-    src?.setData(walkwayNetworkGeoJson);
+    const syncPaint = () => {
+      for (const [id, part] of [
+        ["walkway-network-casing", "casing"],
+        ["walkway-network-fill", "outdoor"],
+        ["walkway-network-indoor-fill", "indoor"],
+      ] as const) {
+        if (!map.getLayer(id)) continue;
+        const paint = publicWalkwayPaint(mapViewMode, hasActiveRoute, part);
+        map.setLayoutProperty(id, "visibility", "visible");
+        for (const name of ["line-color", "line-width", "line-opacity"] as const) {
+          map.setPaintProperty(id, name, paint[name]);
+        }
+      }
+    };
+    syncPaint();
+    map.on("style.load", syncPaint);
+    return () => { map.off("style.load", syncPaint); };
+  }, [mapViewMode, hasActiveRoute, mapReady, webglRestoreTick]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+    const syncNetwork = () => {
+      const src = map.getSource("walkwayNetwork") as maplibregl.GeoJSONSource | undefined;
+      src?.setData(walkwayNetworkGeoJson);
+    };
+    syncNetwork();
+    map.on("style.load", syncNetwork);
+    return () => { map.off("style.load", syncNetwork); };
   }, [walkwayNetworkGeoJson, mapReady, webglRestoreTick]);
 
   // 1. Sync Active Route Polyline Data (throttled during Active Navigation so route setData doesn't spam GPU)
@@ -6409,7 +6442,7 @@ function Public3DMap({
 
   return (
     <div className="relative w-full h-full bg-[#E6EDF4]">
-      <div ref={containerRef} className="w-full h-full" />
+      <div ref={containerRef} className="public-map-controls w-full h-full" />
 
       {!mapReady && (
         <div className="absolute inset-0 z-10 bg-[#E6EDF4] flex flex-col items-center justify-center gap-2 text-slate-600">
@@ -6424,7 +6457,7 @@ function Public3DMap({
               <button
                 type="button"
                 onClick={() => window.location.reload()}
-                className="rounded-lg bg-white px-3 py-1.5 text-sm font-semibold text-[#0F766E] shadow-sm"
+                className="rounded-lg bg-[#F7F8F5] px-3 py-1.5 text-sm font-semibold text-[#0F766E] shadow-sm"
               >
                 {t("ลองใหม่", "Retry")}
               </button>
@@ -6446,7 +6479,7 @@ function Public3DMap({
       {indoorBuildingRoutes.length > 0 && (
         <div className="absolute top-3 left-3 z-[420] max-w-[min(360px,calc(100%-5.5rem))]">
           {activeIndoorRoute ? (
-            <div className="rounded-2xl bg-white/96 border border-violet-200 shadow-lg p-2.5 space-y-2">
+            <div className="rounded-2xl bg-[#F7F8F5]/95 border border-violet-200 shadow-lg p-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="min-w-0">
                   <p className="text-[10px] uppercase tracking-wide font-bold text-violet-700">
@@ -6481,7 +6514,7 @@ function Public3DMap({
                     onClick={() => setIndoorFloor(floor)}
                     className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-bold border transition-colors touch-manipulation cursor-pointer ${floor === activeIndoorFloor
                       ? "bg-violet-700 border-violet-700 text-white"
-                      : "bg-white border-slate-200 text-slate-700 hover:bg-violet-50"
+                      : "bg-[#F7F8F5] border-[#D4DBD6] text-slate-700 hover:bg-violet-50"
                       }`}
                   >
                     {floor
@@ -6505,7 +6538,7 @@ function Public3DMap({
               </p>
             </div>
           ) : (
-            <div className="rounded-2xl bg-white/96 border border-slate-200 shadow-lg p-2 space-y-1.5">
+            <div className="rounded-2xl bg-[#F7F8F5]/95 border border-[#D4DBD6] shadow-lg p-2 space-y-1.5">
               {indoorBuildingRoutes.map((route) => (
                 <button
                   key={route.buildingId}
@@ -6657,7 +6690,7 @@ function Public3DMap({
           <div
             role="group"
             aria-label={t("มุมมองกล้องนำทาง", "Navigation camera perspective")}
-            className="pointer-events-auto rounded-2xl border border-black/[0.08] bg-white/96 shadow-[0_4px_18px_rgba(15,23,42,0.14)] p-1 flex flex-col gap-1"
+            className="pointer-events-auto rounded-2xl border-[1.5px] border-[#B2BFB8] bg-[#F7F8F5]/95 shadow-[0_4px_18px_rgba(15,23,42,0.14)] p-1 flex flex-col gap-1"
           >
             <button
               type="button"
@@ -6665,9 +6698,9 @@ function Public3DMap({
               aria-pressed={navCameraView === "top"}
               title={t("มุมมองด้านบน (ภาพรวมเส้นทาง)", "Top-down overview")}
               aria-label={t("สลับเป็นมุมมองด้านบน", "Switch to top-down overview")}
-              className={`min-h-[34px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E] ${navCameraView === "top"
+              className={`min-h-[34px] px-2.5 py-1.5 rounded-xl text-[13px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E] ${navCameraView === "top"
                 ? "bg-[#0F766E] text-white shadow-xs"
-                : "text-slate-700 hover:bg-slate-100/80"
+                : "text-[#2D3B37] hover:bg-slate-100/80"
                 }`}
             >
               <MapIcon className="w-3.5 h-3.5 shrink-0" />
@@ -6679,9 +6712,9 @@ function Public3DMap({
               aria-pressed={navCameraView === "third_person"}
               title={t("มุมมองบุคคลที่ 3 (ตามหลัง)", "3rd-person chase view")}
               aria-label={t("สลับเป็นมุมมองบุคคลที่ 3", "Switch to 3rd-person view")}
-              className={`min-h-[34px] px-2.5 py-1.5 rounded-xl text-[11px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E] ${navCameraView === "third_person"
+              className={`min-h-[34px] px-2.5 py-1.5 rounded-xl text-[13px] font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer touch-manipulation focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0F766E] ${navCameraView === "third_person"
                 ? "bg-[#0F766E] text-white shadow-xs"
-                : "text-slate-700 hover:bg-slate-100/80"
+                : "text-[#2D3B37] hover:bg-slate-100/80"
                 }`}
             >
               <Navigation className="w-3.5 h-3.5 shrink-0" />
@@ -6691,8 +6724,7 @@ function Public3DMap({
         )}
 
         <div
-          className={`pointer-events-auto relative rounded-2xl border border-black/[0.08] shadow-[0_4px_18px_rgba(15,23,42,0.12)] divide-y divide-slate-200/70 ${isNavigating ? "bg-white/96" : "bg-white/96"
-            }`}
+          className="pointer-events-auto relative rounded-2xl bg-[#F7F8F5]/95 backdrop-blur-md border-[1.5px] border-[#B2BFB8] shadow-sm divide-y divide-[#C3CEC8]"
         >
           {/* 1) One-tap 3D / 2D Quick Mode Toggle (instant layer switch, zero reload) */}
           <button
@@ -6708,10 +6740,7 @@ function Public3DMap({
                 ? t("สลับเป็นแผนที่ 2D", "Switch to 2D Map")
                 : t("สลับเป็นแผนที่ 3D", "Switch to 3D Map")
             }
-            className={`w-10 h-10 rounded-t-2xl text-[12px] font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${mapViewMode === "3d"
-              ? "bg-[#0F766E] text-white"
-              : "text-slate-700 hover:bg-slate-100/80"
-              }`}
+            className="w-10 h-10 rounded-t-2xl text-sm font-bold tracking-tight flex items-center justify-center transition-colors cursor-pointer touch-manipulation bg-[#E2EFEA] text-[#0B534D] hover:bg-[#D2E7DF]"
           >
             {mapViewMode === "3d" ? "2D" : "3D"}
           </button>
@@ -6728,7 +6757,7 @@ function Public3DMap({
             aria-expanded={controlsOpen}
             className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${controlsOpen || mockGpsEnabled
               ? "bg-teal-50 text-[#0F766E]"
-              : "text-slate-700 hover:bg-slate-100/80"
+              : "text-[#2D3B37] hover:bg-slate-100/80"
               }`}
           >
             <Layers className="w-[18px] h-[18px]" />
@@ -6749,7 +6778,7 @@ function Public3DMap({
             aria-label={t("ตำแหน่งฉัน", "My Location")}
             className={`w-10 h-10 flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${followUser
               ? "bg-teal-50 text-[#0F766E]"
-              : "text-slate-700 hover:bg-slate-100/80"
+              : "text-[#2D3B37] hover:bg-slate-100/80"
               }`}
           >
             <LocateFixed className="w-[18px] h-[18px]" />
@@ -6772,7 +6801,7 @@ function Public3DMap({
             )}
             className={`w-10 h-10 rounded-b-2xl flex items-center justify-center transition-colors cursor-pointer touch-manipulation ${headingUpMode && followUser
               ? "bg-teal-50 text-[#0F766E]"
-              : "text-slate-700 hover:bg-slate-100/80"
+              : "text-[#2D3B37] hover:bg-slate-100/80"
               }`}
           >
             <Compass
@@ -6783,17 +6812,17 @@ function Public3DMap({
 
           {controlsOpen && (
             <div
-              className="absolute top-0 md:top-[56px] right-12 z-20 w-[276px] rounded-2xl border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3 bg-white/98"
+              className="absolute top-0 md:top-[56px] right-12 z-20 w-[276px] rounded-2xl border-[1.5px] border-[#B2BFB8] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-3 bg-[#F7F8F5]/95"
             >
               <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-bold text-[#0F172A] truncate">
+                <span className="text-[13px] font-bold text-[#1A2421] truncate">
                   {t("รูปแบบแผนที่", "Map Style")}
                 </span>
                 <button
                   type="button"
                   onClick={() => setControlsOpen(false)}
                   aria-label={t("ปิดแผงควบคุม", "Close controls")}
-                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center shrink-0 cursor-pointer"
+                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-[#52635D] flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -6807,9 +6836,9 @@ function Public3DMap({
                     onChangeMapViewMode("3d");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "3d"
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[13px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "3d"
                     ? "bg-[#0F766E] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-white"
+                    : "text-[#2D3B37] hover:bg-[#E7ECE8]"
                     }`}
                 >
                   <Box className="w-3.5 h-3.5 shrink-0" />
@@ -6821,9 +6850,9 @@ function Public3DMap({
                     onChangeMapViewMode("satellite");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "satellite"
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[13px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "satellite"
                     ? "bg-[#0F766E] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-white"
+                    : "text-[#2D3B37] hover:bg-[#E7ECE8]"
                     }`}
                 >
                   <Globe className="w-3.5 h-3.5 shrink-0" />
@@ -6835,9 +6864,9 @@ function Public3DMap({
                     onChangeMapViewMode("street");
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[34px] px-1.5 rounded-lg text-[11px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "street"
+                  className={`min-h-[34px] px-1.5 rounded-lg text-[13px] font-bold flex items-center justify-center gap-1 whitespace-nowrap transition-colors cursor-pointer ${mapViewMode === "street"
                     ? "bg-[#0F766E] text-white shadow-xs"
-                    : "text-slate-600 hover:bg-white"
+                    : "text-[#2D3B37] hover:bg-[#E7ECE8]"
                     }`}
                 >
                   <MapIcon className="w-3.5 h-3.5 shrink-0" />
@@ -6850,9 +6879,9 @@ function Public3DMap({
                 <button
                   type="button"
                   onClick={() => setForceTranslucent((prev) => !prev)}
-                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${forceTranslucent
+                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-[13px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${forceTranslucent
                     ? "bg-[#0F766E] border-[#0F766E] text-white"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-slate-50"
+                    : "bg-[#F7F8F5] border-[#A9B7B0] text-[#2D3B37] hover:bg-slate-50"
                     }`}
                 >
                   <Eye className="w-3.5 h-3.5 shrink-0" />
@@ -6865,7 +6894,7 @@ function Public3DMap({
                     handleResetCampusView();
                     setControlsOpen(false);
                   }}
-                  className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-[#A9B7B0] bg-[#F7F8F5] hover:bg-slate-50 text-[13px] font-semibold text-[#2D3B37] flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                   <span className="truncate">{t("รีเซ็ตมุม", "Reset View")}</span>
@@ -6878,7 +6907,7 @@ function Public3DMap({
                       setLegendOpen((prev) => !prev);
                       setControlsOpen(false);
                     }}
-                    className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 flex items-center justify-center gap-1.5 cursor-pointer"
+                    className="min-h-[36px] min-w-0 px-2.5 rounded-xl border border-[#A9B7B0] bg-[#F7F8F5] hover:bg-slate-50 text-[13px] font-semibold text-[#2D3B37] flex items-center justify-center gap-1.5 cursor-pointer"
                   >
                     <Info className="w-3.5 h-3.5 shrink-0" />
                     <span className="truncate">
@@ -6893,9 +6922,9 @@ function Public3DMap({
                     onToggleMockGps();
                     setControlsOpen(false);
                   }}
-                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-xs font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${mockGpsEnabled
+                  className={`min-h-[36px] min-w-0 px-2.5 rounded-xl border text-[13px] font-semibold flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${mockGpsEnabled
                     ? "bg-amber-500 border-amber-600 text-white"
-                    : "bg-white border-slate-200 text-slate-700 hover:bg-amber-50"
+                    : "bg-[#F7F8F5] border-[#A9B7B0] text-[#2D3B37] hover:bg-amber-50"
                     }`}
                 >
                   <Navigation className="w-3.5 h-3.5 shrink-0" />
@@ -6913,7 +6942,7 @@ function Public3DMap({
 
       {/* Campus Building Info Card (when clicking a 3D building not yet linked in DB) */}
       {selectedCampusInfo && !mockGpsEnabled && (
-        <div className="absolute bottom-28 md:bottom-16 left-4 z-[430] max-w-sm w-full rounded-2xl bg-white/98 border border-slate-200 shadow-xl p-4 space-y-2.5">
+        <div className="absolute bottom-28 md:bottom-16 left-4 z-[430] max-w-sm w-full rounded-2xl bg-[#F7F8F5]/95 border-[1.5px] border-[#B2BFB8] shadow-xl p-4 space-y-2.5">
           <div className="flex items-start justify-between gap-2">
             <div className="flex items-start gap-2.5 min-w-0">
               <div
@@ -6969,7 +6998,7 @@ function Public3DMap({
       {/* Floating Mock GPS Simulator Bar */}
       {mockGpsEnabled && (
         <div className="absolute bottom-28 md:bottom-16 left-3 right-3 md:left-4 md:right-4 z-[420] flex justify-center pointer-events-none">
-          <div className="pointer-events-auto max-w-lg w-full rounded-2xl bg-white/98 border border-amber-300 shadow-xl px-4 py-3 space-y-2.5">
+          <div className="pointer-events-auto max-w-lg w-full rounded-2xl bg-[#F7F8F5]/95 border border-amber-300 shadow-xl px-4 py-3 space-y-2.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-bold text-amber-800 min-w-0">
                 <Compass className="w-4 h-4 text-amber-600 shrink-0" />
@@ -7036,7 +7065,7 @@ function Public3DMap({
                     "รีเซ็ตไปจุดเริ่มต้นเส้นทาง",
                     "Reset to route start"
                   )}
-                  className="min-h-[40px] min-w-[40px] rounded-xl border border-slate-200 hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
+                  className="min-h-[40px] min-w-[40px] rounded-xl border border-[#A9B7B0] hover:bg-slate-100 text-slate-600 flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
                 </button>
@@ -7060,16 +7089,16 @@ function Public3DMap({
           className="absolute bottom-32 md:bottom-4 right-3 md:right-16 z-[400] flex flex-col items-end"
         >
           {legendOpen && (
-            <div className="mb-2 w-64 rounded-2xl bg-white/98 border border-black/[0.08] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-2 text-xs font-semibold text-slate-700">
+            <div className="mb-2 w-64 rounded-2xl bg-[#F7F8F5]/95 border-[1.5px] border-[#B2BFB8] shadow-[0_12px_32px_rgba(15,23,42,0.16)] p-3 space-y-2 text-[13px] font-semibold text-[#2D3B37]">
               <div className="flex items-center justify-between pb-1 border-b border-slate-100 gap-2">
-                <span className="text-[#0F172A] font-bold truncate">
+                <span className="text-[#1A2421] font-bold truncate">
                   {t("คำอธิบายสีแผนที่", "Map Color Legend")}
                 </span>
                 <button
                   type="button"
                   onClick={() => setLegendOpen(false)}
                   aria-label={t("ปิดคำอธิบายสี", "Close color legend")}
-                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-slate-400 flex items-center justify-center shrink-0 cursor-pointer"
+                  className="w-6 h-6 rounded-lg hover:bg-slate-100 text-[#52635D] flex items-center justify-center shrink-0 cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
                 </button>
@@ -7117,9 +7146,9 @@ function Public3DMap({
               onClick={() => setLegendOpen((prev) => !prev)}
               title={t("คำอธิบายสี", "Color Legend")}
               aria-expanded={legendOpen}
-              className={`h-9 px-3 rounded-xl border shadow-[0_4px_14px_rgba(15,23,42,0.10)] text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${legendOpen
+              className={`h-9 px-3 rounded-xl border-[1.5px] shadow-[0_4px_14px_rgba(15,23,42,0.10)] text-[13px] font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${legendOpen
                 ? "bg-[#0F766E] border-[#0F766E] text-white"
-                : "bg-white/96 border-black/[0.08] text-slate-700 hover:bg-white"
+                : "bg-[#F7F8F5]/95 border-[#B2BFB8] text-[#2D3B37] hover:bg-[#E7ECE8]"
                 }`}
             >
               <Info className="w-3.5 h-3.5 shrink-0" />

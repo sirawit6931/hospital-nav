@@ -442,7 +442,7 @@ export default function RoutePanel({
   const selectedFloorKey = getFloorKeyForDepartment(selectedTargetDepartment);
 
   const originDestinationCard = (
-    <div className="rounded-2xl bg-white border border-slate-200 p-3.5 shadow-[0_1px_2px_rgba(15,23,42,0.05)]">
+    <div className="rounded-2xl bg-[#F7F8F5] border-[1.5px] border-[#B9C5BE] p-3.5 shadow-2xs">
       <div className="flex items-center gap-2.5">
         <div className="flex-1 min-w-0 space-y-2">
           {/* Origin row */}
@@ -452,7 +452,7 @@ export default function RoutePanel({
             originBuildingId === qrOriginNode.id ? (
               <QrCode className="w-4 h-4 text-[#0F766E] shrink-0" />
             ) : (
-              <span className="w-3.5 h-3.5 rounded-full border-[3px] border-[#0F766E] bg-white shrink-0" />
+              <span className="w-3.5 h-3.5 rounded-full border-[3px] border-[#0F766E] bg-[#F7F8F5] shrink-0" />
             )}
             <div className="flex-1 min-w-0">
               <label htmlFor="origin-selector" className="sr-only">
@@ -474,7 +474,7 @@ export default function RoutePanel({
                     onChangeOriginMode("building", Number(e.target.value));
                   }
                 }}
-                className="w-full min-h-[38px] text-sm font-medium text-slate-700 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1 focus:outline-none focus:border-[#0F766E]"
+                className="w-full min-h-[38px] text-sm font-medium text-[#2D3B37] bg-[#EFF2EE] border border-[#A9B7B0] rounded-lg px-2.5 py-1 focus:outline-none focus:border-[#0F766E]"
               >
                 <option value="gps">
                   {t("จาก", "From")}:{" "}
@@ -503,7 +503,7 @@ export default function RoutePanel({
           <div className="flex items-center gap-2.5">
             <MapPin className="w-4 h-4 text-[#BE123C] shrink-0" />
             <div className="flex-1 min-w-0 flex items-center justify-between gap-2 bg-rose-50/60 border border-rose-100 rounded-lg px-2.5 py-1.5 min-h-[38px]">
-              <span className="text-sm font-bold text-[#0F172A] truncate">
+              <span className="text-sm font-bold text-[#1A2421] truncate">
                 {targetBuilding
                   ? `${t("ไป", "To")}: ${getBuildingName(targetBuilding, lang)}`
                   : t("กรุณาเลือกอาคารปลายทาง", "Select a destination building")}
@@ -511,7 +511,7 @@ export default function RoutePanel({
               <button
                 type="button"
                 onClick={onPickTargetTab}
-                className="shrink-0 whitespace-nowrap text-xs font-bold text-[#0F766E] hover:underline px-1 cursor-pointer"
+                className="shrink-0 whitespace-nowrap text-[13px] font-bold text-[#0F766E] hover:underline px-1 cursor-pointer"
               >
                 {t("เปลี่ยน", "Change")}
               </button>
@@ -526,7 +526,7 @@ export default function RoutePanel({
           disabled={!targetBuilding}
           title={t("สลับต้นทางและปลายทาง", "Swap origin and destination")}
           aria-label={t("สลับต้นทางและปลายทาง", "Swap origin and destination")}
-          className="min-h-[44px] min-w-[44px] rounded-full border border-slate-200 bg-slate-50 hover:bg-teal-50 hover:border-teal-300 text-[#0F766E] disabled:opacity-40 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
+          className="min-h-[44px] min-w-[44px] rounded-full border border-[#A9B7B0] bg-[#EFF2EE] hover:bg-teal-50 hover:border-teal-300 text-[#0F766E] disabled:opacity-40 flex items-center justify-center shrink-0 transition-colors cursor-pointer"
         >
           <ArrowUpDown className="w-4 h-4" />
         </button>
@@ -543,7 +543,7 @@ export default function RoutePanel({
           }`}
         >
           <div className="flex items-center gap-2.5 min-w-0 flex-1">
-            <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-xs font-bold shrink-0 shadow-2xs whitespace-nowrap">
+            <span className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 text-white px-2.5 py-1 text-[13px] font-bold shrink-0 shadow-2xs whitespace-nowrap">
               <Layers className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {selectedDeptFloorLabel || t("แผนกปลายทาง", "Target")}
@@ -551,11 +551,11 @@ export default function RoutePanel({
             </span>
 
             <div className="min-w-0 flex-1">
-              <p className="text-[13px] font-semibold text-slate-800 leading-snug line-clamp-2 break-words">
+              <p className="text-[13px] font-semibold text-[#1A2421] leading-snug line-clamp-2 break-words">
                 {selectedDeptDisplayName}
               </p>
               {selectedDeptHours && (
-                <p className="mt-0.5 flex items-center gap-1 text-[11px] text-slate-600 leading-tight min-w-0">
+                <p className="mt-0.5 flex items-center gap-1 text-[13px] text-[#2D3B37] leading-tight min-w-0">
                   <Clock className="w-3 h-3 text-emerald-700/80 shrink-0" />
                   <span className="truncate">{selectedDeptHours}</span>
                 </p>
@@ -632,9 +632,9 @@ export default function RoutePanel({
 
       {/* Loading State */}
       {isLoadingRoute && (
-        <div className="rounded-2xl bg-white border border-slate-200 p-6 flex flex-col items-center justify-center text-center gap-2.5">
+        <div className="rounded-2xl bg-[#F7F8F5] border-[1.5px] border-[#B9C5BE] p-6 flex flex-col items-center justify-center text-center gap-2.5">
           <Loader2 className="w-7 h-7 text-[#0F766E] animate-spin" />
-          <p className="text-sm font-semibold text-slate-700">
+          <p className="text-sm font-semibold text-[#2D3B37]">
             {t(
               "กำลังคำนวณเส้นทางเดินที่สั้นที่สุด...",
               "Calculating the shortest walking route..."
@@ -673,7 +673,7 @@ export default function RoutePanel({
             <button
               type="button"
               onClick={onPickTargetTab}
-              className="min-h-[44px] px-4 rounded-xl bg-white border border-rose-200 text-rose-800 text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+              className="min-h-[44px] px-4 rounded-xl bg-[#F7F8F5] border border-rose-200 text-rose-800 text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
             >
               <span className="whitespace-nowrap">
                 {t("เลือกอาคารอื่น", "Choose another building")}
@@ -685,18 +685,18 @@ export default function RoutePanel({
 
       {/* Empty State when no target selected */}
       {!isLoadingRoute && !routeError && !routeData && (
-        <div className="rounded-2xl bg-white border border-slate-200 p-6 text-center space-y-3">
+        <div className="rounded-2xl bg-[#F7F8F5] border-[1.5px] border-[#B9C5BE] p-6 text-center space-y-3">
           <div className="w-12 h-12 rounded-2xl bg-teal-50 text-[#0F766E] mx-auto flex items-center justify-center">
             <Navigation className="w-6 h-6" />
           </div>
           <div>
-            <h3 className="font-heading text-base font-bold text-[#0F172A]">
+            <h3 className="font-heading text-base font-bold text-[#1A2421]">
               {t(
                 "เลือกอาคารเพื่อเริ่มนำทาง",
                 "Select a building to start navigation"
               )}
             </h3>
-            <p className="text-sm text-slate-500 mt-1 leading-relaxed">
+            <p className="text-sm text-[#52635D] mt-1 leading-relaxed">
               {t(
                 "แตะที่หมุดอาคารบนแผนที่ หรือเลือกจากรายชื่ออาคารในแท็บค้นหาตึก",
                 "Tap a building pin on the map or choose from the Buildings tab"
@@ -706,7 +706,7 @@ export default function RoutePanel({
           <button
             type="button"
             onClick={onPickTargetTab}
-            className="min-h-[44px] px-5 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
+            className="min-h-[44px] px-5 rounded-xl bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] text-sm font-semibold inline-flex items-center gap-2 cursor-pointer"
           >
             <span className="whitespace-nowrap">
               {t("ค้นหารายชื่อตึก", "Browse buildings")}
@@ -717,14 +717,14 @@ export default function RoutePanel({
 
       {/* Active Route Summary & Turn-by-Turn Guidance */}
       {!isLoadingRoute && !routeError && routeData && (
-        <div className="rounded-2xl bg-white border border-slate-200/80 p-5 shadow-[0_1px_3px_rgba(15,23,42,0.05)]">
+        <div className="rounded-2xl bg-[#F7F8F5] border-[1.5px] border-[#B9C5BE] p-5 shadow-2xs">
           {/* 1. Clean Typographic Header (Apple / Google Maps style) */}
           <div className="flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <p className="text-xs font-medium text-teal-700">
+              <p className="text-[13px] font-medium text-teal-700">
                 {t("เส้นทางเดินแนะนำ", "Recommended route")}
               </p>
-              <h3 className="font-heading text-lg font-bold text-slate-900 tracking-tight leading-snug mt-0.5">
+              <h3 className="font-heading text-lg font-bold text-[#1A2421] tracking-tight leading-snug mt-0.5">
                 {getBuildingName(routeData.target_building, lang)}
               </h3>
             </div>
@@ -733,16 +733,16 @@ export default function RoutePanel({
               <div className="font-heading text-xl font-bold text-teal-700 leading-none tabular-nums whitespace-nowrap">
                 {formatMinutes(roundedMin, lang)}
               </div>
-              <div className="text-xs font-medium text-slate-500 mt-1 text-right tabular-nums whitespace-nowrap">
+              <div className="text-[13px] font-medium text-[#52635D] mt-1 text-right tabular-nums whitespace-nowrap">
                 {formatDistance(roundedDist, lang)}
               </div>
             </div>
           </div>
 
           {/* Compact Neutral Metadata Row */}
-          <div className="flex items-center flex-wrap gap-2 mt-2.5 text-xs text-slate-600">
+          <div className="flex items-center flex-wrap gap-2 mt-2.5 text-[13px] text-[#2D3B37]">
             {targetBadge && (
-              <span className="inline-flex items-center gap-1.5 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium max-w-full">
+              <span className="inline-flex items-center gap-1.5 bg-slate-100 text-[#2D3B37] px-2 py-0.5 rounded-md font-medium max-w-full">
                 <span
                   className="w-1.5 h-1.5 rounded-full shrink-0"
                   style={{ backgroundColor: targetBadge.accentColor }}
@@ -754,12 +754,12 @@ export default function RoutePanel({
             )}
 
             {isWheelchairFriendly ? (
-              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
-                <Accessibility className="w-[13px] h-[13px] text-slate-500 shrink-0" />
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-[#2D3B37] px-2 py-0.5 rounded-md font-medium">
+                <Accessibility className="w-[13px] h-[13px] text-[#52635D] shrink-0" />
                 <span>{t("ทางลาดรถเข็น", "Wheelchair accessible")}</span>
               </span>
             ) : (
-              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-[#2D3B37] px-2 py-0.5 rounded-md font-medium">
                 <AlertTriangle className="w-[13px] h-[13px] text-amber-600 shrink-0" />
                 <span>
                   {t(
@@ -771,15 +771,15 @@ export default function RoutePanel({
             )}
 
             {hasCoveredWalkway && (
-              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
-                <Umbrella className="w-[13px] h-[13px] text-slate-500 shrink-0" />
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-[#2D3B37] px-2 py-0.5 rounded-md font-medium">
+                <Umbrella className="w-[13px] h-[13px] text-[#52635D] shrink-0" />
                 <span>{t("ทางมีหลังคา", "Covered")}</span>
               </span>
             )}
 
             {hasIndoorPassthrough && (
-              <span className="inline-flex items-center gap-1 bg-slate-100 text-slate-700 px-2 py-0.5 rounded-md font-medium">
-                <Building2 className="w-[13px] h-[13px] text-slate-500 shrink-0" />
+              <span className="inline-flex items-center gap-1 bg-slate-100 text-[#2D3B37] px-2 py-0.5 rounded-md font-medium">
+                <Building2 className="w-[13px] h-[13px] text-[#52635D] shrink-0" />
                 <span>{t("ผ่านชั้นล่างตึก", "Indoor path")}</span>
               </span>
             )}
@@ -790,13 +790,13 @@ export default function RoutePanel({
             <div className="mt-3.5 rounded-xl bg-amber-50/90 border border-amber-200/80 p-3 flex items-start gap-2.5">
               <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
               <div className="min-w-0 space-y-1">
-                <p className="text-xs font-semibold text-amber-900">
+                <p className="text-[13px] font-semibold text-amber-900">
                   {t(
                     "แจ้งเตือนเส้นทางปิดปรับปรุง (ระบบเลี่ยงเส้นทางให้อัตโนมัติ)",
                     "Closed path notice (automatically rerouted)"
                   )}
                 </p>
-                <ul className="space-y-0.5 text-xs text-amber-800 list-disc pl-4">
+                <ul className="space-y-0.5 text-[13px] text-amber-800 list-disc pl-4">
                   {uniqueClosureReasons.map((reason, idx) => (
                     <li key={`closure-${idx}`}>
                       {translateText(reason, lang)}
@@ -827,7 +827,7 @@ export default function RoutePanel({
                     type="button"
                     onClick={onStartNavigation}
                     aria-label={t("เริ่มนำทางด้วย GPS", "Start GPS Navigation")}
-                    className="w-full h-11 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
+                    className="w-full h-11 px-4 rounded-xl bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] text-sm font-semibold flex items-center justify-center gap-2 shadow-sm whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
                   >
                     <Navigation className="w-4 h-4 shrink-0" />
                     <span className="whitespace-nowrap">
@@ -842,7 +842,7 @@ export default function RoutePanel({
                       "จำลองเส้นทาง 3D เพื่อดูตัวอย่างการเดิน",
                       "Start 3D route tour"
                     )}
-                    className="w-full h-10 sm:h-11 px-3.5 rounded-xl bg-white hover:bg-slate-50 text-slate-800 border border-slate-200 text-sm font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2"
+                    className="w-full h-10 sm:h-11 px-3.5 rounded-xl bg-[#F1F4F0] hover:bg-[#E4EAE6] text-[#1F2E2A] border border-[#A9B7B0] hover:border-[#8A9C93] text-sm font-medium flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 focus-visible:ring-offset-2"
                   >
                     <Compass className="w-4 h-4 shrink-0 text-teal-700" />
                     <span className="whitespace-nowrap">
@@ -855,7 +855,7 @@ export default function RoutePanel({
                   type="button"
                   onClick={onStartNavigation}
                   aria-label={t("เริ่มนำทางด้วย GPS", "Start GPS Navigation")}
-                  className="w-full h-11 px-4 rounded-xl bg-teal-700 hover:bg-teal-800 text-white text-sm font-semibold flex items-center justify-center gap-2 shadow-sm transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
+                  className="w-full h-11 px-4 rounded-xl bg-[#0D665F] hover:bg-[#0A534D] text-[#F7F8F5] text-sm font-semibold flex items-center justify-center gap-2 shadow-sm whitespace-nowrap transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-700 focus-visible:ring-offset-2"
                 >
                   <Navigation className="w-4 h-4 shrink-0" />
                   <span className="whitespace-nowrap">
@@ -880,7 +880,7 @@ export default function RoutePanel({
               lang
             );
             return (
-              <div className="mt-4 relative overflow-hidden rounded-xl border border-slate-200 bg-slate-100">
+              <div className="mt-4 relative overflow-hidden rounded-xl border border-[#C1CCC6] bg-slate-100">
                 {/* eslint-disable-next-line @next/next/no-img-element */}
                 <img
                   src={targetImages[safeIdx]}
@@ -892,7 +892,7 @@ export default function RoutePanel({
                 />
                 {targetImages.length > 1 && (
                   <>
-                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-slate-900/75 text-white text-[11px] font-bold tabular-nums">
+                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded-full bg-slate-900/75 text-white text-[13px] font-bold tabular-nums">
                       {safeIdx + 1} / {targetImages.length}
                     </span>
                     <button
@@ -906,7 +906,7 @@ export default function RoutePanel({
                         })
                       }
                       aria-label={t("รูปก่อนหน้า", "Previous photo")}
-                      className="w-8 h-8 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow absolute left-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
+                      className="w-8 h-8 rounded-full bg-[#F7F8F5]/90 hover:bg-[#E7ECE8] text-[#1A2421] shadow absolute left-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
                     >
                       <ChevronLeft className="w-4 h-4" />
                     </button>
@@ -919,7 +919,7 @@ export default function RoutePanel({
                         })
                       }
                       aria-label={t("รูปถัดไป", "Next photo")}
-                      className="w-8 h-8 rounded-full bg-white/90 hover:bg-white text-slate-800 shadow absolute right-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
+                      className="w-8 h-8 rounded-full bg-[#F7F8F5]/90 hover:bg-[#E7ECE8] text-[#1A2421] shadow absolute right-2 top-1/2 -translate-y-1/2 flex items-center justify-center cursor-pointer"
                     >
                       <ChevronRight className="w-4 h-4" />
                     </button>
@@ -930,9 +930,9 @@ export default function RoutePanel({
           })()}
 
           {/* 3. Scannable Step-by-Step Vertical Timeline */}
-          <div className="border-t border-slate-100 my-4" />
+          <div className="border-t border-[#C3CEC8] my-4" />
           <div className="relative">
-            <h4 className="text-xs font-semibold uppercase tracking-wide text-slate-500 mb-3">
+            <h4 className="text-[13px] font-semibold uppercase tracking-wide text-[#52635D] mb-3">
               {t("ขั้นตอนการเดินทาง", "Directions")}
             </h4>
             <ol className="relative">
@@ -958,7 +958,7 @@ export default function RoutePanel({
                       className={`relative z-10 w-8 h-8 rounded-lg flex items-center justify-center shrink-0 ${
                         step.kind === "arrive"
                           ? "bg-teal-50 text-teal-700"
-                          : "bg-slate-100 text-slate-700"
+                          : "bg-slate-100 text-[#2D3B37]"
                       }`}
                     >
                       {step.kind === "start" ? (
@@ -978,11 +978,11 @@ export default function RoutePanel({
 
                     {/* Middle concise text */}
                     <div className="min-w-0 flex-1 pt-0.5">
-                      <p className="text-sm font-medium text-slate-900 leading-snug">
+                      <p className="text-sm font-medium text-[#1A2421] leading-snug">
                         {step.title}
                       </p>
                       {step.subtitle && (
-                        <p className="text-xs text-slate-500 mt-0.5 leading-relaxed">
+                        <p className="text-[13px] text-[#52635D] mt-0.5 leading-relaxed">
                           {step.subtitle}
                         </p>
                       )}
@@ -990,7 +990,7 @@ export default function RoutePanel({
 
                     {/* Right tabular distance */}
                     {typeof step.distanceM === "number" && step.distanceM > 0 && (
-                      <span className="text-xs font-medium text-slate-400 tabular-nums shrink-0 pt-1 whitespace-nowrap">
+                      <span className="text-[13px] font-medium text-[#52635D] tabular-nums shrink-0 pt-1 whitespace-nowrap">
                         {formatDistance(step.distanceM, lang)}
                       </span>
                     )}
@@ -1007,27 +1007,27 @@ export default function RoutePanel({
 
           {/* Specific Walkway Notes from traversed edges */}
           {edgeHighlights.length > 0 && (
-            <div className="mt-4 rounded-xl bg-slate-50 border border-slate-200/80 p-3 space-y-1.5">
-              <p className="text-xs font-semibold text-slate-700">
+            <div className="mt-4 rounded-xl bg-[#EFF2EE] border border-[#C1CCC6] p-3 space-y-1.5">
+              <p className="text-[13px] font-semibold text-[#2D3B37]">
                 {t("หมายเหตุจุดสำคัญระหว่างทาง", "Notes Along the Way")}
               </p>
               <ul className="space-y-1.5">
                 {edgeHighlights.map((edge) => (
                   <li
                     key={`edge-note-${edge.id}`}
-                    className="text-xs text-slate-600 flex items-start justify-between gap-2"
+                    className="text-[13px] text-[#2D3B37] flex items-start justify-between gap-2"
                   >
                     <span className="min-w-0">
                       {translateText(edge.instruction, lang)}
                     </span>
                     <span className="shrink-0 flex items-center gap-1">
                       {edge.is_covered && (
-                        <span className="px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-700 text-[10px] font-medium whitespace-nowrap">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-200/70 text-[#2D3B37] text-[13px] font-medium whitespace-nowrap">
                           {t("มีหลังคา", "Covered")}
                         </span>
                       )}
                       {edge.is_indoor_passthrough && (
-                        <span className="px-1.5 py-0.5 rounded bg-slate-200/70 text-slate-700 text-[10px] font-medium whitespace-nowrap">
+                        <span className="px-1.5 py-0.5 rounded bg-slate-200/70 text-[#2D3B37] text-[13px] font-medium whitespace-nowrap">
                           {t("ผ่านชั้นล่างตึก", "Indoor")}
                         </span>
                       )}
@@ -1070,13 +1070,13 @@ export default function RoutePanel({
                 <Building2 className="w-4 h-4" />
               </div>
               <div className="min-w-0">
-                <div className="flex items-center gap-1.5 text-xs font-bold text-[#0F766E]">
+                <div className="flex items-center gap-1.5 text-[13px] font-bold text-[#0F766E]">
                   <Info className="w-3.5 h-3.5 shrink-0" />
                   <span>
                     {t("คำแนะนำการเดินภายในอาคาร", "Indoor Wayfinding Guide")}
                   </span>
                 </div>
-                <p className="text-sm text-slate-800 mt-1 leading-relaxed whitespace-pre-line">
+                <p className="text-sm text-[#1A2421] mt-1 leading-relaxed whitespace-pre-line">
                   {translateMultiline(
                     routeData.target_building.indoor_guide,
                     lang
