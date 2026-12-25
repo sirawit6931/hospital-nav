@@ -35,6 +35,7 @@ export interface NavigationStep {
 }
 
 export interface ActiveNavigationProgress {
+  liveGps?: boolean;
   snappedPoint: [number, number];
   passedPath: [number, number][];
   remainingPath: [number, number][];
@@ -52,6 +53,31 @@ export interface ActiveNavigationProgress {
 }
 
 export type NavigationLang = "th" | "en";
+
+/** GPS counts down to the end of the leg. Its instruction belongs to the next vertex. */
+export function liveManeuver(progress: ActiveNavigationProgress, destination: string, lang: NavigationLang) {
+  if (!progress.liveGps || progress.hasArrived) return null;
+  const step = progress.nextStep;
+  const approaching = !step || step.direction === "arrive";
+  return {
+    approaching,
+    distanceM: Math.max(1, progress.distanceToNextTurnM),
+    direction: approaching ? "straight" as const : step.direction,
+    instruction: approaching
+      ? (lang === "en" ? "Head toward " : "มุ่งหน้าสู่") + destination
+      : step.instruction,
+  };
+}
+
+/** Do not replay a pre-turn warning after a live fix falls back across the threshold. */
+export function pendingTurnCue(
+  distance: number, nowMax: number, preMin: number, preMax: number,
+  saidNow: boolean, saidPre: boolean, liveGps: boolean
+) {
+  if (distance <= nowMax) return saidNow ? null : "turn_now";
+  if (distance < preMin || distance > preMax || saidPre || (liveGps && saidNow)) return null;
+  return "pre_turn";
+}
 
 export function classifyTurnAngle(
   prevBearing: number,
@@ -98,6 +124,20 @@ export interface RouteEdgeInterval {
   instruction?: string;
 }
 
+export function getRouteEnvironment(intervals: RouteEdgeInterval[], s: number | null) {
+  let isCovered = false;
+  let isIndoorPassthrough = false;
+  if (s !== null) {
+    for (const edge of intervals) {
+      if (s >= edge.startS - 5 && s <= edge.endS + 5) {
+        isCovered ||= edge.isCovered;
+        isIndoorPassthrough ||= edge.isIndoorPassthrough;
+      }
+    }
+  }
+  return { isCovered, isIndoorPassthrough };
+}
+
 export const SUB_TURN_GROUP_WINDOW_M = 8;
 
 export interface SampledPolylinePose {
@@ -115,6 +155,8 @@ export interface RouteProgressOptions {
   rawDistanceFromPathM?: number | null;
   /** When true, latches UI progression at the final arrival step so GPS drift never reverts earlier steps. */
   forceArrived?: boolean;
+  /** Present only for live GPS. Explicit false disables geometry-based arrival. */
+  gpsArrived?: boolean;
 }
 
 export const HEADING_DEADBAND_DEG = 8;
@@ -134,6 +176,23 @@ export interface PathAlignedHeadingResult {
   bearingDeg: number;
   isTurning: boolean;
   settled: boolean;
+}
+
+/** Limit compass influence on straight legs. Never apply this to the location arrow. */
+export function straightCameraTarget(route: number, compass: number | null, locked: boolean) {
+  if (compass === null || !Number.isFinite(compass)) return { bearing: route, locked };
+  const delta = shortestAngleDeltaDeg(route, compass);
+  const routeOnly = locked ? Math.abs(delta) >= 15 : Math.abs(delta) > 25;
+  return {
+    bearing: routeOnly ? route : (route + delta * 0.15 + 360) % 360,
+    locked: routeOnly,
+  };
+}
+
+export function smoothCameraBearing(current: number, target: number, dt: number, damping: number) {
+  const step = shortestAngleDeltaDeg(current, target) * (1 - Math.exp(-damping * dt));
+  const limit = 90 * dt;
+  return current + Math.max(-limit, Math.min(limit, step));
 }
 
 export function shortestAngleDeltaDeg(fromDeg: number, toDeg: number): number {
@@ -899,7 +958,11 @@ export function computeRouteProgress(
 
   const cum = computeCumulativeDistances(polyline);
   const totalDistanceM = cum[cum.length - 1] || 0;
-  const forceArrived = Boolean(options?.forceArrived);
+  // A one-point path may contain only the arrival instruction. Keep it neutral until verified.
+  if (options?.gpsArrived === false && steps.length === 1 && steps[0].direction === "arrive") {
+    steps = [{ ...steps[0], direction: "straight", instruction: "" }];
+  }
+  const forceArrived = options?.gpsArrived ?? Boolean(options?.forceArrived);
 
   if (polyline.length === 1) {
     const dist = calculateDistanceMeters(
@@ -908,8 +971,9 @@ export function computeRouteProgress(
       polyline[0][0],
       polyline[0][1]
     );
-    const arrived = forceArrived || dist <= arrivalThresholdM;
+    const arrived = options?.gpsArrived ?? (forceArrived || dist <= arrivalThresholdM);
     return {
+      liveGps: options?.gpsArrived !== undefined,
       snappedPoint: polyline[0],
       passedPath: [polyline[0]],
       remainingPath: [polyline[0]],
@@ -968,7 +1032,7 @@ export function computeRouteProgress(
         ? options.rawDistanceFromPathM
         : 0;
     const remainingM = Math.max(0, totalDistanceM - traveledDistanceM);
-    hasArrived = remainingM <= arrivalThresholdM;
+    hasArrived = options.gpsArrived ?? (remainingM <= arrivalThresholdM);
   } else {
     const proj = projectPointOntoPolyline(point, polyline, cum);
     bestDistM = proj.distanceFromRouteMeters;
@@ -994,8 +1058,8 @@ export function computeRouteProgress(
       polyline[polyline.length - 1][1]
     );
     const remainingM = Math.max(0, totalDistanceM - traveledDistanceM);
-    hasArrived =
-      directDistToEnd <= arrivalThresholdM || remainingM <= arrivalThresholdM;
+    hasArrived = options?.gpsArrived ??
+      (directDistToEnd <= arrivalThresholdM || remainingM <= arrivalThresholdM);
   }
 
   const remainingDistanceM = Math.max(0, totalDistanceM - traveledDistanceM);
@@ -1010,16 +1074,21 @@ export function computeRouteProgress(
   ];
 
   // Determine active step index based on traveled distance
+  // Keep the current turn available for the last GPS fix and its turn-now cue.
+  const advanceMarginM = options?.gpsArrived === undefined ? 2 : 0;
   let activeStepIndex = steps.length - 1;
   if (!hasArrived) {
     for (let s = 0; s < steps.length - 1; s++) {
-      if (traveledDistanceM < steps[s].turnDistanceM - 2) {
+      if (traveledDistanceM < steps[s].turnDistanceM - advanceMarginM) {
         activeStepIndex = s;
         break;
       }
     }
   }
 
+  if (options?.gpsArrived === false && steps[activeStepIndex].direction === "arrive") {
+    activeStepIndex = Math.max(0, activeStepIndex - 1);
+  }
   const activeStep = steps[activeStepIndex];
   const nextStep =
     activeStepIndex < steps.length - 1 ? steps[activeStepIndex + 1] : null;
@@ -1028,6 +1097,7 @@ export function computeRouteProgress(
     : Math.max(0, Math.round(activeStep.turnDistanceM - traveledDistanceM));
 
   return {
+    liveGps: options?.gpsArrived !== undefined,
     snappedPoint: bestProjected,
     passedPath,
     remainingPath,

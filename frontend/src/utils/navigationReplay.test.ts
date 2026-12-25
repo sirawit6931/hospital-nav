@@ -1,6 +1,8 @@
 import { after, describe, it } from "node:test";
 import assert from "node:assert/strict";
 import {
+  beginStartGuard,
+  gpsNotice,
   QR_ANCHOR_RELEASE_MOVE_M,
   createHospitalGpsFilter,
   type RouteLockState,
@@ -9,9 +11,14 @@ import { createDeviceMotionStepDetector } from "./stepDetector";
 import {
   buildActiveNavigationSteps,
   computeRouteProgress,
+  liveManeuver,
+  pendingTurnCue,
+  straightCameraTarget,
+  smoothCameraBearing,
   extractRouteEdgeIntervals,
   samplePointAtDistance,
 } from "../lib/navigation";
+import { formatTourSpeechByVerbosity } from "../lib/speechText";
 import { calculateDistanceMeters } from "../lib/hospital";
 import type { MapNode, RouteResponse } from "../lib/api";
 import {
@@ -606,10 +613,9 @@ describe("Phase 3 Deterministic GPS Trace Replay Benchmark Suite", () => {
     assert.equal(rWakeOn.accepted, true);
     assert.equal(rWakeOn.isTeleportRejected, false);
     assert.equal(rWakeOn.routeLockState, "ON_PATH_LOCKED");
-    assert.ok(
-      (rWakeOn.lockedProgressS ?? 0) >= 44,
-      `First wake fix after 30s gap must advance substantially without lockup, got s=${rWakeOn.lockedProgressS}`
-    );
+    assert.equal(rWakeOn.isHeld, true);
+    assert.equal(rWakeOn.confirmedProgressS, rStartOn.confirmedProgressS);
+    assert.equal(rWakeOn.shouldReroute, false);
 
     // Follow-up fixes converge cleanly onto s ≈ 64m
     let lastOn = rWakeOn;
@@ -848,4 +854,212 @@ describe("Phase 3 Helpers: Session Persistence (TTL / Schema) & In-App Browser D
       null
     );
   });
+});
+
+describe("Phase 1 indoor GPS replay", () => {
+  function replay(indoor = false, covered = false) {
+    const route = [offsetLatLng(0, 0), offsetLatLng(120, 0)];
+    const routeIntervals = [{ startS: 0, endS: 50, isCovered: covered, isIndoorPassthrough: indoor }];
+    const filter = createHospitalGpsFilter();
+    let nowMs = 1_810_000_000_000;
+    const sample = (north: number, east = 0, accuracy = 8, gap = 1000) => {
+      nowMs += gap;
+      const [lat, lng] = offsetLatLng(north, east);
+      return filter.process({ lat, lng, accuracy, timestamp: nowMs },
+        { activeRoutePath: route, routeIntervals, isNavigating: true, nowMs });
+    };
+    return { sample, filter };
+  }
+
+  it("holds a stationary user under a roof for 60s without phantom progress or arrival", () => {
+    const { sample } = replay(false, true);
+    const start = sample(30);
+    for (let i = 0; i < 60; i++) {
+      const r = sample(i % 2 ? 36 : 32, i % 2 ? 11 : -10, i % 3 ? 50 : 65);
+      assert.equal(r.displayProgressS, start.displayProgressS);
+      assert.equal(r.confirmedProgressS, start.confirmedProgressS);
+      assert.equal(r.routeLockState, "ON_PATH_LOCKED");
+      assert.equal(r.hasArrived || r.shouldReroute, false);
+    }
+  });
+
+  it("requires sustained good evidence for a covered detour, then clears retry permission on stale data", () => {
+    const { sample, filter } = replay(false, true);
+    sample(25);
+    for (let i = 0; i < 6; i++) {
+      const r = sample(27, 25);
+      assert.equal(r.shouldReroute, false);
+      assert.equal(r.routeLockState, "ON_PATH_LOCKED");
+    }
+    const detour = sample(27, 25);
+    assert.equal(detour.shouldReroute, true);
+    assert.equal(filter.canRetryReroute(detour.timestamp), true);
+    filter.markSignalStale();
+    assert.equal(filter.canRetryReroute(detour.timestamp + 1000), false);
+    assert.equal(sample(27, 25).shouldReroute, false);
+  });
+
+  it("detects the outdoor exit despite stale indoor progress and reroutes for a real detour", () => {
+    const { sample } = replay(true, true);
+    sample(40);
+    const wake = sample(62, 24, 8, 20000);
+    assert.equal(wake.isHeld, true);
+    assert.equal(wake.shouldReroute, false);
+    let requests = 0;
+    for (let i = 0; i < 7; i++) {
+      const r = sample(62 + i, 24);
+      if (i === 0) assert.equal(r.shouldReroute, false);
+      if (r.shouldReroute) requests++;
+    }
+    assert.equal(requests, 1);
+  });
+
+  it("requires three consistent moderate fixes after an outage, even without step events", () => {
+    const { sample } = replay();
+    const first = sample(10);
+    sample(45, 0, 80);
+    for (const distance of [70, 20, 21]) {
+      const r = sample(distance, 0, 20);
+      assert.equal(r.isHeld, true);
+      assert.equal(r.confirmedProgressS, first.confirmedProgressS);
+      assert.equal(r.shouldReroute, false);
+    }
+    const recovered = sample(22, 0, 20);
+    assert.equal(recovered.recovering, false);
+    assert.ok(recovered.confirmedProgressS! > first.confirmedProgressS!);
+  });
+
+  it("accepts a real reversal after PDR and sends a decreasing display target", () => {
+    const { sample, filter } = replay();
+    const first = sample(65);
+    filter.applyPdrStep(0.65, first.timestamp + 500);
+    for (const s of [51, 50]) assert.equal(sample(s).confirmedProgressS, first.confirmedProgressS);
+    const reverse = sample(49);
+    assert.ok(reverse.confirmedProgressS! < first.confirmedProgressS!);
+    assert.ok(reverse.displayProgressS! < first.displayProgressS!);
+    assert.equal(reverse.routeLockState, "ON_PATH_LOCKED");
+  });
+
+  it("navigates to the entrance by reliable GPS alone for wheelchair and slow-walker speeds", () => {
+    for (const speed of [1.3, 0.25]) {
+      const { sample } = replay();
+      let r = sample(0);
+      for (let s = speed; s <= 120; s += speed) {
+        r = sample(s);
+        if (s > 30) assert.ok(r.confirmedProgressS! > 20);
+        assert.equal(r.shouldReroute, false);
+        if (s < 110) assert.equal(r.hasArrived, false);
+      }
+      assert.equal(r.hasArrived, true);
+    }
+  });
+});
+
+describe("Hospital field navigation regressions", () => {
+  const path = [ORIGIN, offsetLatLng(40, 0), offsetLatLng(40, -135), offsetLatLng(90, -135)];
+  const route = buildMockRoute(path, 225);
+  const landmarks = [1, 2].map(i => ({
+    id: String(i), lat: path[i][0], lng: path[i][1], radiusM: 4,
+    nameTh: i === 1 ? "อาคารเก่า" : "อาคารใหม่", nameEn: i === 1 ? "Old" : "New",
+    colorTh: null, colorEn: null, colorHex: "#ffffff",
+  }));
+  for (const lang of ["th", "en"] as const) {
+    it("pairs countdown, direction, landmark and pending destination in " + lang, () => {
+      const steps = buildActiveNavigationSteps(route, lang, "Target", landmarks);
+      const turn = steps[1].turnDistanceM;
+      const progress = (s: number, gpsArrived: boolean | undefined) =>
+        computeRouteProgress(ORIGIN, path, steps, 5, { lockedProgressS: s, gpsArrived })!;
+      const cueAt = (s: number) => liveManeuver(progress(s, false), "Target", lang)!;
+      assert.equal(steps[1].direction, "left");
+      assert.match(steps[1].instruction, /Old|อาคารเก่า/);
+      for (const remaining of [135, 95, 20, 2.1, 2, 1, 0.4]) {
+        const cue = cueAt(Math.max(steps[1].startDistanceM, turn - remaining));
+        assert.equal(cue.distanceM, Math.max(1, Math.round(remaining)));
+        assert.equal(cue.direction, "right");
+        assert.match(cue.instruction, lang === "th" ? /เลี้ยวขวา.*อาคารใหม่/ : /Turn right.*New/);
+        assert.doesNotMatch(cue.instruction, /Old|อาคารเก่า/);
+      }
+      assert.equal(cueAt(turn).approaching, true);
+      const end = steps.at(-1)!.startDistanceM;
+      assert.equal(cueAt(end).distanceM, 1);
+      assert.equal(cueAt(end).instruction, lang === "th" ? "มุ่งหน้าสู่Target" : "Head toward Target");
+      assert.equal(liveManeuver(progress(end, true), "Target", lang), null);
+      assert.equal(progress(turn - 1, undefined).activeStepIndex, 2);
+      assert.equal(liveManeuver(progress(turn - 1, undefined), "Target", lang), null);
+      const plain = buildActiveNavigationSteps(route, lang);
+      assert.doesNotMatch(plain[2].instruction, /ใกล้|near/i);
+    });
+
+    it("keeps the final turn cue on 6 → 1 m and suppresses repeated speech in " + lang, () => {
+      const said = new Set<string>();
+      for (const distance of [19, 6, 1, 1, 7]) {
+        const kind = pendingTurnCue(distance, 5, 6, 18, said.has("turn_now"), said.has("pre_turn"), true);
+        if (kind) {
+          assert.ok(!said.has(kind));
+          said.add(kind);
+          const phrase = formatTourSpeechByVerbosity({
+            kind, lang, direction: "right", distanceM: distance, verbosity: "full",
+          });
+          assert.match(phrase!, lang === "th" ? /ขวา/ : /right/i);
+        }
+      }
+      assert.deepEqual([...said], ["pre_turn", "turn_now"]);
+      assert.equal(pendingTurnCue(8, 5, 6, 18, true, false, true), null);
+    });
+  }
+
+  it("shows the start guard once and never alongside weak signal or after reroute", () => {
+    assert.equal(beginStartGuard(25, 0), null);
+    assert.equal(beginStartGuard(Infinity, 0), null);
+    const initial = { guard: beginStartGuard(25.1, 42), weak: false };
+    assert.ok(initial.guard);
+    assert.ok(gpsNotice(initial, { accuracy: 20.1, confirmedS: 57 }).guard);
+    assert.equal(gpsNotice(initial, { accuracy: 20 }).guard, null);
+    assert.equal(gpsNotice(initial, { accuracy: 35, confirmedS: 57.1 }).guard, null);
+    const weak = gpsNotice(initial, { weak: true });
+    assert.deepEqual(weak, { weak: true, guard: null });
+    const resumed = gpsNotice(weak, { weak: false });
+    assert.equal(gpsNotice(resumed, { accuracy: 23, confirmedS: 50 }).guard, null);
+    const rerouted = gpsNotice(initial, "reroute");
+    assert.equal(gpsNotice(rerouted, { accuracy: 35, confirmedS: 0 }).guard, null);
+    assert.ok(gpsNotice(rerouted, { start: beginStartGuard(35, 0) }).guard);
+  });
+
+  it("suppresses sustained compass bias and eases across both thresholds", () => {
+    for (const bias of [-60, -45, 45, 60]) {
+      const target = straightCameraTarget(90, 90 + bias, false);
+      assert.deepEqual(target, { bearing: 90, locked: true });
+      let current = 90 + bias;
+      for (let frame = 0; frame < 90; frame++) {
+        const next = smoothCameraBearing(current, target.bearing, 1 / 60, 4.6);
+        assert.ok(Math.abs(current - next) <= 1.5);
+        current = next;
+      }
+      assert.ok(Math.abs(current - 90) < 5);
+    }
+    assert.equal(straightCameraTarget(0, 25, false).bearing, 3.75);
+    assert.equal(straightCameraTarget(0, 15, true).locked, true);
+    assert.equal(straightCameraTarget(0, 14, true).locked, false);
+    assert.ok(Math.abs(straightCameraTarget(359, 1, false).bearing - 359.3) < 0.001);
+    assert.ok(smoothCameraBearing(359, 1, 1 / 60, 4.6) > 359);
+  });
+
+  for (const [accuracy, before] of [[15, 35.314], [20, 34.162], [25, 33.733], [30, 33.163]]) {
+    it("checks corner lag at 1 Hz and a 60 s stop, accuracy " + accuracy, () => {
+      const filter = createHospitalGpsFilter();
+      const turnPath = [ORIGIN, offsetLatLng(36, 0), offsetLatLng(36, 50)];
+      const read = (i: number, north: number) => {
+        const timestamp = 100000 + i * 1000;
+        const [lat, lng] = offsetLatLng(north, 0);
+        return filter.process({ lat, lng, accuracy: i ? accuracy : 8, timestamp },
+          { activeRoutePath: turnPath, isNavigating: true, nowMs: timestamp }).confirmedProgressS!;
+      };
+      for (let i = 0; i < 30; i++) read(i, i * 1.2);
+      const atTurn = read(30, 36);
+      if (accuracy === 15) assert.ok(Math.abs(atTurn - before) < 0.01);
+      else assert.ok(atTurn > before + 0.2 && atTurn <= 36);
+      const stopped = Array.from({ length: 60 }, (_, i) => read(i + 31, 36 - (i % 2) * 0.2)).slice(5);
+      assert.ok(Math.max(...stopped) - Math.min(...stopped) < 0.1);
+    });
+  }
 });

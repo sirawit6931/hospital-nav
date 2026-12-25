@@ -653,6 +653,22 @@ export function calculateBearing(
   return (toDeg(Math.atan2(y, x)) + 360) % 360;
 }
 
+/** Follow the route when the phone cannot supply a stable walking direction.
+ * A bounded circular correction avoids flipping at the +/-180 degree seam.
+ */
+export function navigationCameraBearing(
+  routeDeg: number,
+  sensorDeg: number | null,
+  sheltered: boolean,
+  stationary: boolean,
+  unstable: boolean
+): number {
+  if (sensorDeg === null || !Number.isFinite(sensorDeg) || stationary || unstable) return routeDeg;
+  if (!sheltered) return sensorDeg;
+  const error = (sensorDeg - routeDeg) * Math.PI / 180;
+  return (routeDeg + 12 * Math.sin(error) + 360) % 360;
+}
+
 export type CompassHeadingSource = "webkit" | "absolute" | "fallback";
 
 export interface ExtractedCompassHeading {

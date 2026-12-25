@@ -210,6 +210,14 @@ describe("Progressive-Enhancement Step-Detection PDR Engine", () => {
     // Outdoor good GPS (8m) returns at s = 22m (3m behind PDR's 25m -> small forward overshoot)
     t += 1000;
     const pRecover = offsetLatLng(22, 0);
+    const first = filter.process(
+      { lat: pRecover[0], lng: pRecover[1], accuracy: 8, timestamp: t },
+      { activeRoutePath: L_ROUTE, isNavigating: true }
+    );
+    assert.equal(first.isHeld, true);
+    assert.equal(first.confirmedProgressS, r0.confirmedProgressS);
+    assert.ok(filter.getPdrDiagnostics().unverifiedAdvanceM > 14);
+    t += 1000;
     const rRecover = filter.process(
       { lat: pRecover[0], lng: pRecover[1], accuracy: 8, timestamp: t },
       { activeRoutePath: L_ROUTE, isNavigating: true }

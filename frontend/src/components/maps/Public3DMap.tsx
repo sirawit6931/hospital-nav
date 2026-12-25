@@ -49,6 +49,7 @@ import {
   calculateDistanceMeters,
   createGeoJsonCircle,
   getTeardropPinMetrics,
+  navigationCameraBearing,
   smoothPathWithFillets,
 } from "@/lib/hospital";
 import { buildPublicWalkwayFeatures, publicWalkwayPaint } from "@/utils/publicWalkways";
@@ -71,6 +72,8 @@ import {
 import {
   computeCumulativeDistances,
   computePathAlignedHeading,
+  straightCameraTarget,
+  smoothCameraBearing,
   samplePointAndBearingAtDistance,
   type ActiveNavigationProgress,
 } from "@/lib/navigation";
@@ -78,7 +81,6 @@ import ActiveNavigationOverlay from "@/components/ActiveNavigationOverlay";
 import LanguageToggle from "@/components/LanguageToggle";
 import { useLanguage } from "@/contexts/LanguageContext";
 import {
-  PDR_MAX_UNVERIFIED_ADVANCE_M,
   type GpsSignalTier,
   type RouteLockState,
 } from "@/utils/gpsFilter";
@@ -116,6 +118,7 @@ export interface LiveLockedRoutePose {
   displayCoords: [number, number];
   compassHeadingDeg: number | null;
   fallbackHeadingDeg?: number | null;
+  sheltered?: boolean;
   closestPointOnRoute?: [number, number] | null;
   offPathDistanceM?: number;
   isStationary: boolean;
@@ -141,7 +144,7 @@ export interface Public3DMapLiveController {
     }
   ) => void;
   updateLockedRouteTarget: (pose: LiveLockedRoutePose) => void;
-  updateCompassHeading: (headingDeg: number) => void;
+  updateCompassHeading: (headingDeg: number, unstable?: boolean) => void;
   notifyPdrWalkingState: (state: {
     isWalking: boolean;
     hasConfirmedPdr: boolean;
@@ -1522,6 +1525,9 @@ function Public3DMap({
     bearingInitialized: boolean;
     isTurning: boolean;
     cameraCompassRotating: boolean;
+    routeOnly: boolean;
+    sheltered: boolean;
+    compassUnstable: boolean;
     compassHeadingDeg: number | null;
     fallbackHeadingDeg: number | null;
     isStationary: boolean;
@@ -1554,6 +1560,9 @@ function Public3DMap({
     bearingInitialized: false,
     isTurning: false,
     cameraCompassRotating: false,
+    routeOnly: false,
+    sheltered: false,
+    compassUnstable: false,
     compassHeadingDeg: null,
     fallbackHeadingDeg: null,
     isStationary: false,
@@ -1591,6 +1600,9 @@ function Public3DMap({
       g.bearingInitialized = false;
       g.isTurning = false;
       g.cameraCompassRotating = false;
+      g.routeOnly = false;
+      g.sheltered = false;
+      g.compassUnstable = false;
       g.estimatedSpeedMps = 0;
       g.lastProgressAdvanceAt = 0;
       g.coastingActive = false;
@@ -2247,25 +2259,41 @@ function Public3DMap({
           );
 
           const isHeadingUpActive = headingUpModeRef.current;
-          const desiredCameraBearing = !isHeadingUpActive
-            ? 0
-            : hasLiveCompass
-              ? (state.compassHeadingDeg as number)
-              : state.fallbackHeadingDeg !== null &&
-                  Number.isFinite(state.fallbackHeadingDeg)
-                ? state.fallbackHeadingDeg
-                : cameraBearingDeg;
+          // Check both sides of the current leg to catch bends made of small turns.
+          const straight = isHeadingUpActive && !state.isTurning &&
+            !routeTurnDistancesRef.current.some(s => Math.abs(s - state.displayS) < 4) &&
+            Math.abs(shortestAngleDiffDeg(
+              samplePointAndBearingAtDistance(path, cum, state.displayS - 5).bearingDeg,
+              samplePointAndBearingAtDistance(path, cum, state.displayS + 5).bearingDeg
+            )) < 15;
+          const unreliable = state.compassUnstable || state.signalTier === "weak";
+          const compass = hasLiveCompass ? state.compassHeadingDeg : state.fallbackHeadingDeg;
+          let desiredCameraBearing = 0;
+          if (straight) {
+            const target = straightCameraTarget(
+              cameraBearingDeg, unreliable || state.isStationary ? null : compass, state.routeOnly
+            );
+            state.routeOnly = target.locked;
+            desiredCameraBearing = target.bearing;
+          } else {
+            state.routeOnly = false;
+            if (isHeadingUpActive) {
+              desiredCameraBearing = navigationCameraBearing(
+                cameraBearingDeg, compass, state.sheltered, state.isStationary, unreliable
+              );
+            }
+          }
 
           const curBearing = map.getBearing();
           const bearingDiff = shortestAngleDiffDeg(curBearing, desiredCameraBearing);
           let smoothBearing = curBearing;
 
           if (isHeadingUpActive && hasLiveCompass) {
-            // Target hysteresis: stay rock-steady within 2.8 deg deadband while standing still,
-            // then smoothly converge to < 0.4 deg once user turns physically.
+            // A biased target must not leave the camera outside the route deadband.
             if (
               !state.cameraCompassRotating &&
-              Math.abs(bearingDiff) < CAMERA_COMPASS_DEADBAND_DEG
+              Math.abs(bearingDiff) < (straight ? 5 : CAMERA_COMPASS_DEADBAND_DEG) &&
+              (!straight || Math.abs(shortestAngleDiffDeg(curBearing, cameraBearingDeg)) <= 5)
             ) {
               smoothBearing = curBearing;
               cameraCompassSettled = true;
@@ -2275,9 +2303,9 @@ function Public3DMap({
               cameraCompassSettled = true;
             } else {
               state.cameraCompassRotating = true;
-              const bearingAlpha =
-                1 - Math.exp(-CAMERA_COMPASS_DAMPING_SPEED * dt);
-              smoothBearing = curBearing + bearingDiff * bearingAlpha;
+              smoothBearing = smoothCameraBearing(
+                curBearing, desiredCameraBearing, dt, CAMERA_COMPASS_DAMPING_SPEED
+              );
               cameraCompassSettled = false;
             }
           } else {
@@ -2286,8 +2314,7 @@ function Public3DMap({
               smoothBearing = desiredCameraBearing;
               cameraCompassSettled = true;
             } else {
-              const bearingAlpha = 1 - Math.exp(-CHASE_BEARING_DAMPING_SPEED * dt);
-              smoothBearing = curBearing + bearingDiff * bearingAlpha;
+              smoothBearing = smoothCameraBearing(curBearing, desiredCameraBearing, dt, CHASE_BEARING_DAMPING_SPEED);
               cameraCompassSettled = false;
             }
           }
@@ -2645,7 +2672,6 @@ function Public3DMap({
         const nowPerf = performance.now();
         const targetS = pose.targetS as number;
         const prevTargetS = g.targetS;
-        const prevDisplayS = g.displayS;
         const wasInitialized = g.initialized;
 
         g.active = true;
@@ -2653,23 +2679,14 @@ function Public3DMap({
         g.coastingActive = false;
         g.coastedDistanceM = 0;
 
-        // Only hold displayS smoothly against small PDR overshoot — never let unverified
-        // visual dead-reckoning coasting overwrite the authoritative filter targetS.
+        // The GPS filter owns reverse-walking hysteresis, including after PDR.
+        g.targetS = targetS;
         if (!wasInitialized) {
-          g.targetS = targetS;
           g.displayS = targetS;
           g.initialized = true;
           g.lastReportedDisplayS = targetS;
           g.lastProgressAdvanceAt = nowPerf;
           onLiveDisplaySChangeRef.current?.(targetS);
-        } else if (
-          g.pdrHasConfirmedWalking &&
-          targetS < prevDisplayS &&
-          prevDisplayS - targetS <= PDR_MAX_UNVERIFIED_ADVANCE_M + 1.0
-        ) {
-          g.targetS = prevDisplayS;
-        } else {
-          g.targetS = targetS;
         }
 
         if (
@@ -2699,6 +2716,7 @@ function Public3DMap({
         }
 
         g.compassHeadingDeg = pose.compassHeadingDeg;
+        if (pose.sheltered !== undefined) g.sheltered = pose.sheltered;
         g.fallbackHeadingDeg = pose.fallbackHeadingDeg ?? null;
         g.isStationary = pose.isStationary;
         g.followCamera = Boolean(pose.followCamera);
@@ -2708,10 +2726,11 @@ function Public3DMap({
 
         ensureLiveGlideRunning();
       },
-      updateCompassHeading: (headingDeg) => {
+      updateCompassHeading: (headingDeg, unstable) => {
         if (!Number.isFinite(headingDeg)) return;
         const g = liveGlideRef.current;
         g.compassHeadingDeg = headingDeg;
+        if (unstable !== undefined) g.compassUnstable = unstable;
         userHeadingDegRef.current = headingDeg;
 
         if (g.active) {
@@ -2755,9 +2774,7 @@ function Public3DMap({
           g.coastingActive = false;
           g.coastedDistanceM = 0;
           g.estimatedSpeedMps = 0;
-          if (g.initialized && g.displayS > g.targetS) {
-            g.targetS = g.displayS;
-          }
+          // Keep the latest filter target, even when it is behind the arrow.
         }
       },
       setNextExitCenter: (coords) => {
@@ -4004,6 +4021,7 @@ function Public3DMap({
       ) {
         return;
       }
+      followUserRef.current = false;
       stopCompassCameraLoopRef.current();
       liveGlideRef.current.followCamera = false;
       onChangeFollowUserRef.current(false);
@@ -4013,6 +4031,7 @@ function Public3DMap({
     map.on("rotatestart", (e) => {
       if (!e.originalEvent) return;
       userInteractedSinceQrFocusRef.current = true;
+      followUserRef.current = false;
       stopCompassCameraLoopRef.current();
       liveGlideRef.current.followCamera = false;
       onChangeFollowUserRef.current(false);
@@ -5700,6 +5719,8 @@ function Public3DMap({
       const livePose = latestLivePoseRef.current;
       const startCoords = livePose?.coords ?? displayOriginCoords;
       const resolvedHeading =
+        (nextMode === "live" && routeLockStateRef.current === "ON_PATH_LOCKED"
+          ? navProgress?.currentSegmentBearingDeg : null) ??
         liveGlideRef.current.compassHeadingDeg ??
         livePose?.headingDeg ??
         (nextMode === "sim"
@@ -5778,6 +5799,8 @@ function Public3DMap({
       const livePose = latestLivePoseRef.current;
       const targetCoords = livePose?.coords ?? displayOriginCoordsRef.current;
       const resolvedHeading =
+        (!isSimulatingWalkRef.current && routeLockStateRef.current === "ON_PATH_LOCKED"
+          ? navProgress?.currentSegmentBearingDeg : null) ??
         liveGlideRef.current.compassHeadingDeg ??
         livePose?.headingDeg ??
         (isSimulatingWalkRef.current
@@ -5829,6 +5852,8 @@ function Public3DMap({
     const livePose = latestLivePoseRef.current;
     const targetCoords = livePose?.coords ?? displayOriginCoords;
     const targetBearing =
+      (!isSimulatingWalk && routeLockStateRef.current === "ON_PATH_LOCKED"
+        ? navProgress?.currentSegmentBearingDeg : null) ??
       liveGlideRef.current.compassHeadingDeg ??
       livePose?.headingDeg ??
       (isSimulatingWalk
@@ -5857,7 +5882,7 @@ function Public3DMap({
       center: [lookAhead[1], lookAhead[0]],
       zoom: navCam.zoom,
       pitch: navCam.pitch,
-      bearing: targetBearing,
+      bearing: isSimulatingWalk || headingUpModeRef.current ? targetBearing : 0,
       padding: navCam.padding,
       duration: 550,
       easing: CUBIC_EASE_OUT,
@@ -5869,7 +5894,7 @@ function Public3DMap({
   // Smooth real-time camera follow while walking (simulation uses rAF jumpTo via liveControllerRef to avoid overlapping easeTo)
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !mapReady || !followUser || isPreviewingRoute) return;
+    if (!map || !mapReady || !followUser || !followUserRef.current || isPreviewingRoute) return;
     if (isNavigating) {
       // During walk simulation or locked live 60 FPS glide, rAF drives the camera via jumpTo without collision
       if (isSimulatingWalk || liveGlideRef.current.active) return;
@@ -5888,7 +5913,7 @@ function Public3DMap({
         mapViewModeRef.current
       );
       const targetNavBearing = headingUpModeRef.current
-        ? (liveGlideRef.current.compassHeadingDeg ?? userHeadingDeg)
+        ? (routeLockState === "ON_PATH_LOCKED" ? navProgress?.currentSegmentBearingDeg ?? userHeadingDeg : liveGlideRef.current.compassHeadingDeg ?? userHeadingDeg)
         : 0;
       const lookAhead = offsetCoordsAlongBearing(
         displayOriginCoords,
@@ -5911,6 +5936,8 @@ function Public3DMap({
     });
   }, [
     displayOriginCoords,
+    routeLockState,
+    navProgress?.currentSegmentBearingDeg,
     followUser,
     isNavigating,
     isPreviewingRoute,

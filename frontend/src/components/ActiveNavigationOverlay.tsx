@@ -32,9 +32,10 @@ import {
 } from "lucide-react";
 import type { Department, MapNode } from "@/lib/api";
 import { normalizeFloorInfo } from "@/lib/departmentGrouping";
-import type {
-  ActiveNavigationProgress,
-  NavDirectionKind,
+import {
+  liveManeuver,
+  type ActiveNavigationProgress,
+  type NavDirectionKind,
 } from "@/lib/navigation";
 import { useLanguage } from "@/contexts/LanguageContext";
 import {
@@ -274,6 +275,7 @@ function ActiveNavigationOverlay({
 
   const canOpenArrivalGuide = Boolean(hasArrived && onOpenArrivalGuide);
 
+  const liveCue = isManualStepMode ? null : liveManeuver(navProgress, displayTargetName, lang);
   const showUpcomingTurn =
     !isManualStepMode &&
     !hasArrived &&
@@ -284,18 +286,15 @@ function ActiveNavigationOverlay({
   const isManualArrivalStep =
     isManualStepMode && activeStep.direction === "arrive";
 
-  const bannerDirection: NavDirectionKind = isManualStepMode
-    ? activeStep.direction
-    : hasArrived
+  const displayedStep = showUpcomingTurn && nextStep ? nextStep : activeStep;
+  const bannerDirection: NavDirectionKind = hasArrived && !isManualStepMode
     ? "arrive"
-    : showUpcomingTurn && nextStep
-    ? nextStep.direction
-    : activeStep.direction;
+    : liveCue?.direction ?? displayedStep.direction;
 
-  const nextTurnDist = Math.max(1, distanceToNextTurnM);
+  const nextTurnDist = liveCue?.distanceM ?? Math.max(1, distanceToNextTurnM);
   const bannerHeadline = isManualStepMode
     ? isManualArrivalStep
-      ? t("ถึงจุดหมายปลายทาง", "Destination")
+      ? t("จุดหมายปลายทาง", "Destination")
       : activeStep.segmentLengthM > 0
       ? t(
           `ระยะ ${formatDistance(Math.round(activeStep.segmentLengthM), "th")}`,
@@ -309,21 +308,15 @@ function ActiveNavigationOverlay({
         `In ${formatDistance(nextTurnDist, "en")}`
       );
 
-  const rawInstruction = isManualStepMode
-    ? isManualArrivalStep
-      ? displayTargetName
-      : activeStep.instruction
-    : hasArrived
+  const rawInstruction = isManualArrivalStep || (!isManualStepMode && hasArrived)
     ? displayTargetName
-    : showUpcomingTurn && nextStep
-    ? nextStep.instruction
-    : activeStep.instruction;
+    : liveCue?.instruction ?? displayedStep.instruction;
   const bannerInstruction = humanizeInstruction(rawInstruction);
-  const conciseTurnAction = getConciseTurnAction(
-    bannerDirection,
-    lang,
-    hasArrived || isManualArrivalStep
-  );
+  const conciseTurnAction = liveCue?.approaching
+    ? t("มุ่งหน้าสู่จุดหมาย", "Head toward destination")
+    : isManualArrivalStep
+      ? t("จุดหมาย", "Destination")
+      : getConciseTurnAction(bannerDirection, lang, hasArrived);
 
   const arrivalTimeText = formatArrivalClock(remainingMinutes);
 
@@ -354,10 +347,12 @@ function ActiveNavigationOverlay({
   // Hide footer strip completely on arrival or on the final step
   const showTourFooter =
     !hasArrived && !isAtLastStep && Boolean(nextStep || dedupedNearbyLabel);
+  const footerStep = liveCue ? null : nextStep;
+  const showStartGuard = showLowAccuracyStartGuard && !showWeakSignalPill && !gpsUnavailableReason;
   const showRealNavFooter =
     !hasArrived &&
     !isAtLastStep &&
-    Boolean(nextStep || dedupedNearbyLabel);
+    Boolean(footerStep || dedupedNearbyLabel);
 
   return (
     <>
@@ -688,17 +683,17 @@ function ActiveNavigationOverlay({
                 ) : (
                   showRealNavFooter && (
                     <div className="bg-[#084440] px-3.5 py-1.5 text-xs text-teal-100/95 flex items-center justify-between gap-2 border-t border-white/10">
-                      {nextStep ? (
+                      {footerStep ? (
                         <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
                           <span className="text-teal-200/80 shrink-0">
                             {t("ถัดไป:", "Next:")}
                           </span>
                           <DirectionIcon
-                            kind={nextStep.direction}
+                            kind={footerStep.direction}
                             className="w-3.5 h-3.5 text-white shrink-0"
                           />
                           <span className="truncate font-medium text-white">
-                            {nextStep.title}
+                            {footerStep.title}
                           </span>
                         </span>
                       ) : (
@@ -736,7 +731,7 @@ function ActiveNavigationOverlay({
               Boolean(gpsUnavailableReason) &&
               Boolean(onEnableManualStepMode)) ||
             (!isManualStepMode &&
-              showLowAccuracyStartGuard &&
+              showStartGuard &&
               Boolean(onChooseManualOrigin))) && (
             <div className="mt-2 flex flex-col items-center gap-1.5">
               {isOffline && (
@@ -756,30 +751,34 @@ function ActiveNavigationOverlay({
               )}
 
               {!isManualStepMode &&
-                gpsUnavailableReason &&
+                (gpsUnavailableReason || showWeakSignalPill) &&
                 onEnableManualStepMode && (
                   <div
                     role="status"
                     aria-live="polite"
-                    className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-teal-200 text-slate-700 text-xs pl-3 pr-1.5 py-1 shadow-md max-w-full"
+                    className="pointer-events-auto inline-flex min-w-0 flex-wrap justify-center items-center gap-1.5 rounded-2xl bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-teal-200 text-slate-700 text-xs pl-3 pr-1.5 py-1 shadow-md max-w-full"
                   >
-                    <ListOrdered className="w-3.5 h-3.5 text-teal-700 shrink-0" />
-                    <span className="truncate">
+                    {gpsUnavailableReason
+                      ? <ListOrdered className="w-3.5 h-3.5 text-teal-700 shrink-0" />
+                      : <WifiOff className="w-3.5 h-3.5 shrink-0" />}
+                    <span className="min-w-0 break-words">
                       {gpsUnavailableReason === "permission_denied"
                         ? t("ไม่ได้เปิดสิทธิ์ GPS", "GPS permission denied")
-                        : t("ไม่พบสัญญาณ GPS", "GPS unavailable")}
+                        : gpsUnavailableReason
+                          ? t("ไม่พบสัญญาณ GPS", "GPS unavailable")
+                          : t("สัญญาณ GPS อ่อน", "Weak GPS")}
                     </span>
                     <button
                       type="button"
                       onClick={onEnableManualStepMode}
-                      className="shrink-0 rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white px-2.5 py-1 text-[11px] font-semibold cursor-pointer transition-colors whitespace-nowrap"
+                      className="min-h-10 max-w-full rounded-full bg-[#0F766E] hover:bg-[#115E59] text-white px-3 py-1 text-xs font-semibold cursor-pointer transition-colors"
                     >
-                      {t("โหมดดูเส้นทางทีละขั้นตอน", "Step-by-step mode")}
+                      {t("ดูทีละขั้น", "View steps")}
                     </button>
                   </div>
                 )}
 
-              {!isManualStepMode && showWeakSignalPill && (
+              {!isManualStepMode && showWeakSignalPill && !onEnableManualStepMode && (
                 <div
                   role="status"
                   aria-live="polite"
@@ -795,7 +794,7 @@ function ActiveNavigationOverlay({
                 </div>
               )}
 
-              {!isManualStepMode && showLowAccuracyStartGuard && onChooseManualOrigin && (
+              {!isManualStepMode && showStartGuard && onChooseManualOrigin && (
                 <div className="pointer-events-auto inline-flex items-center gap-2 rounded-full bg-white/98 md:bg-white/95 md:backdrop-blur-md border border-slate-200/90 text-slate-700 text-xs pl-3 pr-1.5 py-1 shadow-md max-w-full">
                   <MapPin className="w-3.5 h-3.5 text-teal-700 shrink-0" />
                   <span className="truncate">

@@ -20,6 +20,7 @@ import {
   projectPointOntoPolylineWithContinuity,
 } from "../lib/navigation";
 import {
+  navigationCameraBearing,
   computeAndroidTiltCompensatedHeading,
   extractCompassHeadingFromOrientation,
 } from "../lib/hospital";
@@ -154,7 +155,7 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
     assert.equal(rOutlier.routeLockState, "ON_PATH_LOCKED");
     assert.equal(rOutlier.lockedProgressS, s0);
 
-    // 3. Accuracy > 45m with modest +10m delta -> heavily damped (alpha <= 0.12 -> <= 1.2m advance)
+    // 3. Even a smaller drift must wait for consistent samples.
     t += 1000;
     const pModest = offsetLatLng(30, 8);
     const rModest = filter.process(
@@ -162,7 +163,7 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
       { activeRoutePath: L_ROUTE, isNavigating: true }
     );
     const deltaNoisy = rModest.lockedProgressS! - s0;
-    assert.ok(deltaNoisy > 0 && deltaNoisy <= 1.25, `Expected <= 1.25m damped step, got ${deltaNoisy}`);
+    assert.equal(deltaNoisy, 0);
 
     // 4. Walking-speed forward clamp: +25m jump in 1s at medium accuracy cannot teleport > 2.8m
     t += 1000;
@@ -409,7 +410,7 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
     assert.equal(rBack.lockedProgressS, sBeforeJitter, "Backward jitter must remain strictly blocked");
   });
 
-  it("allows conservative partial forward advance under covered walkways (35-55m accuracy, 1.5-7m ahead) without allowing wild jumps", () => {
+  it("requires three coherent weak samples and limits their influence to display progress", () => {
     const filter = createHospitalGpsFilter();
     let t = 1_700_000_700_000;
 
@@ -422,32 +423,20 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
     assert.equal(r0.routeLockState, "ON_PATH_LOCKED");
     let prevS = r0.lockedProgressS!;
 
-    // Covered walkway poor-tier fix (accuracy 48m) projecting +4.0m ahead with 12m sideways drift
-    // Should advance conservatively (~1.0m, <= COVERED_WALKWAY_MAX_STEP_M) instead of freezing
-    t += 1500;
-    const pCovered1 = offsetLatLng(prevS + 4.0, 12);
-    const rCov1 = filter.process(
-      { lat: pCovered1[0], lng: pCovered1[1], accuracy: 48, timestamp: t },
-      { activeRoutePath: L_ROUTE, isNavigating: true }
-    );
-    assert.equal(rCov1.routeLockState, "ON_PATH_LOCKED");
-    const step1 = rCov1.lockedProgressS! - prevS;
-    assert.ok(
-      step1 >= 0.7 && step1 <= COVERED_WALKWAY_MAX_STEP_M + 0.05,
-      `Expected conservative covered-walkway advance 0.7-${COVERED_WALKWAY_MAX_STEP_M}m, got ${step1.toFixed(3)}m`
-    );
-    prevS = rCov1.lockedProgressS!;
-
-    // Second covered-walkway fix (accuracy 52m) projecting +2.0m ahead -> still advances slightly instead of freezing in 2.5m deadband
-    t += 1500;
-    const pCovered2 = offsetLatLng(prevS + 2.0, -10);
-    const rCov2 = filter.process(
-      { lat: pCovered2[0], lng: pCovered2[1], accuracy: 52, timestamp: t },
-      { activeRoutePath: L_ROUTE, isNavigating: true }
-    );
-    const step2 = rCov2.lockedProgressS! - prevS;
-    assert.ok(step2 >= 0.35 && step2 <= 1.0, `Expected modest partial advance, got ${step2.toFixed(3)}m`);
-    prevS = rCov2.lockedProgressS!;
+    for (let i = 0; i < 3; i++) {
+      t += 1500;
+      const [lat, lng] = offsetLatLng(17 + i, 4);
+      const res = filter.process(
+        { lat, lng, accuracy: i === 2 ? 65 : 48, timestamp: t },
+        { activeRoutePath: L_ROUTE, isNavigating: true }
+      );
+      assert.equal(res.confirmedProgressS, r0.confirmedProgressS);
+      assert.equal(res.hasArrived, false);
+      const advance = res.displayProgressS! - prevS;
+      if (i < 2) assert.equal(advance, 0);
+      else assert.ok(advance > 0 && advance <= COVERED_WALKWAY_MAX_STEP_M);
+      prevS = res.displayProgressS!;
+    }
 
     // Wild outlier (+22m) at 52m accuracy -> still rejected completely
     t += 1000;
@@ -837,7 +826,7 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
     assert.equal(filter.isArrived(), false);
   });
 
-  it("triggers arrival after 2 confirming samples (ON_PATH_LOCKED, canopy entrance, and accurate OFF_PATH) and latches against drift", () => {
+  it("latches accurate arrivals on and off the route but rejects weak canopy fixes", () => {
     // Part A: ON_PATH_LOCKED arrival after 2 consecutive confirming samples + latch against 18m drift
     const filterLocked = createHospitalGpsFilter();
     const destPin = L_ROUTE[L_ROUTE.length - 1];
@@ -892,7 +881,7 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
     filterLocked.notifyRouteChanged();
     assert.equal(filterLocked.isArrived(), false);
 
-    // Part B: Weak canopy entrance (accuracy = 50m, remaining <= 6m & euclidean <= 15m) confirms on 2nd sample
+    // Part B: a repeated poor-quality position must not establish arrival.
     const filterCanopy = createHospitalGpsFilter();
     let tCanopy = 1_700_002_250_000;
     const pCanopyStart = offsetLatLng(60, 55); // s = 115m -> 5m remaining
@@ -900,13 +889,13 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
       { lat: pCanopyStart[0], lng: pCanopyStart[1], accuracy: 50, timestamp: tCanopy },
       { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
     );
-    assert.equal(filterCanopy.isArrived(), false, "1st canopy fix must wait for 2nd fix");
+    assert.equal(filterCanopy.isArrived(), false, "Weak fix cannot confirm arrival");
     tCanopy += 1500;
     const rCanopy2 = filterCanopy.process(
       { lat: pCanopyStart[0], lng: pCanopyStart[1], accuracy: 50, timestamp: tCanopy },
       { activeRoutePath: L_ROUTE, isNavigating: true, destinationCoords: destPin }
     );
-    assert.equal(rCanopy2.hasArrived, true, "2nd canopy fix (<= 6m remaining, <= 15m euclidean) must latch arrival");
+    assert.equal(rCanopy2.hasArrived, false, "Repeated 50m fixes cannot establish arrival");
 
     // Part C: High-accuracy OFF_PATH arrival (accuracy <= 15m & distance <= 5m) requires 2 samples + latches against 20m drift
     const filterOff = createHospitalGpsFilter();
@@ -1342,5 +1331,149 @@ describe("Hospital Pedestrian GPS Map-Matching & Anti-Jitter Pipeline", () => {
       1,
       `Expected 3 consecutive 20 deg sub-turns within 8m to group into 1 right turn, got ${rightTurns.length}`
     );
+  });
+});
+
+describe("Live GPS arrival and indoor safeguards", () => {
+  const path = [offsetLatLng(0, 0), offsetLatLng(100, 0)];
+  function trace(destinationCoords = path[1]) {
+    const filter = createHospitalGpsFilter();
+    let time = 1_800_000_000_000;
+    const fix = (north: number, east = 0, accuracy = 8, gap = 1000) => {
+      time += gap;
+      const [lat, lng] = offsetLatLng(north, east);
+      return filter.process({ lat, lng, accuracy, timestamp: time }, {
+        isNavigating: true, activeRoutePath: path, destinationCoords, nowMs: time,
+      });
+    };
+    return { fix, filter };
+  }
+
+  it("measures from incoming GPS to the entrance even with a building center 45m away", () => {
+    const { fix } = trace(offsetLatLng(145, 0));
+    assert.equal(fix(95).hasArrived, false);
+    assert.equal(fix(95).hasArrived, true);
+    assert.equal(fix(30, 40, 100).hasArrived, true);
+  });
+
+  it("rejects raw lateral errors despite a near-end snap and a much closer EMA", () => {
+    for (const error of [11, 30, 40, 50]) {
+      const { fix } = trace();
+      assert.equal(fix(97).hasArrived, false);
+      const spike = fix(99, error);
+      assert.equal(spike.routeLockState, "ON_PATH_LOCKED");
+      assert.equal(spike.shouldReroute, false);
+      assert.equal(spike.hasArrived, false);
+      assert.equal(fix(97).hasArrived, false);
+      assert.equal(fix(97).hasArrived, true);
+    }
+    const { fix } = trace();
+    fix(93);
+    // Just under 10 m sideways but more than 12 m from the doorway.
+    assert.equal(fix(92, 9.9).hasArrived, false);
+    assert.equal(fix(93).hasArrived, false);
+  });
+
+  it("accepts 40m at the entrance but never confirms on 40.1–65m or on one recovery fix", () => {
+    const { fix } = trace();
+    fix(97);
+    assert.equal(fix(97, 0, 40).hasArrived, true);
+    const weak = trace();
+    weak.fix(97);
+    for (const a of [40.1, 50, 50, 65, 65]) {
+      assert.equal(weak.fix(97, 0, a).hasArrived, false);
+    }
+    assert.equal(weak.fix(97).isHeld, true);
+    assert.equal(weak.fix(97).hasArrived, false);
+    assert.equal(weak.fix(97).hasArrived, true);
+  });
+
+  it("hard holds before EMA, cold start, QR handoff and re-lock, including 65.1m", () => {
+    for (const accuracy of [65.1, 80, 100, 120, 160]) {
+      const cold = trace();
+      assert.equal(cold.fix(98, 0, accuracy).accepted, false);
+      assert.equal(cold.filter.getLastCoords(), null);
+      const { fix, filter } = trace();
+      const start = fix(15);
+      for (const s of [18, 20, 21, 22, 80, 99]) {
+        const r = fix(s, 0, accuracy);
+        assert.equal(r.isHeld, true);
+        assert.equal(r.displayProgressS, start.displayProgressS);
+        assert.equal(r.confirmedProgressS, start.confirmedProgressS);
+        assert.equal(r.shouldReroute || r.hasArrived, false);
+        assert.deepEqual(filter.getLastCoords(), start.rawCoords);
+      }
+      const [lat, lng] = path[1];
+      const qr = filter.releaseQrAnchorWithBlend(
+        { lat, lng, accuracy, timestamp: start.timestamp + 8000 },
+        { activeRoutePath: path, isNavigating: true }
+      );
+      assert.equal(qr.displayProgressS, start.displayProgressS);
+      assert.deepEqual(filter.getLastCoords(), start.rawCoords);
+    }
+  });
+
+  it("does not pull a weak GPS fix across a parallel corridor or re-lock after a single fix", () => {
+    const { fix } = trace();
+    for (const accuracy of [35, 40, 40, 30]) {
+      assert.equal(fix(25, 22, accuracy).routeLockState, "OFF_PATH");
+    }
+    assert.equal(fix(25, 5, 35).routeLockState, "OFF_PATH");
+    assert.equal(fix(26, 4, 35).routeLockState, "ON_PATH_LOCKED");
+    const weak = trace();
+    for (let i = 0; i < 5; i++) {
+      assert.equal(weak.fix(25, 2, 41).routeLockState, "OFF_PATH");
+    }
+  });
+
+  it("ignores steps in manual mode and preserves the verified location until recovery", () => {
+    const { fix, filter } = trace();
+    const start = fix(30);
+    filter.setManualMode(true);
+    assert.equal(filter.applyPdrStep(0.65, start.timestamp + 500), null);
+    assert.equal(fix(95).confirmedProgressS, start.confirmedProgressS);
+    filter.setManualMode(false);
+    assert.equal(fix(70).isHeld, true);
+    assert.equal(fix(34).isHeld, true);
+    assert.equal(fix(35).recovering, false);
+    assert.ok(filter.applyPdrStep(0.65, start.timestamp + 4500)?.accepted);
+  });
+
+  it("keeps live GPS false at the final step while simulations and tours still arrive by distance", () => {
+    const steps = buildActiveNavigationSteps(buildMockRouteResponse(path), "th");
+    for (const lockedProgressS of [null, 100]) {
+      const live = computeRouteProgress(path[1], path, steps, 5, { lockedProgressS, gpsArrived: false });
+      assert.equal(live?.hasArrived, false);
+      assert.notEqual(live?.activeStep.direction, "arrive");
+      assert.equal(computeRouteProgress(path[1], path, steps, 5, { lockedProgressS })?.hasArrived, true);
+    }
+    assert.equal(computeRouteProgress(path[0], path, steps, 5, { gpsArrived: true })?.hasArrived, true);
+    const single = [path[1]];
+    const singleSteps = buildActiveNavigationSteps(buildMockRouteResponse(single), "th");
+    const pending = computeRouteProgress(path[1], single, singleSteps, 5, { gpsArrived: false });
+    assert.equal(pending?.hasArrived, false);
+    assert.notEqual(pending?.activeStep.direction, "arrive");
+    assert.equal(computeRouteProgress(path[1], single, singleSteps)?.hasArrived, true);
+  });
+
+  it("does not let PDR or a coasting arrow confirm the remaining distance", () => {
+    const { fix, filter } = trace();
+    const start = fix(90);
+    for (let i = 1; i <= 18; i++) {
+      const step = filter.applyPdrStep(0.65, start.timestamp + i * 500);
+      assert.equal(step?.hasArrived, false);
+    }
+    const weak = fix(99, 0, 80, 9500);
+    assert.ok(weak.displayProgressS! > 99);
+    assert.equal(weak.confirmedProgressS, start.confirmedProgressS);
+    assert.equal(filter.isArrived(), false);
+  });
+
+  it("keeps the camera on route at rest or during magnetic spikes and blends across north", () => {
+    assert.equal(navigationCameraBearing(30, 173, false, true, false), 30);
+    assert.equal(navigationCameraBearing(30, 173, false, false, true), 30);
+    assert.equal(navigationCameraBearing(30, 173, false, false, false), 173);
+    assert.ok(navigationCameraBearing(355, 5, true, false, false) > 355);
+    assert.ok(navigationCameraBearing(30, 120, true, false, false) <= 42);
   });
 });
