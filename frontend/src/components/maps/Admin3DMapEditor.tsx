@@ -1,8 +1,16 @@
 "use client";
 
+import type { RoadStudio } from "../admin/RoadStudio";
+import { handleRoadClick, roadPreviewLayers, useRoadInteractions } from "./useRoadInteractions";
 import "maplibre-gl/dist/maplibre-gl.css";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as maplibregl from "maplibre-gl";
+import {
+  canEditVisualRoads,
+  getRoadCasingPaint,
+  mergeVisualRoads,
+  visualRoadLayers,
+} from "@/lib/visualRoads";
 import {
   Box,
   Compass,
@@ -55,11 +63,21 @@ import type {
   DraftPathPoint,
 } from "@/components/maps/AdminMapEditor";
 import {
+  buildEffectiveAdminArrivalLinkFeatures,
+  buildEffectiveAdminEdgeFeatures,
   getObstacleXRayPaintConfig,
   getRouteOnlyEdgeHitRadiusPx,
   getSelectClickTargetPolicy,
   getSelectHoverQueryLayers,
+  getWalkwayOverlayFocusConfig,
+  getWorkspaceVisibilityPolicy,
   isRouteNodeInteractive,
+  reconcilePendingNodeCoords,
+  resolveEffectiveNodeCoord,
+  type ActiveNodeDragCoord,
+  type AdminNodeVisualTier,
+  type NodeCoord,
+  type WorkspaceMode,
 } from "@/utils/adminMapHitTest";
 
 export type PlacementGhostTool = "block3d" | CustomMapElementKind;
@@ -72,6 +90,37 @@ const ADMIN_ALL_BUILDING_LAYER_IDS = [
   ...ADMIN_OPACITY_BUCKET_LAYER_IDS,
   "buildings-3d-translucent",
 ];
+
+const ADMIN_NODE_LAYER_IDS = [
+  "admin-nodes-selected-halo",
+  "admin-nodes-hover-halo",
+  "admin-nodes-arrival-halo",
+  "admin-nodes-circle",
+  "admin-nodes-hitbox",
+] as const;
+
+const ADMIN_EDGE_LAYER_IDS = [
+  "admin-edges-active",
+  "admin-edges-auto-closed",
+  "admin-edges-inactive",
+  "admin-edges-hitbox",
+  "admin-split-edge-highlight",
+  "admin-split-edge-dot",
+  "admin-draft-path-line",
+  "admin-draft-path-points",
+] as const;
+
+const ADMIN_EDIT_ONLY_GUIDE_LAYER_IDS = [
+  "covered-walkway-guide",
+  "covered-walkway-selected",
+  "covered-walkway-hitbox",
+  "admin-draft-walkway-line",
+  "admin-draft-walkway-points",
+  "transform-guides-line",
+  "admin-cursor-ghost-polygon",
+  "admin-cursor-ghost-extrusion",
+  "admin-cursor-ghost-outline",
+] as const;
 
 export interface PlacementGhostTemplate {
   tool?: PlacementGhostTool;
@@ -87,7 +136,10 @@ export interface PlacementGhostTemplate {
 }
 
 interface Admin3DMapEditorProps {
+  mapVersionKey?: number | string | null;
   readOnly?: boolean;
+  workspaceMode?: WorkspaceMode;
+  hideAllNodes?: boolean;
   mapViewMode: MapViewMode;
   onChangeMapViewMode: (mode: MapViewMode) => void;
   mode: AdminEditorMode;
@@ -138,7 +190,11 @@ interface Admin3DMapEditorProps {
   onMapCenterChange?: (lat: number, lng: number) => void;
   onMapClick: (lat: number, lng: number, options?: { shiftKey?: boolean }) => void;
   onNodeClick: (node: MapNode) => void;
-  onDragNodeEnd?: (node: MapNode, newLat: number, newLng: number) => void;
+  onDragNodeEnd?: (
+    node: MapNode,
+    newLat: number,
+    newLng: number
+  ) => void | Promise<boolean | void>;
   onEdgeClick: (edge: MapEdge) => void;
   onSplitEdgeClick?: (edge: MapEdge, lat: number, lng: number) => void;
   onPlaceNodeEmptyClick?: (
@@ -149,6 +205,7 @@ interface Admin3DMapEditorProps {
   selectedWalkway?: WalkwayLineOverride | null;
   onSelectWalkway?: (walkway: WalkwayLineOverride | null) => void;
   onLiveWalkwayCoordsChange?: (coords: [number, number][]) => void;
+  roadStudio?: RoadStudio;
   isDrawingWalkway?: boolean;
   draftWalkwayPoints?: [number, number][];
   onWalkwayDrawClick?: (lat: number, lng: number) => void;
@@ -181,30 +238,6 @@ const EDITABLE_MAP_ELEMENT_LAYERS: Record<string, CustomMapElement["kind"]> = {
 };
 
 let cachedAdmin3DDataset: SakonHospital3DDataset | null = null;
-
-function computeAdminNodeScale(zoom: number): number {
-  if (!Number.isFinite(zoom)) return 0.88;
-  if (zoom <= 15.5) return 0.48;
-  if (zoom <= 17.5) {
-    return 0.48 + ((zoom - 15.5) / 2.0) * (0.88 - 0.48);
-  }
-  if (zoom < 20.0) {
-    return 0.88 + ((zoom - 17.5) / 2.5) * (1.15 - 0.88);
-  }
-  return 1.15;
-}
-
-function computeAdminNodeRing(zoom: number): number {
-  if (!Number.isFinite(zoom)) return 2.0;
-  if (zoom <= 15.5) return 1.8;
-  if (zoom <= 17.5) {
-    return 1.8 + ((zoom - 15.5) / 2.0) * (2.0 - 1.8);
-  }
-  if (zoom < 20.0) {
-    return 2.0 + ((zoom - 17.5) / 2.5) * (2.2 - 2.0);
-  }
-  return 2.2;
-}
 
 function localOffsetToLngLat(
   centerLat: number,
@@ -484,7 +517,10 @@ function buildCursorGhostFeatures(
 }
 
 export default function Admin3DMapEditor({
+  mapVersionKey = null,
   readOnly = false,
+  workspaceMode = "edit",
+  hideAllNodes = false,
   mapViewMode,
   onChangeMapViewMode,
   mode,
@@ -533,6 +569,7 @@ export default function Admin3DMapEditor({
   selectedWalkway = null,
   onSelectWalkway,
   onLiveWalkwayCoordsChange,
+  roadStudio,
   isDrawingWalkway = false,
   draftWalkwayPoints = [],
   onWalkwayDrawClick,
@@ -545,9 +582,23 @@ export default function Admin3DMapEditor({
 }: Admin3DMapEditorProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<maplibregl.Map | null>(null);
-  const nodeMarkersRef = useRef<maplibregl.Marker[]>([]);
-  const nodeMarkerByIdRef = useRef<Map<number, maplibregl.Marker>>(new Map());
+  const adminNodesFeaturesRef = useRef<GeoJSON.Feature[]>([]);
+  const nodeByIdRef = useRef<Map<number, MapNode>>(new Map());
+  const pendingCommittedCoordsRef = useRef<Map<number, NodeCoord>>(new Map());
+  const activeDragCoordRef = useRef<ActiveNodeDragCoord | null>(null);
+  const hoveredNodeIdRef = useRef<number | null>(null);
+  const suppressNodeClickUntilRef = useRef<number>(0);
   const suppressEmptyClickUntilRef = useRef<number>(0);
+  const syncAdminNodesLayerRef = useRef<(() => void) | null>(null);
+  const syncAdminEdgesLayerRef = useRef<(() => void) | null>(null);
+  const syncAdminArrivalLinksLayerRef = useRef<(() => void) | null>(null);
+  const syncAdminLayerVisibilityRef = useRef<(() => void) | null>(null);
+  const [hoveredNodeTooltip, setHoveredNodeTooltip] = useState<{
+    id: number;
+    label: string;
+    x: number;
+    y: number;
+  } | null>(null);
   const handleMarkersRef = useRef<maplibregl.Marker[]>([]);
   const vertexMarkersRef = useRef<maplibregl.Marker[]>([]);
   const walkwayVertexMarkersRef = useRef<maplibregl.Marker[]>([]);
@@ -636,6 +687,9 @@ export default function Admin3DMapEditor({
     cachedAdmin3DDataset
   );
   const [mapReady, setMapReady] = useState(false);
+  const editingRoad = canEditVisualRoads(workspaceMode, readOnly, routeOnlyMode, mode) &&
+    !isDrawingWalkway && !isPlacingBlock3D && !placingArrivalBuilding;
+  const roadRef = useRoadInteractions(mapRef, mapReady, editingRoad ? roadStudio : undefined);
   const [isTilted3D, setIsTilted3D] = useState(true);
   const [orbitMode, setOrbitMode] = useState(false);
   const orbitModeRef = useRef(orbitMode);
@@ -675,8 +729,16 @@ export default function Admin3DMapEditor({
     };
   }, []);
 
+  const visibilityPolicy = useMemo(
+    () => getWorkspaceVisibilityPolicy(workspaceMode, hideAllNodes, routeOnlyMode),
+    [workspaceMode, hideAllNodes, routeOnlyMode]
+  );
+
   const modeRef = useRef(mode);
   const routeOnlyModeRef = useRef(routeOnlyMode);
+  const workspaceModeRef = useRef(workspaceMode);
+  const hideAllNodesRef = useRef(hideAllNodes);
+  const visibilityPolicyRef = useRef(visibilityPolicy);
   const showSatelliteUnderlayRef = useRef(showSatelliteUnderlay);
   const buildingOpacityRef = useRef(buildingOpacity);
   const onMapClickRef = useRef(onMapClick);
@@ -700,6 +762,37 @@ export default function Admin3DMapEditor({
   // Sync placement- & interaction-critical refs immediately so MapLibre mousemove/click/drag never see stale state after save
   modeRef.current = mode;
   routeOnlyModeRef.current = routeOnlyMode;
+  workspaceModeRef.current = workspaceMode;
+  hideAllNodesRef.current = hideAllNodes;
+  visibilityPolicyRef.current = visibilityPolicy;
+
+  const updateSingleAdminNodeCoordOnGPU = useCallback(
+    (map: maplibregl.Map, nodeId: number, lat: number, lng: number) => {
+      const nodeSrc = map.getSource("adminNodes") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      if (!nodeSrc || adminNodesFeaturesRef.current.length === 0) return;
+      let changed = false;
+      const nextFeatures = adminNodesFeaturesRef.current.map((feat) => {
+        if (Number(feat.properties?.id) !== nodeId) return feat;
+        changed = true;
+        return {
+          ...feat,
+          geometry: {
+            type: "Point" as const,
+            coordinates: [lng, lat],
+          },
+        };
+      });
+      if (!changed) return;
+      adminNodesFeaturesRef.current = nextFeatures;
+      nodeSrc.setData({
+        type: "FeatureCollection",
+        features: nextFeatures,
+      });
+    },
+    []
+  );
   showSatelliteUnderlayRef.current = showSatelliteUnderlay;
   buildingOpacityRef.current = buildingOpacity;
   onMapClickRef.current = onMapClick;
@@ -960,9 +1053,11 @@ export default function Admin3DMapEditor({
             type: "geojson",
             data: dataset.walkways as unknown as GeoJSON.FeatureCollection,
           },
+          studioRoad: { type: "geojson", data: EMPTY_FC },
+          studioRoadBendPreview: { type: "geojson", data: EMPTY_FC },
           roads: {
             type: "geojson",
-            data: dataset.roads as unknown as GeoJSON.FeatureCollection,
+            data: mergeVisualRoads(dataset.roads) as GeoJSON.FeatureCollection,
           },
           coveredWalkwayLines: {
             type: "geojson",
@@ -988,6 +1083,7 @@ export default function Admin3DMapEditor({
             data: dataset.labels as unknown as GeoJSON.FeatureCollection,
           },
           adminEdges: { type: "geojson", data: EMPTY_FC },
+          adminNodes: { type: "geojson", data: EMPTY_FC },
           adminSplitEdgeHover: { type: "geojson", data: EMPTY_FC },
           adminArrivalLinks: { type: "geojson", data: EMPTY_FC },
           adminSurveys: { type: "geojson", data: EMPTY_FC },
@@ -1072,13 +1168,7 @@ export default function Admin3DMapEditor({
             source: "walkways",
             paint: { "fill-color": "#FDBA74", "fill-opacity": 0.35 },
           },
-          {
-            id: "roads-internal",
-            type: "line",
-            source: "roads",
-            layout: { "line-cap": "round", "line-join": "round" },
-            paint: { "line-color": "#FFFFFF", "line-width": 6 },
-          },
+          ...visualRoadLayers,
           {
             id: "covered-walkway-selected",
             type: "line",
@@ -1637,23 +1727,268 @@ export default function Admin3DMapEditor({
               "text-halo-width": 2.2,
             },
           },
+          // ==================== GPU WEBGL ADMIN NODE LAYERS (0 DOM MARKERS, TOP OF STACK) ====================
+          // Placed ABOVE all 3D extrusions & labels so nodes remain crisp and clickable even at high pitch
+          {
+            id: "admin-nodes-selected-halo",
+            type: "circle",
+            source: "adminNodes",
+            filter: [
+              "any",
+              ["==", ["get", "is_selected"], true],
+              ["==", ["get", "route_only_glow"], true],
+            ],
+            paint: {
+              "circle-radius": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  9.0,
+                  "arrival",
+                  8.2,
+                  "indoor",
+                  7.0,
+                  6.4,
+                ],
+                17.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  14.5,
+                  "arrival",
+                  13.0,
+                  "indoor",
+                  11.2,
+                  10.2,
+                ],
+                20.0,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  17.5,
+                  "arrival",
+                  16.0,
+                  "indoor",
+                  14.2,
+                  13.0,
+                ],
+              ],
+              "circle-color": [
+                "case",
+                ["boolean", ["get", "is_selected"], false],
+                "rgba(245, 158, 11, 0.34)",
+                "rgba(14, 165, 233, 0.30)",
+              ],
+              "circle-stroke-width": [
+                "case",
+                ["boolean", ["get", "is_selected"], false],
+                2,
+                0,
+              ],
+              "circle-stroke-color": "#F59E0B",
+            },
+          },
+          {
+            id: "admin-nodes-hover-halo",
+            type: "circle",
+            source: "adminNodes",
+            filter: ["==", ["get", "id"], -1],
+            paint: {
+              "circle-radius": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  8.6,
+                  "arrival",
+                  7.8,
+                  "indoor",
+                  6.8,
+                  6.2,
+                ],
+                17.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  13.4,
+                  "arrival",
+                  11.8,
+                  "indoor",
+                  10.2,
+                  9.2,
+                ],
+                20.0,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  16.4,
+                  "arrival",
+                  14.8,
+                  "indoor",
+                  13.0,
+                  11.8,
+                ],
+              ],
+              "circle-color": "rgba(15, 23, 42, 0.14)",
+              "circle-stroke-width": 2,
+              "circle-stroke-color": "#0F172A",
+              "circle-stroke-opacity": 0.65,
+            },
+          },
+          {
+            id: "admin-nodes-arrival-halo",
+            type: "circle",
+            source: "adminNodes",
+            filter: [
+              "all",
+              ["==", ["get", "is_arrival"], true],
+              ["!=", ["get", "is_disabled"], true],
+            ],
+            paint: {
+              "circle-radius": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15.5,
+                7.6,
+                17.5,
+                11.8,
+                20.0,
+                14.8,
+              ],
+              "circle-color": "rgba(249, 115, 22, 0.28)",
+            },
+          },
+          {
+            id: "admin-nodes-circle",
+            type: "circle",
+            source: "adminNodes",
+            paint: {
+              "circle-radius": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  5.6,
+                  "arrival",
+                  4.8,
+                  "indoor",
+                  3.8,
+                  3.2,
+                ],
+                17.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  9.6,
+                  "arrival",
+                  8.0,
+                  "indoor",
+                  6.4,
+                  5.4,
+                ],
+                20.0,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  12.2,
+                  "arrival",
+                  10.6,
+                  "indoor",
+                  8.8,
+                  7.6,
+                ],
+              ],
+              "circle-color": ["coalesce", ["get", "color"], "#2563EB"],
+              "circle-opacity": ["coalesce", ["get", "opacity"], 1],
+              "circle-stroke-width": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15.5,
+                1.4,
+                17.5,
+                2.0,
+                20.0,
+                2.4,
+              ],
+              "circle-stroke-color": "#FFFFFF",
+              "circle-stroke-opacity": ["coalesce", ["get", "opacity"], 1],
+            },
+          },
+          {
+            id: "admin-nodes-hitbox",
+            type: "circle",
+            source: "adminNodes",
+            paint: {
+              "circle-radius": [
+                "interpolate",
+                ["linear"],
+                ["zoom"],
+                15.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  11.0,
+                  "arrival",
+                  10.5,
+                  "indoor",
+                  9.5,
+                  9.0,
+                ],
+                17.5,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  15.0,
+                  "arrival",
+                  14.0,
+                  "indoor",
+                  12.5,
+                  11.5,
+                ],
+                20.0,
+                [
+                  "match",
+                  ["get", "tier"],
+                  "building",
+                  18.0,
+                  "arrival",
+                  16.5,
+                  "indoor",
+                  15.0,
+                  14.0,
+                ],
+              ],
+              "circle-color": "#000000",
+              "circle-opacity": 0,
+            },
+          },
+          ...roadPreviewLayers,
         ],
       },
     });
-
-    const syncZoomScaleVars = () => {
-      const container = containerRef.current;
-      if (!container) return;
-      const z = map.getZoom();
-      container.style.setProperty(
-        "--admin-node-scale",
-        computeAdminNodeScale(z).toFixed(4)
-      );
-      container.style.setProperty(
-        "--admin-node-ring",
-        `${computeAdminNodeRing(z).toFixed(2)}px`
-      );
-    };
 
     const applyDynamicPaintProperties = () => {
       const paint = getObstacleXRayPaintConfig(routeOnlyModeRef.current, {
@@ -1676,6 +2011,12 @@ export default function Admin3DMapEditor({
         }
       };
 
+      const focus = getWalkwayOverlayFocusConfig(modeRef.current);
+      const roadPaint = getRoadCasingPaint(modeRef.current === "edit_roads", {
+        showSatelliteUnderlay: showSatelliteUnderlayRef.current,
+        routeOnlyMode: routeOnlyModeRef.current,
+      });
+
       setPaintSafe("satellite-underlay", "raster-opacity", paint.satelliteUnderlayOpacity);
       setPaintSafe("campus-ground", "fill-opacity", paint.campusGroundOpacity);
       setPaintSafe("greens-fill", "fill-opacity", paint.greensFillOpacity);
@@ -1686,7 +2027,13 @@ export default function Admin3DMapEditor({
       setPaintSafe("parking-outline", "line-opacity", paint.parkingOutlineOpacity);
       setPaintSafe("walkways-fill", "fill-opacity", paint.walkwaysFillOpacity);
       setPaintSafe("covered-walkway-guide", "line-opacity", paint.coveredWalkwayGuideOpacity);
-      setPaintSafe("roads-internal", "line-opacity", paint.roadsInternalOpacity);
+      for (const id of ["roads-external-casing", "roads-internal-casing"]) {
+        setPaintSafe(id, "line-color", roadPaint.casingColor);
+        setPaintSafe(id, "line-opacity", roadPaint.casingOpacity);
+      }
+      for (const id of ["roads-external-fill", "roads-internal-fill"]) {
+        setPaintSafe(id, "line-opacity", roadPaint.fillOpacity);
+      }
       setPaintSafe("buildings-outline", "line-opacity", paint.buildingsOutlineOpacity);
 
       setPaintSafe("buildings-3d-solid", "fill-extrusion-opacity", paint.buildingsSolidOpacity);
@@ -1716,25 +2063,51 @@ export default function Admin3DMapEditor({
       setPaintSafe("trees-3d", "fill-extrusion-height", paint.trees3DHeight);
       setPaintSafe("trees-3d", "fill-extrusion-base", paint.trees3DBase);
 
+      setPaintSafe("admin-edges-active", "line-color", focus.edgeActiveColor);
       setPaintSafe("admin-edges-active", "line-width", paint.edgeActiveWidth);
-      setPaintSafe("admin-edges-active", "line-opacity", paint.edgeActiveOpacity);
+      setPaintSafe(
+        "admin-edges-active",
+        "line-opacity",
+        focus.edgeActiveOpacityOverride ?? paint.edgeActiveOpacity
+      );
+      setPaintSafe("admin-edges-inactive", "line-color", focus.edgeInactiveColor);
       setPaintSafe("admin-edges-inactive", "line-width", paint.edgeInactiveWidth);
-      setPaintSafe("admin-edges-inactive", "line-opacity", paint.edgeInactiveOpacity);
+      setPaintSafe(
+        "admin-edges-inactive",
+        "line-opacity",
+        focus.edgeInactiveOpacityOverride ?? paint.edgeInactiveOpacity
+      );
+      setPaintSafe("admin-edges-auto-closed", "line-color", focus.edgeAutoClosedColor);
       setPaintSafe("admin-edges-auto-closed", "line-width", paint.edgeAutoClosedWidth);
-      setPaintSafe("admin-edges-auto-closed", "line-opacity", paint.edgeAutoClosedOpacity);
+      setPaintSafe(
+        "admin-edges-auto-closed",
+        "line-opacity",
+        focus.edgeAutoClosedOpacityOverride ?? paint.edgeAutoClosedOpacity
+      );
+      setPaintSafe("admin-arrival-links", "line-color", focus.arrivalLinkColor);
+      setPaintSafe("admin-arrival-links", "line-opacity", focus.arrivalLinkOpacity);
+      setPaintSafe("admin-draft-path-line", "line-color", focus.draftPathColor);
+      setPaintSafe("admin-draft-path-line", "line-opacity", focus.draftPathOpacity);
+      setPaintSafe("admin-draft-path-points", "circle-color", focus.draftPathColor);
+      setPaintSafe("admin-draft-path-points", "circle-opacity", focus.draftPathOpacity);
+      setPaintSafe("admin-draft-path-points", "circle-stroke-opacity", focus.draftPathOpacity);
+      setPaintSafe("admin-nodes-circle", "circle-color", focus.nodeFillColor);
+      setPaintSafe("admin-nodes-circle", "circle-stroke-color", focus.nodeStrokeColor);
+      setPaintSafe("admin-nodes-circle", "circle-opacity", focus.nodeOpacity);
+      setPaintSafe("admin-nodes-circle", "circle-stroke-opacity", focus.nodeOpacity);
       setPaintSafe("admin-edges-hitbox", "line-width", paint.edgeHitboxWidth);
     };
 
-    syncZoomScaleVars();
-    map.on("zoom", syncZoomScaleVars);
     map.on("style.load", () => {
-      syncZoomScaleVars();
       applyDynamicPaintProperties();
+      syncAdminLayerVisibilityRef.current?.();
+      syncAdminNodesLayerRef.current?.();
     });
 
     map.on("load", () => {
-      syncZoomScaleVars();
       applyDynamicPaintProperties();
+      syncAdminLayerVisibilityRef.current?.();
+      syncAdminNodesLayerRef.current?.();
       setMapReady(true);
       const c = map.getCenter();
       onMapCenterChangeRef.current?.(c.lat, c.lng);
@@ -1754,13 +2127,62 @@ export default function Admin3DMapEditor({
 
     let handledEdgeClickOriginalEvent: Event | null = null;
 
+    const clearNodeHoverFeedback = () => {
+      if (hoveredNodeIdRef.current !== null) {
+        hoveredNodeIdRef.current = null;
+        if (map.getLayer("admin-nodes-hover-halo")) {
+          map.setFilter("admin-nodes-hover-halo", ["==", ["get", "id"], -1]);
+        }
+        setHoveredNodeTooltip(null);
+      }
+    };
+
+    const queryInteractiveNodeAtPoint = (
+      pt: maplibregl.PointLike
+    ): { node: MapNode; label: string; canDrag: boolean } | null => {
+      if (modeRef.current === "edit_roads" || !visibilityPolicyRef.current.allowRouteNodeClick) return null;
+      if (
+        (modeRef.current === "customize_3d" && !placingArrivalBuildingRef.current) ||
+        isPlacingBlock3DRef.current ||
+        editVertices3DRef.current
+      ) {
+        return null;
+      }
+      if (!map.getLayer("admin-nodes-hitbox")) return null;
+      const hits = map.queryRenderedFeatures(pt, {
+        layers: ["admin-nodes-hitbox"],
+      });
+      for (const feat of hits) {
+        if (!feat.properties?.is_interactive) continue;
+        const nodeId = Number(feat.properties?.id);
+        const node = nodeByIdRef.current.get(nodeId);
+        if (!node) continue;
+        const canDrag =
+          !readOnlyRef.current &&
+          !node.is_building &&
+          (modeRef.current === "select" || modeRef.current === "add_node") &&
+          !isDrawingWalkwayRef.current &&
+          !placingArrivalBuildingRef.current;
+        return {
+          node,
+          label: String(feat.properties?.tooltip || `#${node.id}`),
+          canDrag,
+        };
+      }
+      return null;
+    };
+
     map.on("mouseenter", "admin-edges-hitbox", () => {
+      if (modeRef.current === "edit_roads") return;
+      if (!visibilityPolicyRef.current.allowRouteEdgeClick) return;
       if (modeRef.current === "toggle_edge" || modeRef.current === "delete") {
         map.getCanvas().style.cursor = "pointer";
       }
     });
 
     map.on("mouseenter", "covered-walkway-hitbox", () => {
+      if (modeRef.current === "edit_roads") return;
+      if (!visibilityPolicyRef.current.allowEditInteractions) return;
       if (routeOnlyModeRef.current) return;
       if (
         !isDrawingWalkwayRef.current &&
@@ -1774,6 +2196,8 @@ export default function Admin3DMapEditor({
     });
 
     map.on("mouseleave", "covered-walkway-hitbox", () => {
+      if (modeRef.current === "edit_roads") return;
+      if (!visibilityPolicyRef.current.allowEditInteractions) return;
       if (routeOnlyModeRef.current) return;
       if (isDrawingWalkwayRef.current || modeRef.current === "add_node" || modeRef.current === "draw_path") {
         map.getCanvas().style.cursor = "crosshair";
@@ -1783,6 +2207,9 @@ export default function Admin3DMapEditor({
     });
 
     map.on("click", "covered-walkway-hitbox", (e) => {
+      if (modeRef.current === "edit_roads") return;
+      if (!visibilityPolicyRef.current.allowEditInteractions) return;
+      if (performance.now() < suppressNodeClickUntilRef.current) return;
       if (
         routeOnlyModeRef.current ||
         modeRef.current === "select" ||
@@ -1814,6 +2241,8 @@ export default function Admin3DMapEditor({
     });
 
     map.on("mouseleave", "admin-edges-hitbox", () => {
+      if (modeRef.current === "edit_roads") return;
+      if (!visibilityPolicyRef.current.allowEditInteractions) return;
       map.getCanvas().style.cursor =
         modeRef.current === "add_node" || modeRef.current === "place_node"
           ? "crosshair"
@@ -1821,7 +2250,14 @@ export default function Admin3DMapEditor({
     });
 
     map.on("click", "admin-edges-hitbox", (e) => {
+      if (modeRef.current === "edit_roads") return;
+      if (!visibilityPolicyRef.current.allowRouteEdgeClick) return;
+      if (performance.now() < suppressNodeClickUntilRef.current) return;
       if (modeRef.current !== "toggle_edge" && modeRef.current !== "delete") {
+        return;
+      }
+      // If an interactive node sits right on top of this edge (and nodes are visible), let the node click own it
+      if (queryInteractiveNodeAtPoint(e.point)) {
         return;
       }
       const feat = e.features?.[0];
@@ -1837,6 +2273,7 @@ export default function Admin3DMapEditor({
     // (Clicks are handled centrally in map.on("click") via queryRenderedFeatures so overlapping opacity layers never double-fire)
     for (const bLayer of ADMIN_ALL_BUILDING_LAYER_IDS) {
       map.on("mouseenter", bLayer, () => {
+        if (!visibilityPolicyRef.current.allowEditInteractions) return;
         if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
@@ -1845,6 +2282,7 @@ export default function Admin3DMapEditor({
         }
       });
       map.on("mouseleave", bLayer, () => {
+        if (!visibilityPolicyRef.current.allowEditInteractions) return;
         if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
@@ -1856,6 +2294,7 @@ export default function Admin3DMapEditor({
 
     for (const layerId of Object.keys(EDITABLE_MAP_ELEMENT_LAYERS)) {
       map.on("mouseenter", layerId, () => {
+        if (!visibilityPolicyRef.current.allowEditInteractions) return;
         if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
@@ -1864,6 +2303,7 @@ export default function Admin3DMapEditor({
         }
       });
       map.on("mouseleave", layerId, () => {
+        if (!visibilityPolicyRef.current.allowEditInteractions) return;
         if (routeOnlyModeRef.current) return;
         if (modeRef.current === "customize_3d") {
           map.getCanvas().style.cursor = isPlacingBlock3DRef.current
@@ -2036,17 +2476,53 @@ export default function Admin3DMapEditor({
     };
 
     map.on("mousemove", (e) => {
+      if (modeRef.current === "edit_roads" || !visibilityPolicyRef.current.allowEditInteractions) {
+        clearNodeHoverFeedback();
+        clearSplitEdgeHover();
+        return;
+      }
+
       const isPlacementMode =
         isPlacingBlock3DRef.current &&
         (modeRef.current === "customize_3d" || modeRef.current === "select");
 
       if (isPlacementMode) {
+        clearNodeHoverFeedback();
         pendingGhostLat = e.lngLat.lat;
         pendingGhostLng = e.lngLat.lng;
         if (ghostRafId === null) {
           ghostRafId = requestAnimationFrame(flushGhostPreview);
         }
         return;
+      }
+
+      // GPU Node Hover Highlight + Lightweight Tooltip (throttled ~40ms, zero DOM markers)
+      const now = performance.now();
+      if (now - lastSelectHoverAt >= 40) {
+        const nodeHit = queryInteractiveNodeAtPoint(e.point);
+        if (nodeHit) {
+          lastSelectHoverAt = now;
+          clearSplitEdgeHover();
+          if (hoveredNodeIdRef.current !== nodeHit.node.id) {
+            hoveredNodeIdRef.current = nodeHit.node.id;
+            if (map.getLayer("admin-nodes-hover-halo")) {
+              map.setFilter("admin-nodes-hover-halo", [
+                "==",
+                ["get", "id"],
+                nodeHit.node.id,
+              ]);
+            }
+          }
+          setHoveredNodeTooltip({
+            id: nodeHit.node.id,
+            label: nodeHit.label,
+            x: e.point.x,
+            y: e.point.y,
+          });
+          map.getCanvas().style.cursor = nodeHit.canDrag ? "grab" : "pointer";
+          return;
+        }
+        clearNodeHoverFeedback();
       }
 
       if (modeRef.current === "place_node" && !readOnlyRef.current) {
@@ -2058,7 +2534,6 @@ export default function Admin3DMapEditor({
       }
 
       if (modeRef.current === "select" && !isDrawingWalkwayRef.current) {
-        const now = performance.now();
         if (now - lastSelectHoverAt >= 60) {
           lastSelectHoverAt = now;
           const hoverLayers = getSelectHoverQueryLayers(
@@ -2085,7 +2560,6 @@ export default function Admin3DMapEditor({
         routeOnlyModeRef.current &&
         (modeRef.current === "delete" || modeRef.current === "toggle_edge")
       ) {
-        const now = performance.now();
         if (now - lastSelectHoverAt >= 60) {
           lastSelectHoverAt = now;
           const nearEdge = findNearestEdgeAtScreenPoint(
@@ -2100,6 +2574,7 @@ export default function Admin3DMapEditor({
 
     const canvasEl = map.getCanvas();
     const handleCanvasMouseLeave = () => {
+      clearNodeHoverFeedback();
       if (isPlacingBlock3DRef.current) {
         clearGhostPreview();
       }
@@ -2109,8 +2584,9 @@ export default function Admin3DMapEditor({
     };
     canvasEl.addEventListener("mouseleave", handleCanvasMouseLeave);
 
-    // Right-click cancels Placement Mode immediately (ignored in Route-Only mode)
+    // Right-click cancels Placement Mode immediately (ignored in Viewer & Route-Only mode)
     map.on("contextmenu", (e) => {
+      if (!visibilityPolicyRef.current.allowEditInteractions) return;
       if (routeOnlyModeRef.current) return;
       if (
         (modeRef.current === "customize_3d" || modeRef.current === "select") &&
@@ -2123,6 +2599,13 @@ export default function Admin3DMapEditor({
     });
 
     map.on("click", (e) => {
+      if (modeRef.current === "edit_roads") {
+        if (roadRef.current) handleRoadClick(map, e, roadRef.current);
+        return;
+      }
+      if (!visibilityPolicyRef.current.allowEditInteractions) return;
+      if (performance.now() < suppressNodeClickUntilRef.current) return;
+
       if (isDrawingWalkwayRef.current) {
         onWalkwayDrawClickRef.current?.(e.lngLat.lat, e.lngLat.lng);
         return;
@@ -2144,6 +2627,13 @@ export default function Admin3DMapEditor({
         onMapClickRef.current(e.lngLat.lat, e.lngLat.lng, {
           shiftKey: Boolean(e.originalEvent?.shiftKey),
         });
+        return;
+      }
+
+      // Priority 1: GPU WebGL Node Click (strictly gated by allowRouteNodeClick so hidden nodes can NEVER be clicked or deleted!)
+      const clickedNodeHit = queryInteractiveNodeAtPoint(e.point);
+      if (clickedNodeHit) {
+        onNodeClickRef.current(clickedNodeHit.node);
         return;
       }
 
@@ -2550,6 +3040,15 @@ export default function Admin3DMapEditor({
 
     // Double-click grouped 3D block -> enter Child Drill-Down; double-click area element -> Polygon Vertex Edit
     map.on("dblclick", (e) => {
+      if (modeRef.current === "edit_roads") {
+        // Cancel MapLibre's zoom for this gesture without changing its persisted state.
+        e.preventDefault();
+        if (roadRef.current?.tool === "draw") {
+          roadRef.current.finish();
+        }
+        return;
+      }
+      if (!visibilityPolicyRef.current.allowEditInteractions) return;
       if (readOnlyRef.current) return;
       if (!getSelectClickTargetPolicy(routeOnlyModeRef.current).allowDoubleClick3D) {
         return;
@@ -2603,9 +3102,6 @@ export default function Admin3DMapEditor({
       }
       canvasEl.removeEventListener("mouseleave", handleCanvasMouseLeave);
       resizeObserver.disconnect();
-      for (const m of nodeMarkersRef.current) m.remove();
-      nodeMarkersRef.current = [];
-      nodeMarkerByIdRef.current.clear();
       for (const m of handleMarkersRef.current) m.remove();
       handleMarkersRef.current = [];
       for (const m of groupTransformMarkersRef.current) m.remove();
@@ -2641,6 +3137,12 @@ export default function Admin3DMapEditor({
       }
     };
 
+    const focus = getWalkwayOverlayFocusConfig(mode);
+    const roadPaint = getRoadCasingPaint(mode === "edit_roads", {
+      showSatelliteUnderlay,
+      routeOnlyMode,
+    });
+
     setPaintSafe("satellite-underlay", "raster-opacity", paint.satelliteUnderlayOpacity);
     setPaintSafe("campus-ground", "fill-opacity", paint.campusGroundOpacity);
     setPaintSafe("greens-fill", "fill-opacity", paint.greensFillOpacity);
@@ -2651,7 +3153,13 @@ export default function Admin3DMapEditor({
     setPaintSafe("parking-outline", "line-opacity", paint.parkingOutlineOpacity);
     setPaintSafe("walkways-fill", "fill-opacity", paint.walkwaysFillOpacity);
     setPaintSafe("covered-walkway-guide", "line-opacity", paint.coveredWalkwayGuideOpacity);
-    setPaintSafe("roads-internal", "line-opacity", paint.roadsInternalOpacity);
+    for (const id of ["roads-external-casing", "roads-internal-casing"]) {
+      setPaintSafe(id, "line-color", roadPaint.casingColor);
+      setPaintSafe(id, "line-opacity", roadPaint.casingOpacity);
+    }
+    for (const id of ["roads-external-fill", "roads-internal-fill"]) {
+      setPaintSafe(id, "line-opacity", roadPaint.fillOpacity);
+    }
     setPaintSafe("buildings-outline", "line-opacity", paint.buildingsOutlineOpacity);
 
     setPaintSafe("buildings-3d-solid", "fill-extrusion-opacity", paint.buildingsSolidOpacity);
@@ -2681,12 +3189,38 @@ export default function Admin3DMapEditor({
     setPaintSafe("trees-3d", "fill-extrusion-height", paint.trees3DHeight);
     setPaintSafe("trees-3d", "fill-extrusion-base", paint.trees3DBase);
 
+    setPaintSafe("admin-edges-active", "line-color", focus.edgeActiveColor);
     setPaintSafe("admin-edges-active", "line-width", paint.edgeActiveWidth);
-    setPaintSafe("admin-edges-active", "line-opacity", paint.edgeActiveOpacity);
+    setPaintSafe(
+      "admin-edges-active",
+      "line-opacity",
+      focus.edgeActiveOpacityOverride ?? paint.edgeActiveOpacity
+    );
+    setPaintSafe("admin-edges-inactive", "line-color", focus.edgeInactiveColor);
     setPaintSafe("admin-edges-inactive", "line-width", paint.edgeInactiveWidth);
-    setPaintSafe("admin-edges-inactive", "line-opacity", paint.edgeInactiveOpacity);
+    setPaintSafe(
+      "admin-edges-inactive",
+      "line-opacity",
+      focus.edgeInactiveOpacityOverride ?? paint.edgeInactiveOpacity
+    );
+    setPaintSafe("admin-edges-auto-closed", "line-color", focus.edgeAutoClosedColor);
     setPaintSafe("admin-edges-auto-closed", "line-width", paint.edgeAutoClosedWidth);
-    setPaintSafe("admin-edges-auto-closed", "line-opacity", paint.edgeAutoClosedOpacity);
+    setPaintSafe(
+      "admin-edges-auto-closed",
+      "line-opacity",
+      focus.edgeAutoClosedOpacityOverride ?? paint.edgeAutoClosedOpacity
+    );
+    setPaintSafe("admin-arrival-links", "line-color", focus.arrivalLinkColor);
+    setPaintSafe("admin-arrival-links", "line-opacity", focus.arrivalLinkOpacity);
+    setPaintSafe("admin-draft-path-line", "line-color", focus.draftPathColor);
+    setPaintSafe("admin-draft-path-line", "line-opacity", focus.draftPathOpacity);
+    setPaintSafe("admin-draft-path-points", "circle-color", focus.draftPathColor);
+    setPaintSafe("admin-draft-path-points", "circle-opacity", focus.draftPathOpacity);
+    setPaintSafe("admin-draft-path-points", "circle-stroke-opacity", focus.draftPathOpacity);
+    setPaintSafe("admin-nodes-circle", "circle-color", focus.nodeFillColor);
+    setPaintSafe("admin-nodes-circle", "circle-stroke-color", focus.nodeStrokeColor);
+    setPaintSafe("admin-nodes-circle", "circle-opacity", focus.nodeOpacity);
+    setPaintSafe("admin-nodes-circle", "circle-stroke-opacity", focus.nodeOpacity);
     setPaintSafe("admin-edges-hitbox", "line-width", paint.edgeHitboxWidth);
   }, [mode, showSatelliteUnderlay, buildingOpacity, routeOnlyMode, mapReady]);
 
@@ -2828,7 +3362,13 @@ export default function Admin3DMapEditor({
     const isPlacementActive =
       isPlacingBlock3D && (mode === "customize_3d" || mode === "select");
     const canvas = map.getCanvas();
-    if (isPlacementActive || mode === "add_node" || mode === "draw_path") {
+    if (
+      isPlacementActive ||
+      mode === "add_node" ||
+      mode === "draw_path" ||
+      roadStudio?.tool === "draw" ||
+      roadStudio?.tool === "add_bend"
+    ) {
       canvas.style.cursor = "crosshair";
     } else {
       canvas.style.cursor = "";
@@ -2840,7 +3380,7 @@ export default function Admin3DMapEditor({
         | undefined;
       ghostSrc?.setData(EMPTY_FC);
     }
-  }, [mode, isPlacingBlock3D, ghostBlockTemplate?.tool, mapReady]);
+  }, [mode, isPlacingBlock3D, ghostBlockTemplate?.tool, mapReady, roadStudio?.tool]);
 
   // Compute exact 3D transform handle coordinates from the latest block geometry (both rectangle & custom polygon_ring)
   const computeBuildingHandleLayout = useCallback((bldg: Building3DOverride) => {
@@ -2969,6 +3509,8 @@ export default function Admin3DMapEditor({
   );
   const isMultiSelecting = (multiSelectedIds?.size ?? 0) >= 2;
   const allow3DHandlesAndMarquee =
+    mode !== "edit_roads" &&
+    visibilityPolicy.allowEditInteractions &&
     getSelectClickTargetPolicy(routeOnlyMode).allow3DHandlesAndMarquee;
   const selectedIdForHandles =
     !readOnly &&
@@ -3079,8 +3621,12 @@ export default function Admin3DMapEditor({
       // Live-sync linked Green building-center dot & orange dashed association lines (Orange/Blue nodes stay stationary)
       const linkedNodeId = snap.linked_node_id;
       if (linkedNodeId && linkedNodeId > 0) {
-        const greenMarker = nodeMarkerByIdRef.current.get(linkedNodeId);
-        greenMarker?.setLngLat([nextCenterLng, nextCenterLat]);
+        updateSingleAdminNodeCoordOnGPU(
+          map,
+          linkedNodeId,
+          nextCenterLat,
+          nextCenterLng
+        );
 
         const arrivalSrc = map.getSource("adminArrivalLinks") as
           | maplibregl.GeoJSONSource
@@ -3629,6 +4175,7 @@ export default function Admin3DMapEditor({
       const src = map.getSource(id) as maplibregl.GeoJSONSource | undefined;
       if (src && data) src.setData(data as GeoJSON.FeatureCollection);
     };
+    syncSource("roads", effectiveDataset.roads);
     syncSource("parking", effectiveDataset.parking);
     syncSource("greens", effectiveDataset.greens);
     syncSource("water", effectiveDataset.water);
@@ -3759,9 +4306,12 @@ export default function Admin3DMapEditor({
                 }
                 const linkedNodeId = selBldg.linked_node_id;
                 if (linkedNodeId && linkedNodeId > 0) {
-                  nodeMarkerByIdRef.current
-                    .get(linkedNodeId)
-                    ?.setLngLat([c.lng, c.lat]);
+                  updateSingleAdminNodeCoordOnGPU(
+                    map,
+                    linkedNodeId,
+                    c.lat,
+                    c.lng
+                  );
                   const arrivalSrc = map.getSource("adminArrivalLinks") as
                     | maplibregl.GeoJSONSource
                     | undefined;
@@ -4761,8 +5311,12 @@ export default function Admin3DMapEditor({
       const grp = (nextPayload.groups || []).find((g) => g.id === activeGroupId);
       const linkedNodeId = grp?.linked_node_id;
       if (linkedNodeId && linkedNodeId > 0 && bounds) {
-        const greenMarker = nodeMarkerByIdRef.current.get(linkedNodeId);
-        greenMarker?.setLngLat([bounds.centerLng, bounds.centerLat]);
+        updateSingleAdminNodeCoordOnGPU(
+          map,
+          linkedNodeId,
+          bounds.centerLat,
+          bounds.centerLng
+        );
 
         const arrivalSrc = map.getSource("adminArrivalLinks") as
           | maplibregl.GeoJSONSource
@@ -5122,79 +5676,56 @@ export default function Admin3DMapEditor({
     mapReady,
   ]);
 
-  // Sync Admin Edges GeoJSON
+  // Clear pending drag overrides whenever switching map versions
   useEffect(() => {
+    pendingCommittedCoordsRef.current.clear();
+    activeDragCoordRef.current = null;
+  }, [mapVersionKey]);
+
+  // Prune pending committed coordinates once base `nodes` reflects the committed move
+  useEffect(() => {
+    if (pendingCommittedCoordsRef.current.size === 0) return;
+    pendingCommittedCoordsRef.current = reconcilePendingNodeCoords(
+      nodes,
+      pendingCommittedCoordsRef.current
+    );
+  }, [nodes]);
+
+  // Sync Admin Edges GeoJSON (hidden with EMPTY_FC in Viewer Mode)
+  const syncAdminEdgesLayer = useCallback(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map) return;
 
     const src = map.getSource("adminEdges") as
       | maplibregl.GeoJSONSource
       | undefined;
     if (!src) return;
 
-    const disabledBuildingIds = new Set<number>();
-    const disabledArrivalIds = new Set<number>();
-    for (const n of nodes) {
-      if (n.is_building && n.is_active === false) {
-        disabledBuildingIds.add(n.id);
-      }
-    }
-    for (const n of nodes) {
-      if (!n.is_building && n.node_type === "building_entrance") {
-        if (
-          n.is_active === false ||
-          (n.building_node_id && disabledBuildingIds.has(n.building_node_id))
-        ) {
-          disabledArrivalIds.add(n.id);
-        }
-      }
-    }
-    const activeDegree = new Map<number, number>();
-    for (const edge of edges) {
-      if (!edge.is_active) continue;
-      activeDegree.set(edge.from_node, (activeDegree.get(edge.from_node) ?? 0) + 1);
-      activeDegree.set(edge.to_node, (activeDegree.get(edge.to_node) ?? 0) + 1);
+    if (!visibilityPolicy.showEdges) {
+      src.setData(EMPTY_FC);
+      return;
     }
 
-    const features: GeoJSON.Feature[] = [];
-    for (const edge of edges) {
-      const from = nodeById.get(edge.from_node);
-      const to = nodeById.get(edge.to_node);
-      if (!from || !to) continue;
-      // Match backend corridor-safe spur check: auto-close direct edges to closed buildings
-      // or dead-end arrival spurs (degree <= 1), while keeping mid-corridor walkways blue.
-      const autoClosed =
-        edge.is_active &&
-        (disabledBuildingIds.has(edge.from_node) ||
-          disabledBuildingIds.has(edge.to_node) ||
-          (disabledArrivalIds.has(edge.from_node) &&
-            (activeDegree.get(edge.from_node) ?? 0) <= 1) ||
-          (disabledArrivalIds.has(edge.to_node) &&
-            (activeDegree.get(edge.to_node) ?? 0) <= 1));
-      features.push({
-        type: "Feature",
-        properties: {
-          id: edge.id,
-          is_active: edge.is_active,
-          auto_closed: autoClosed,
-          distance_m: edge.distance_m,
-        },
-        geometry: {
-          type: "LineString",
-          coordinates: [
-            [from.lng, from.lat],
-            [to.lng, to.lat],
-          ],
-        },
-      });
-    }
+    const features = buildEffectiveAdminEdgeFeatures(
+      nodes,
+      edges,
+      pendingCommittedCoordsRef.current,
+      activeDragCoordRef.current
+    );
     src.setData({ type: "FeatureCollection", features });
-  }, [edges, nodes, nodeById, mapReady]);
+  }, [edges, nodes, visibilityPolicy.showEdges]);
+
+  syncAdminEdgesLayerRef.current = syncAdminEdgesLayer;
+
+  useEffect(() => {
+    if (!mapReady) return;
+    syncAdminEdgesLayer();
+  }, [mapReady, syncAdminEdgesLayer]);
 
   // Sync Editor-only Orange Dashed Association Lines (Orange Arrival Point -> Green Building Center)
-  useEffect(() => {
+  const syncAdminArrivalLinksLayer = useCallback(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map) return;
 
     const src = map.getSource("adminArrivalLinks") as
       | maplibregl.GeoJSONSource
@@ -5202,6 +5733,7 @@ export default function Admin3DMapEditor({
     if (!src) return;
 
     const hideMarkers =
+      !visibilityPolicy.showArrivalLinks ||
       (mode === "customize_3d" && !placingArrivalBuilding) ||
       isPlacingBlock3D ||
       editVertices3D;
@@ -5210,53 +5742,29 @@ export default function Admin3DMapEditor({
       return;
     }
 
-    const features: GeoJSON.Feature[] = [];
-    for (const node of nodes) {
-      if (
-        node.is_building ||
-        node.node_type !== "building_entrance" ||
-        !node.building_node_id
-      ) {
-        continue;
-      }
-      const parentBuilding = nodeById.get(node.building_node_id);
-      if (!parentBuilding) continue;
-      if (
-        linkedBuildingNodeIds &&
-        !linkedBuildingNodeIds.has(parentBuilding.id)
-      ) {
-        continue;
-      }
-      const isLinkDisabled =
-        node.is_active === false || parentBuilding.is_active === false;
-      features.push({
-        type: "Feature",
-        properties: {
-          arrival_id: node.id,
-          building_id: parentBuilding.id,
-          is_disabled: isLinkDisabled,
-        },
-        geometry: {
-          type: "LineString",
-          coordinates: [
-            [node.lng, node.lat],
-            [parentBuilding.lng, parentBuilding.lat],
-          ],
-        },
-      });
-    }
+    const features = buildEffectiveAdminArrivalLinkFeatures(
+      nodes,
+      linkedBuildingNodeIds,
+      pendingCommittedCoordsRef.current,
+      activeDragCoordRef.current
+    );
     src.setData({ type: "FeatureCollection", features });
   }, [
     nodes,
-    nodeById,
     linkedBuildingNodeIds,
+    visibilityPolicy.showArrivalLinks,
     mode,
     placingArrivalBuilding,
     isPlacingBlock3D,
     editVertices3D,
-    allow3DHandlesAndMarquee,
-    mapReady,
   ]);
+
+  syncAdminArrivalLinksLayerRef.current = syncAdminArrivalLinksLayer;
+
+  useEffect(() => {
+    if (!mapReady) return;
+    syncAdminArrivalLinksLayer();
+  }, [mapReady, syncAdminArrivalLinksLayer, allow3DHandlesAndMarquee]);
 
   // Sync Survey Tracks Overlay
   useEffect(() => {
@@ -5496,31 +6004,110 @@ export default function Admin3DMapEditor({
     };
   }, [selectedWalkway, mapReady, readOnly, allow3DHandlesAndMarquee]);
 
-  // Sync Interactive Admin Node Markers (clickable + smooth Drag & Drop in add_node mode!)
+  // Keep nodeByIdRef synced for O(1) GPU canvas hit-tests & drag callbacks
   useEffect(() => {
+    nodeByIdRef.current = nodeById;
+  }, [nodeById]);
+
+  const shouldShowNodesNow =
+    visibilityPolicy.showNodes &&
+    !(mode === "customize_3d" && !placingArrivalBuilding) &&
+    !isPlacingBlock3D &&
+    !editVertices3D;
+
+  // Sync MapLibre layer visibility for Viewer Mode vs Edit Mode vs Hide All Nodes vs Road Focus Mode (re-run on style.load too)
+  const syncAdminLayerVisibility = useCallback(() => {
     const map = mapRef.current;
-    if (!map || !mapReady) return;
+    if (!map) return;
 
-    for (const m of nodeMarkersRef.current) m.remove();
-    nodeMarkersRef.current = [];
-    nodeMarkerByIdRef.current.clear();
+    const focus = getWalkwayOverlayFocusConfig(mode);
+    const setVisibilitySafe = (layerId: string, visible: boolean) => {
+      if (map.getLayer(layerId)) {
+        map.setLayoutProperty(
+          layerId,
+          "visibility",
+          visible ? "visible" : "none"
+        );
+      }
+    };
 
-    // Hide node pins during 3D placement, vertex editing, or customize_3d (unless placing an Orange arrival dot)
-    if (
-      (mode === "customize_3d" && !placingArrivalBuilding) ||
-      isPlacingBlock3D ||
-      editVertices3D
-    ) {
+    for (const id of ADMIN_NODE_LAYER_IDS) {
+      const visible =
+        id === "admin-nodes-circle"
+          ? shouldShowNodesNow
+          : id === "admin-nodes-hitbox"
+            ? shouldShowNodesNow && focus.showHitboxLayers
+            : shouldShowNodesNow && focus.showNodeHalos;
+      setVisibilitySafe(id, visible);
+    }
+    for (const id of ADMIN_EDGE_LAYER_IDS) {
+      const visible =
+        id === "admin-edges-hitbox" ||
+        id === "admin-split-edge-highlight" ||
+        id === "admin-split-edge-dot"
+          ? visibilityPolicy.showEdges && focus.showHitboxLayers
+          : visibilityPolicy.showEdges;
+      setVisibilitySafe(id, visible);
+    }
+    if (focus.lockWalkwaysAndNodes) {
+      const splitSrc = map.getSource("adminSplitEdgeHover") as
+        | maplibregl.GeoJSONSource
+        | undefined;
+      splitSrc?.setData(EMPTY_FC);
+    }
+    setVisibilitySafe(
+      "admin-arrival-links",
+      visibilityPolicy.showArrivalLinks && shouldShowNodesNow
+    );
+    for (const id of ADMIN_EDIT_ONLY_GUIDE_LAYER_IDS) {
+      setVisibilitySafe(id, visibilityPolicy.allowEditInteractions);
+    }
+  }, [
+    mode,
+    shouldShowNodesNow,
+    visibilityPolicy.showEdges,
+    visibilityPolicy.showArrivalLinks,
+    visibilityPolicy.allowEditInteractions,
+  ]);
+
+  // Sync GPU WebGL Admin Nodes GeoJSON (0 DOM markers, 60 FPS GPU circle layers)
+  const syncAdminNodesLayer = useCallback(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const src = map.getSource("adminNodes") as
+      | maplibregl.GeoJSONSource
+      | undefined;
+    if (!src) return;
+
+    if (!shouldShowNodesNow) {
+      adminNodesFeaturesRef.current = [];
+      src.setData(EMPTY_FC);
+      hoveredNodeIdRef.current = null;
+      if (map.getLayer("admin-nodes-hover-halo")) {
+        map.setFilter("admin-nodes-hover-halo", ["==", ["get", "id"], -1]);
+      }
+      setHoveredNodeTooltip(null);
+      if (visibilityPolicy.isViewerMode || hideAllNodes) {
+        map.getCanvas().style.cursor = "";
+      }
       return;
     }
 
-    const canvas = map.getCanvas();
-    const canDragNodes =
-      !readOnly &&
-      (mode === "select" || mode === "add_node") &&
-      !isDrawingWalkway &&
-      !placingArrivalBuilding;
+    const typeColor: Record<string, string> = {
+      building_entrance: "#F97316",
+      indoor_walkway: "#7C3AED",
+      elevator: "#9333EA",
+      stairs: "#6366F1",
+    };
+    const nodeTypeLabel: Record<string, string> = {
+      building_entrance: "จุดถึงอาคาร (สีส้ม)",
+      indoor_walkway: "ทางเดินในอาคาร",
+      elevator: "ลิฟต์",
+      stairs: "บันได",
+    };
 
+    const features: GeoJSON.Feature[] = [];
     for (const node of nodes) {
       // Dynamic Green-Dot Binding Rule: render Green building-center dots ONLY for buildings linked to a placed 3D block
       if (
@@ -5530,6 +6117,7 @@ export default function Admin3DMapEditor({
       ) {
         continue;
       }
+
       const isSelectedSource = selectedSourceNodeId === node.id;
       const isArrivalPoint =
         !node.is_building && node.node_type === "building_entrance";
@@ -5541,25 +6129,18 @@ export default function Admin3DMapEditor({
       const isNodeDisabled =
         node.is_active === false ||
         (isArrivalPoint && linkedBuilding?.is_active === false);
-      const isInteractiveNode = isRouteNodeInteractive(node, routeOnlyMode);
-      const size = node.is_building
-        ? 22
+      const isInteractiveNode =
+        mode !== "edit_roads" && isRouteNodeInteractive(node, routeOnlyMode);
+
+      const tier: AdminNodeVisualTier = node.is_building
+        ? "building"
         : isArrivalPoint
-          ? 18
+          ? "arrival"
           : isIndoorNode
-            ? 15
-            : 12;
-      const hitSize =
-        routeOnlyMode && isInteractiveNode
-          ? Math.max(24, size + 4)
-          : Math.max(20, size);
-      const typeColor: Record<string, string> = {
-        building_entrance: "#F97316",
-        indoor_walkway: "#7C3AED",
-        elevator: "#9333EA",
-        stairs: "#6366F1",
-      };
-      const bg = isSelectedSource
+            ? "indoor"
+            : "junction";
+
+      const color = isSelectedSource
         ? "#F59E0B"
         : mode === "delete"
           ? "#DC2626"
@@ -5572,222 +6153,314 @@ export default function Admin3DMapEditor({
                 ? "#94A3B8"
                 : "#F97316"
               : typeColor[node.node_type || ""] ||
-              (isIndoorNode ? "#7C3AED" : "#2563EB");
+                (isIndoorNode ? "#7C3AED" : "#2563EB");
 
-      const el = document.createElement("button");
-      el.type = "button";
-      const nodeTypeLabel: Record<string, string> = {
-        building_entrance: "จุดถึงอาคาร (สีส้ม)",
-        indoor_walkway: "ทางเดินในอาคาร",
-        elevator: "ลิฟต์",
-        stairs: "บันได",
-      };
-      // Green building center dots are strictly locked to their 3D building centroid (no direct pointer dragging)
-      const canDragThisNode = canDragNodes && !node.is_building && isInteractiveNode;
       const baseTitle = isArrivalPoint
         ? isNodeDisabled
-          ? `ปิดใช้งานชั่วคราว (ตึกปิด): ${linkedBuilding?.name || node.name || `อาคาร #${node.building_node_id ?? node.id}`}`
+          ? `ปิดใช้งานชั่วคราว: ${linkedBuilding?.name || node.name || `อาคาร #${node.building_node_id ?? node.id}`}`
           : `จุดหมาย: ${linkedBuilding?.name || node.name || `อาคาร #${node.building_node_id ?? node.id}`}`
         : `#${node.id} ${node.name || (node.is_building ? "จุดกึ่งกลางอาคาร" : "จุดเส้นทางเดิน")}`;
-      el.title = `${baseTitle}${isArrivalPoint ? ` (#${node.id})` : ""}${node.floor ? ` · ชั้น ${node.floor}` : ""
-        }${!isArrivalPoint && node.building_node_id
+      const tooltip = `${baseTitle}${isArrivalPoint ? ` (#${node.id})` : ""}${
+        node.floor ? ` · ชั้น ${node.floor}` : ""
+      }${
+        !isArrivalPoint && node.building_node_id
           ? ` · ${linkedBuilding?.name || `อาคาร #${node.building_node_id}`}`
           : ""
-        }${!isArrivalPoint && nodeTypeLabel[node.node_type || ""]
+      }${
+        !isArrivalPoint && nodeTypeLabel[node.node_type || ""]
           ? ` · ${nodeTypeLabel[node.node_type || ""]}`
           : ""
-        }${node.is_building
-          ? isNodeDisabled
-            ? " (ปิดใช้งานชั่วคราว — ล็อกตำแหน่งตามบล็อก 3D)"
-            : " (จุดกึ่งกลางอาคาร — ล็อกตำแหน่งตามบล็อก 3D)"
-          : canDragThisNode
-            ? " (ลากเพื่อย้ายตำแหน่ง / คลิกเพื่อเปลี่ยนบทบาทหรือแก้ไข)"
-            : ""
-        }`;
-      el.style.width = `${hitSize}px`;
-      el.style.height = `${hitSize}px`;
-      if (!isInteractiveNode) {
-        // In Route-Only Mode, keep green building-center pins visible as dimmed landmarks
-        // without intercepting clicks/drags on through-building route nodes/edges underneath.
-        el.style.pointerEvents = "none";
-        el.style.opacity = "0.35";
-        el.tabIndex = -1;
-        el.setAttribute("aria-hidden", "true");
-      } else if (routeOnlyMode) {
-        el.style.zIndex = "35";
-      }
-      if (isSelectedSource) {
-        el.dataset.selected = "true";
-      }
-      if (canDragThisNode) {
-        el.style.touchAction = "none";
-      }
-      el.className = `admin-node-marker ${canDragThisNode ? "cursor-grab active:cursor-grabbing" : "cursor-pointer"
-        }`;
-      const dotShadow =
-        isArrivalPoint && !isNodeDisabled
-          ? "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 0 0 calc(var(--admin-node-ring, 2px) + 2.5px) rgba(249,115,22,0.32),0 2px 6px rgba(15,23,42,0.38)"
-          : routeOnlyMode && isInteractiveNode
-            ? "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 0 0 calc(var(--admin-node-ring, 2px) + 2px) rgba(14,165,233,0.4),0 2px 8px rgba(15,23,42,0.45)"
-            : "0 0 0 var(--admin-node-ring, 2px) #FFFFFF,0 2px 6px rgba(15,23,42,0.38)";
-      el.innerHTML = `
-        <span class="admin-node-scale-wrap">
-          ${isSelectedSource ? `<span class="admin-node-selected-ring"></span>` : ""}
-          <span class="admin-node-dot" style="width:${size}px;height:${size}px;background:${bg};box-shadow:${dotShadow};"></span>
-        </span>
-      `;
+      }`;
 
-      const marker = new maplibregl.Marker({ element: el, anchor: "center" })
-        .setLngLat([node.lng, node.lat])
-        .addTo(map);
+      const effectiveCoord = resolveEffectiveNodeCoord(
+        node,
+        pendingCommittedCoordsRef.current,
+        activeDragCoordRef.current
+      );
 
-      let draggedRecently = false;
-
-      if (canDragThisNode) {
-        el.addEventListener("pointerdown", (ev) => {
-          if (ev.button === 2) return;
-          ev.stopPropagation();
-          const startX = ev.clientX;
-          const startY = ev.clientY;
-          let isDragging = false;
-          let latestLat = node.lat;
-          let latestLng = node.lng;
-
-          const updateEdgesLive = (movingLat: number, movingLng: number) => {
-            const edgeSrc = map.getSource("adminEdges") as
-              | maplibregl.GeoJSONSource
-              | undefined;
-            if (!edgeSrc) return;
-            const features: GeoJSON.Feature[] = [];
-            for (const edge of edgesListRef.current) {
-              const from = nodeById.get(edge.from_node);
-              const to = nodeById.get(edge.to_node);
-              if (!from || !to) continue;
-              const fromCoord: [number, number] =
-                edge.from_node === node.id
-                  ? [movingLng, movingLat]
-                  : [from.lng, from.lat];
-              const toCoord: [number, number] =
-                edge.to_node === node.id
-                  ? [movingLng, movingLat]
-                  : [to.lng, to.lat];
-              features.push({
-                type: "Feature",
-                properties: {
-                  id: edge.id,
-                  is_active: edge.is_active,
-                  distance_m: edge.distance_m,
-                },
-                geometry: {
-                  type: "LineString",
-                  coordinates: [fromCoord, toCoord],
-                },
-              });
-            }
-            edgeSrc.setData({ type: "FeatureCollection", features });
-
-            // Also live-update orange dashed association lines while dragging an Orange arrival dot or Green building dot
-            const arrivalSrc = map.getSource("adminArrivalLinks") as
-              | maplibregl.GeoJSONSource
-              | undefined;
-            if (arrivalSrc) {
-              const linkFeatures: GeoJSON.Feature[] = [];
-              for (const n of nodesListRef.current) {
-                if (
-                  n.is_building ||
-                  n.node_type !== "building_entrance" ||
-                  !n.building_node_id
-                ) {
-                  continue;
-                }
-                const parent = nodeById.get(n.building_node_id);
-                if (!parent) continue;
-                const arrivalCoord: [number, number] =
-                  n.id === node.id ? [movingLng, movingLat] : [n.lng, n.lat];
-                const parentCoord: [number, number] =
-                  parent.id === node.id
-                    ? [movingLng, movingLat]
-                    : [parent.lng, parent.lat];
-                linkFeatures.push({
-                  type: "Feature",
-                  properties: { arrival_id: n.id, building_id: parent.id },
-                  geometry: {
-                    type: "LineString",
-                    coordinates: [arrivalCoord, parentCoord],
-                  },
-                });
-              }
-              arrivalSrc.setData({
-                type: "FeatureCollection",
-                features: linkFeatures,
-              });
-            }
-          };
-
-          const onMove = (me: PointerEvent) => {
-            if (!isDragging) {
-              if (Math.hypot(me.clientX - startX, me.clientY - startY) < 5) {
-                return;
-              }
-              isDragging = true;
-              draggedRecently = true;
-              map.dragPan.disable();
-              map.dragRotate.disable();
-              map.doubleClickZoom.disable();
-              canvas.style.cursor = "grabbing";
-            }
-            me.preventDefault();
-            const r = canvas.getBoundingClientRect();
-            const ll = map.unproject([me.clientX - r.left, me.clientY - r.top]);
-            latestLat = Number(ll.lat.toFixed(6));
-            latestLng = Number(ll.lng.toFixed(6));
-            marker.setLngLat([latestLng, latestLat]);
-            updateEdgesLive(latestLat, latestLng);
-            setDraggingNodeInfo({
-              id: node.id,
-              name: node.name || (node.is_building ? "อาคาร" : "จุดแยกทางเดิน"),
-              lat: latestLat,
-              lng: latestLng,
-            });
-          };
-
-          const onUp = () => {
-            window.removeEventListener("pointermove", onMove);
-            window.removeEventListener("pointerup", onUp);
-            window.removeEventListener("pointercancel", onUp);
-            window.removeEventListener("blur", onUp);
-            if (isDragging) {
-              map.dragPan.enable();
-              map.dragRotate.enable();
-              map.doubleClickZoom.enable();
-              canvas.style.cursor = "crosshair";
-              setDraggingNodeInfo(null);
-              onDragNodeEndRef.current?.(node, latestLat, latestLng);
-              window.setTimeout(() => {
-                draggedRecently = false;
-              }, 80);
-            }
-          };
-
-          window.addEventListener("pointermove", onMove, { passive: false });
-          window.addEventListener("pointerup", onUp);
-          window.addEventListener("pointercancel", onUp);
-          window.addEventListener("blur", onUp);
-        });
-      }
-
-      if (isInteractiveNode) {
-        el.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          if (draggedRecently) return;
-          onNodeClickRef.current(node);
-        });
-      }
-
-      nodeMarkersRef.current.push(marker);
-      nodeMarkerByIdRef.current.set(node.id, marker);
+      features.push({
+        type: "Feature",
+        properties: {
+          id: node.id,
+          tier,
+          color,
+          opacity: isInteractiveNode ? 1 : 0.32,
+          is_interactive: isInteractiveNode,
+          is_selected: isSelectedSource,
+          is_arrival: isArrivalPoint,
+          is_disabled: isNodeDisabled,
+          route_only_glow: routeOnlyMode && isInteractiveNode,
+          tooltip,
+        },
+        geometry: {
+          type: "Point",
+          coordinates: [effectiveCoord.lng, effectiveCoord.lat],
+        },
+      });
     }
-  }, [nodes, nodeById, linkedBuildingNodeIds, selectedSourceNodeId, mode, routeOnlyMode, isDrawingWalkway, isPlacingBlock3D, placingArrivalBuilding, editVertices3D, mapReady, readOnly]);
+
+    if (mode === "edit_roads") {
+      hoveredNodeIdRef.current = null;
+      if (map.getLayer("admin-nodes-hover-halo")) {
+        map.setFilter("admin-nodes-hover-halo", ["==", ["get", "id"], -1]);
+      }
+      setHoveredNodeTooltip(null);
+    }
+
+    adminNodesFeaturesRef.current = features;
+    src.setData({ type: "FeatureCollection", features });
+  }, [
+    shouldShowNodesNow,
+    visibilityPolicy.isViewerMode,
+    hideAllNodes,
+    nodes,
+    nodeById,
+    linkedBuildingNodeIds,
+    selectedSourceNodeId,
+    mode,
+    routeOnlyMode,
+  ]);
+
+  syncAdminLayerVisibilityRef.current = syncAdminLayerVisibility;
+  syncAdminNodesLayerRef.current = syncAdminNodesLayer;
+
+  useEffect(() => {
+    if (!mapReady) return;
+    syncAdminLayerVisibility();
+    syncAdminNodesLayer();
+  }, [mapReady, syncAdminLayerVisibility, syncAdminNodesLayer]);
+
+  // Smooth 60 FPS Single-Node Dragging via MapLibre canvas pointer events + rAF GPU GeoJSON update (0 DOM markers)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapReady) return;
+
+    const canDragNodes =
+      !roadStudio &&
+      mode !== "edit_roads" &&
+      !readOnly &&
+      shouldShowNodesNow &&
+      visibilityPolicy.allowRouteNodeClick &&
+      (mode === "select" || mode === "add_node") &&
+      !isDrawingWalkway &&
+      !placingArrivalBuilding;
+
+    if (!canDragNodes) return;
+
+    const canvas = map.getCanvas();
+    let activeCleanup: (() => void) | null = null;
+
+    const handlePointerDown = (ev: PointerEvent) => {
+      if (ev.button !== 0 || ev.shiftKey || orbitModeRef.current) return;
+      if (!map.getLayer("admin-nodes-hitbox")) return;
+
+      const rect = canvas.getBoundingClientRect();
+      const pt: [number, number] = [
+        ev.clientX - rect.left,
+        ev.clientY - rect.top,
+      ];
+      const hits = map.queryRenderedFeatures(pt, {
+        layers: ["admin-nodes-hitbox"],
+      });
+
+      let targetNode: MapNode | null = null;
+      for (const feat of hits) {
+        if (!feat.properties?.is_interactive) continue;
+        const nId = Number(feat.properties?.id);
+        const candidate = nodeByIdRef.current.get(nId);
+        // Green building center dots remain strictly locked to their 3D building centroid
+        if (candidate && !candidate.is_building) {
+          targetNode = candidate;
+          break;
+        }
+      }
+      if (!targetNode) return;
+
+      const dragNode = targetNode;
+      const initialCoord = resolveEffectiveNodeCoord(
+        dragNode,
+        pendingCommittedCoordsRef.current,
+        activeDragCoordRef.current
+      );
+      const startX = ev.clientX;
+      const startY = ev.clientY;
+      let isDragging = false;
+      let latestLat = initialCoord.lat;
+      let latestLng = initialCoord.lng;
+      let rafId: number | null = null;
+      let finished = false;
+
+      const flushGPUDragCoords = (active: ActiveNodeDragCoord | null) => {
+        updateSingleAdminNodeCoordOnGPU(map, dragNode.id, latestLat, latestLng);
+
+        const edgeSrc = map.getSource("adminEdges") as
+          | maplibregl.GeoJSONSource
+          | undefined;
+        if (edgeSrc) {
+          const edgeFeatures = buildEffectiveAdminEdgeFeatures(
+            nodesListRef.current,
+            edgesListRef.current,
+            pendingCommittedCoordsRef.current,
+            active
+          );
+          edgeSrc.setData({ type: "FeatureCollection", features: edgeFeatures });
+        }
+
+        const arrivalSrc = map.getSource("adminArrivalLinks") as
+          | maplibregl.GeoJSONSource
+          | undefined;
+        if (arrivalSrc) {
+          const linkFeatures = buildEffectiveAdminArrivalLinkFeatures(
+            nodesListRef.current,
+            linkedBuildingNodeIdsRef.current,
+            pendingCommittedCoordsRef.current,
+            active
+          );
+          arrivalSrc.setData({
+            type: "FeatureCollection",
+            features: linkFeatures,
+          });
+        }
+      };
+
+      const applyLiveGPUDragFrame = () => {
+        rafId = null;
+        const active: ActiveNodeDragCoord = {
+          nodeId: dragNode.id,
+          lat: latestLat,
+          lng: latestLng,
+        };
+        activeDragCoordRef.current = active;
+        flushGPUDragCoords(active);
+
+        setDraggingNodeInfo({
+          id: dragNode.id,
+          name: dragNode.name || "จุดแยกทางเดิน",
+          lat: latestLat,
+          lng: latestLng,
+        });
+      };
+
+      const onMove = (me: PointerEvent) => {
+        if (!isDragging) {
+          if (Math.hypot(me.clientX - startX, me.clientY - startY) < 5) {
+            return;
+          }
+          isDragging = true;
+          map.dragPan.disable();
+          map.dragRotate.disable();
+          map.doubleClickZoom.disable();
+          canvas.style.cursor = "grabbing";
+          setHoveredNodeTooltip(null);
+        }
+        me.preventDefault();
+        const r = canvas.getBoundingClientRect();
+        const ll = map.unproject([me.clientX - r.left, me.clientY - r.top]);
+        latestLat = Number(ll.lat.toFixed(6));
+        latestLng = Number(ll.lng.toFixed(6));
+        if (rafId === null) {
+          rafId = window.requestAnimationFrame(applyLiveGPUDragFrame);
+        }
+      };
+
+      const finishDrag = (commit: boolean) => {
+        if (finished) return;
+        finished = true;
+        activeCleanup = null;
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", onUp);
+        window.removeEventListener("pointercancel", onCancel);
+        window.removeEventListener("blur", onCancel);
+        if (rafId !== null) {
+          window.cancelAnimationFrame(rafId);
+          rafId = null;
+        }
+        activeDragCoordRef.current = null;
+        if (isDragging) {
+          if (!orbitModeRef.current) {
+            map.dragPan.enable();
+          }
+          map.dragRotate.enable();
+          map.doubleClickZoom.enable();
+          canvas.style.cursor =
+            modeRef.current === "add_node" ? "crosshair" : "";
+          setDraggingNodeInfo(null);
+          // Suppress follow-up map click for 180ms so releasing a drag never opens node modal
+          const suppressUntil = performance.now() + 180;
+          suppressNodeClickUntilRef.current = suppressUntil;
+          suppressEmptyClickUntilRef.current = suppressUntil;
+          if (commit) {
+            const committedLat = latestLat;
+            const committedLng = latestLng;
+            // Lock this node's committed coordinate immediately so consecutive drags of other nodes
+            // never snap this node or its connected edges back to stale pre-drag coordinates.
+            pendingCommittedCoordsRef.current.set(dragNode.id, {
+              lat: committedLat,
+              lng: committedLng,
+            });
+            // Flush final pointerup coordinates to GPU sources synchronously
+            flushGPUDragCoords(null);
+            const maybePromise = onDragNodeEndRef.current?.(
+              dragNode,
+              committedLat,
+              committedLng
+            );
+            if (
+              maybePromise &&
+              typeof (maybePromise as Promise<unknown>).then === "function"
+            ) {
+              void (maybePromise as Promise<boolean | void>).then((ok) => {
+                if (ok !== false) return;
+                const currentPending = pendingCommittedCoordsRef.current.get(
+                  dragNode.id
+                );
+                if (
+                  currentPending &&
+                  Math.abs(currentPending.lat - committedLat) < 1e-6 &&
+                  Math.abs(currentPending.lng - committedLng) < 1e-6
+                ) {
+                  pendingCommittedCoordsRef.current.delete(dragNode.id);
+                  syncAdminNodesLayerRef.current?.();
+                  syncAdminEdgesLayerRef.current?.();
+                  syncAdminArrivalLinksLayerRef.current?.();
+                }
+              });
+            }
+          } else {
+            // Cancelled mid-drag (blur/unmount/mode switch): restore all GPU layers cleanly
+            syncAdminNodesLayerRef.current?.();
+            syncAdminEdgesLayerRef.current?.();
+            syncAdminArrivalLinksLayerRef.current?.();
+          }
+        }
+      };
+
+      const onUp = () => finishDrag(true);
+      const onCancel = () => finishDrag(false);
+      activeCleanup = () => finishDrag(false);
+
+      window.addEventListener("pointermove", onMove, { passive: false });
+      window.addEventListener("pointerup", onUp);
+      window.addEventListener("pointercancel", onCancel);
+      window.addEventListener("blur", onCancel);
+    };
+
+    canvas.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      canvas.removeEventListener("pointerdown", handlePointerDown);
+      activeCleanup?.();
+    };
+  }, [
+    mapReady,
+    readOnly,
+    shouldShowNodesNow,
+    visibilityPolicy.allowRouteNodeClick,
+    roadStudio,
+    mode,
+    isDrawingWalkway,
+    placingArrivalBuilding,
+    updateSingleAdminNodeCoordOnGPU,
+  ]);
 
   const handleToggleTilt = useCallback(() => {
     const map = mapRef.current;
@@ -5816,6 +6489,18 @@ export default function Admin3DMapEditor({
   return (
     <div className="relative w-full h-full bg-[#E6EDF4]">
       <div ref={containerRef} className="w-full h-full" />
+
+      {hoveredNodeTooltip && !draggingNodeInfo && shouldShowNodesNow && (
+        <div
+          style={{
+            left: hoveredNodeTooltip.x,
+            top: Math.max(12, hoveredNodeTooltip.y - 14),
+          }}
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-full z-[425] max-w-[260px] truncate rounded-lg bg-slate-900/92 text-white px-2.5 py-1 shadow-lg border border-white/10 text-[11px] font-semibold"
+        >
+          {hoveredNodeTooltip.label}
+        </div>
+      )}
 
       {draggingNodeInfo && (
         <div className="pointer-events-none absolute bottom-14 left-1/2 -translate-x-1/2 z-[430] rounded-full bg-slate-900/92 text-white px-4 py-1.5 shadow-xl border border-white/15 flex items-center gap-2 text-xs font-semibold whitespace-nowrap">
@@ -6070,35 +6755,62 @@ export default function Admin3DMapEditor({
               </button>
             </div>
             <div className="grid grid-cols-1 gap-1.5 leading-snug">
-              <span className="flex items-start gap-2">
-                <span className="w-2.5 h-2.5 mt-0.5 rounded-full bg-[#2563EB] border border-white shadow-xs inline-block shrink-0" />
-                <span>สีฟ้า: จุดเส้นทางเดิน (คลิกเปลี่ยนเป็นจุดหมายได้)</span>
-              </span>
-              <span className="flex items-start gap-2">
-                <span className="w-3 h-3 mt-0.5 rounded-full bg-[#F97316] border-2 border-white ring-1 ring-orange-400 inline-block shrink-0" />
-                <span>สีส้ม: จุดหมาย / จุดถึงอาคาร</span>
-              </span>
-              <span className="flex items-start gap-2">
-                <span className="w-3 h-3 mt-0.5 rounded-full bg-[#0F766E] border border-white shadow-xs inline-block shrink-0" />
-                <span>สีเขียว: จุดกึ่งกลางตึกที่ผูกฐานข้อมูล (แสดงเฉพาะบล็อกที่ผูกข้อมูลตึก)</span>
-              </span>
-              <span className="flex items-center gap-2 pt-1 border-t border-slate-100">
-                <span className="w-4 border-t-2 border-dashed border-[#F97316] inline-block shrink-0" />
-                <span>เส้นประสีส้ม: เชื่อมจุดหมายกับอาคาร (เฉพาะหน้าแก้ไข)</span>
-              </span>
-              <span className="flex items-center gap-2">
-                <span className="w-4 h-1 bg-[#0EA5E9] inline-block rounded shrink-0" />
-                <span>เส้นทางเดินเปิดใช้งาน</span>
-              </span>
-              <span className="flex items-center gap-2">
-                <span className="w-4 border-t-2 border-dashed border-[#DC2626] inline-block shrink-0" />
-                <span>เส้นทางปิดปรับปรุง</span>
-              </span>
-              {showSurveys && (
-                <span className="flex items-center gap-2">
-                  <span className="w-4 h-1 bg-[#F97316] inline-block rounded shrink-0" />
-                  <span>Survey Track</span>
-                </span>
+              {visibilityPolicy.isViewerMode ? (
+                <>
+                  <span className="flex items-center gap-2">
+                    <span className="w-3 h-3 rounded-sm bg-[#EF4444] border border-white shadow-xs inline-block shrink-0" />
+                    <span>อาคารฉุกเฉิน / ผู้ป่วยนอกหลัก</span>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="w-3 h-3 rounded-sm bg-[#60A5FA] border border-white shadow-xs inline-block shrink-0" />
+                    <span>อาคารบริการทางการแพทย์</span>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="w-3 h-3 rounded-sm bg-[#86EFAC] border border-white shadow-xs inline-block shrink-0" />
+                    <span>พื้นที่สีเขียว / สวน</span>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="w-3 h-3 rounded-sm bg-[#DCE5EF] border border-[#2563EB] inline-block shrink-0" />
+                    <span>ลานจอดรถ</span>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="w-3 h-3 rounded-sm bg-[#BAE6FD] border border-[#0284C7] inline-block shrink-0" />
+                    <span>สระน้ำ</span>
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="flex items-start gap-2">
+                    <span className="w-2.5 h-2.5 mt-0.5 rounded-full bg-[#2563EB] border border-white shadow-xs inline-block shrink-0" />
+                    <span>สีฟ้า: จุดเส้นทางเดิน (คลิกเปลี่ยนเป็นจุดหมายได้)</span>
+                  </span>
+                  <span className="flex items-start gap-2">
+                    <span className="w-3 h-3 mt-0.5 rounded-full bg-[#F97316] border-2 border-white ring-1 ring-orange-400 inline-block shrink-0" />
+                    <span>สีส้ม: จุดหมาย / จุดถึงอาคาร</span>
+                  </span>
+                  <span className="flex items-start gap-2">
+                    <span className="w-3 h-3 mt-0.5 rounded-full bg-[#0F766E] border border-white shadow-xs inline-block shrink-0" />
+                    <span>สีเขียว: จุดกึ่งกลางตึกที่ผูกฐานข้อมูล (แสดงเฉพาะบล็อกที่ผูกข้อมูลตึก)</span>
+                  </span>
+                  <span className="flex items-center gap-2 pt-1 border-t border-slate-100">
+                    <span className="w-4 border-t-2 border-dashed border-[#F97316] inline-block shrink-0" />
+                    <span>เส้นประสีส้ม: เชื่อมจุดหมายกับอาคาร (เฉพาะหน้าแก้ไข)</span>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="w-4 h-1 bg-[#0EA5E9] inline-block rounded shrink-0" />
+                    <span>เส้นทางเดินเปิดใช้งาน</span>
+                  </span>
+                  <span className="flex items-center gap-2">
+                    <span className="w-4 border-t-2 border-dashed border-[#DC2626] inline-block shrink-0" />
+                    <span>เส้นทางปิดปรับปรุง</span>
+                  </span>
+                  {showSurveys && (
+                    <span className="flex items-center gap-2">
+                      <span className="w-4 h-1 bg-[#F97316] inline-block rounded shrink-0" />
+                      <span>Survey Track</span>
+                    </span>
+                  )}
+                </>
               )}
             </div>
           </div>

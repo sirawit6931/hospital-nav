@@ -466,7 +466,7 @@ export default function AdminSystemPage() {
                   "หมวดหมู่และแผนก",
                   "จุดบริการ",
                   "คำอธิบายสีแผนที่",
-                  "ปุ่มเมนูลัด",
+                  "หมวดหมู่ (เมนูลัด)",
                   "ประกาศหน้าเว็บ",
                   "ข้อมูลเก็บพิกัดภาคสนาม",
                   "ค่าปรับแต่งอาคาร 3 มิติ",
@@ -638,7 +638,7 @@ export default function AdminSystemPage() {
                           value: backupPreview.counts.survey_tracks,
                         },
                         {
-                          label: "ปุ่มเมนูลัด",
+                          label: "หมวดหมู่ (เมนูลัด)",
                           value: backupPreview.counts.quick_menus,
                         },
                       ].map(({ label, value }) => (

@@ -83,10 +83,10 @@ export default function QuickMenuManager({
 
   useUnsavedGuard("admin-quick-menu-modal", {
     isDirty: isModalDirty,
-    title: "ยังไม่ได้บันทึกปุ่มเมนูลัด",
+    title: "ยังไม่ได้บันทึกหมวดหมู่",
     description: modal
-      ? `ปุ่มเมนูลัด${modal.id !== null ? "ที่กำลังแก้ไข" : "ใหม่"}: ${modal.label.trim() || "ยังไม่ระบุชื่อ"}`
-      : "มีการแก้ไขปุ่มเมนูลัดค้างอยู่ ต้องการออกโดยไม่บันทึกใช่หรือไม่?",
+      ? `หมวดหมู่${modal.id !== null ? "ที่กำลังแก้ไข" : "ใหม่"}: ${modal.label.trim() || "ยังไม่ระบุชื่อ"}`
+      : "มีการแก้ไขหมวดหมู่ค้างอยู่ ต้องการออกโดยไม่บันทึกใช่หรือไม่?",
     confirmLabel: "ออกโดยไม่บันทึก",
     cancelLabel: "อยู่ต่อเพื่อบันทึก",
   });
@@ -96,9 +96,9 @@ export default function QuickMenuManager({
     if (isModalDirty) {
       const ok = await confirm({
         variant: "warning",
-        title: "ยังไม่ได้บันทึกปุ่มเมนูลัด",
+        title: "ยังไม่ได้บันทึกหมวดหมู่",
         description:
-          "มีการแก้ไขข้อมูลปุ่มเมนูลัดค้างอยู่ ต้องการปิดหน้าต่างโดยไม่บันทึกใช่หรือไม่?",
+          "มีการแก้ไขข้อมูลหมวดหมู่ค้างอยู่ ต้องการปิดหน้าต่างโดยไม่บันทึกใช่หรือไม่?",
         confirmLabel: "ปิดโดยไม่บันทึก",
         cancelLabel: "แก้ไขต่อ",
       });
@@ -197,7 +197,7 @@ export default function QuickMenuManager({
     if (!modal) return;
     const trimmedLabel = modal.label.trim();
     if (!trimmedLabel) {
-      showToast("error", "กรุณากรอกชื่อปุ่มภาษาไทย");
+      showToast("error", "กรุณากรอกชื่อหมวดหมู่ภาษาไทย");
       return;
     }
 
@@ -220,7 +220,7 @@ export default function QuickMenuManager({
         if (res.data) {
           onQuickMenusChange?.((prev) => [...prev, res.data]);
         }
-        showToast("success", `เพิ่มปุ่มลัด "${trimmedLabel}" เรียบร้อยแล้ว`);
+        showToast("success", `เพิ่มหมวดหมู่ "${trimmedLabel}" เรียบร้อยแล้ว`);
       } else {
         const editingId = modal.id;
         const res = await api.put<QuickMenuButton>(
@@ -232,7 +232,7 @@ export default function QuickMenuManager({
             prev.map((m) => (m.id === editingId ? res.data : m))
           );
         }
-        showToast("success", `บันทึกการแก้ไข "${trimmedLabel}" เรียบร้อยแล้ว`);
+        showToast("success", `บันทึกการแก้ไขหมวดหมู่ "${trimmedLabel}" เรียบร้อยแล้ว`);
       }
       setModal(null);
       setInitialModalSnapshot(null);
@@ -241,7 +241,7 @@ export default function QuickMenuManager({
     } catch (err) {
       showToast(
         "error",
-        extractApiError(err, "ไม่สามารถบันทึกปุ่มเมนูลัดได้")
+        extractApiError(err, "ไม่สามารถบันทึกหมวดหมู่ได้")
       );
     } finally {
       setIsSaving(false);
@@ -273,14 +273,14 @@ export default function QuickMenuManager({
       showToast(
         "success",
         !item.is_active
-          ? `เปิดแสดงปุ่ม "${item.label}" แล้ว`
-          : `ซ่อนปุ่ม "${item.label}" ชั่วคราวแล้ว`
+          ? `เปิดแสดงหมวดหมู่ "${item.label}" บนหน้าแผนที่ผู้ใช้แล้ว`
+          : `ซ่อนหมวดหมู่ "${item.label}" จากหน้าแผนที่ผู้ใช้แล้ว (ยังใช้กรองในแอดมินได้)`
       );
       await onReload();
     } catch (err) {
       showToast(
         "error",
-        extractApiError(err, "ไม่สามารถเปลี่ยนสถานะปุ่มเมนูลัดได้")
+        extractApiError(err, "ไม่สามารถเปลี่ยนสถานะการแสดงหมวดหมู่ได้")
       );
     } finally {
       setBusyId(null);
@@ -340,7 +340,7 @@ export default function QuickMenuManager({
     } catch (err) {
       showToast(
         "error",
-        extractApiError(err, "ไม่สามารถสลับลำดับปุ่มเมนูลัดได้")
+        extractApiError(err, "ไม่สามารถสลับลำดับหมวดหมู่ได้")
       );
     } finally {
       setBusyId(null);
@@ -349,10 +349,10 @@ export default function QuickMenuManager({
 
   const handleDelete = async (item: QuickMenuButton) => {
     const confirmed = await confirm({
-      title: `ลบปุ่มลัด "${item.label}"?`,
+      title: `ลบหมวดหมู่ "${item.label}"?`,
       description:
-        "ปุ่มนี้จะหายไปจากแถบเมนูลัดด้านบนของหน้าผู้ใช้ทันที (ข้อมูลอาคารและแผนกจะไม่ถูกลบ)",
-      confirmLabel: "ลบปุ่มนี้",
+        "หมวดหมู่นี้จะหายไปจากแถบกรองในหน้าจัดการตึกและหน้าแผนที่ผู้ใช้ทันที (ข้อมูลอาคารและแผนกจะไม่ถูกลบ)",
+      confirmLabel: "ลบหมวดหมู่นี้",
       cancelLabel: "ยกเลิก",
       variant: "danger",
     });
@@ -362,10 +362,10 @@ export default function QuickMenuManager({
     try {
       await api.delete(`/api/admin/quick-menus/${item.id}`);
       onQuickMenusChange?.((prev) => prev.filter((m) => m.id !== item.id));
-      showToast("success", `ลบปุ่มลัด "${item.label}" เรียบร้อยแล้ว`);
+      showToast("success", `ลบหมวดหมู่ "${item.label}" เรียบร้อยแล้ว`);
       await onReload();
     } catch (err) {
-      showToast("error", extractApiError(err, "ไม่สามารถลบปุ่มเมนูลัดได้"));
+      showToast("error", extractApiError(err, "ไม่สามารถลบหมวดหมู่ได้"));
     } finally {
       setBusyId(null);
     }
@@ -378,12 +378,13 @@ export default function QuickMenuManager({
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-2xl bg-white border border-slate-200 p-4 shadow-xs">
         <div className="space-y-0.5 min-w-0">
           <h2 className="font-heading text-sm font-bold text-[#0F172A]">
-            ปุ่มเมนูลัดด้านบน (หน้าแผนที่ผู้ใช้)
+            หมวดหมู่อาคาร (ใช้ร่วมกันทั้งหน้าจัดการตึกและหน้าแผนที่ผู้ใช้)
           </h2>
           <p className="text-xs text-slate-600 leading-relaxed">
-            กำหนดปุ่มเมนูลัดที่แสดงใต้ช่องค้นหาบนหน้าผู้ใช้ เลือกผูกได้หลายตึกต่อ 1 ปุ่ม
-            และจัดลำดับได้ตามต้องการ — ไม่กระทบหมวดหมู่หลักของอาคารในแท็บ &ldquo;รายชื่อตึก&rdquo;
-            (ปุ่ม &ldquo;ตึกทั้งหมด&rdquo; และ &ldquo;จุดบริการ&rdquo; เป็นปุ่มระบบ)
+            จัดกลุ่มอาคารทั้งหมดในระบบไว้ที่นี่ (1 ตึกอยู่ได้หลายหมวด) ตัวเลขและรายชื่อตึกจะตรงกับแถบกรองในแท็บ
+            &ldquo;รายชื่อตึก&rdquo; 100% — และเลือกเปิด/ปิดสวิตช์{" "}
+            <strong className="text-slate-800">&ldquo;แสดงบนหน้าแผนที่ผู้ใช้&rdquo;</strong>{" "}
+            แยกทีละหมวดได้ตามต้องการ
           </p>
         </div>
         <button
@@ -392,17 +393,17 @@ export default function QuickMenuManager({
           className="w-full sm:w-auto justify-center min-h-[40px] px-4 rounded-xl bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer shrink-0 shadow-xs"
         >
           <Plus className="w-4 h-4 shrink-0" />
-          <span>เพิ่มปุ่มใหม่</span>
+          <span>เพิ่มหมวดหมู่ใหม่</span>
         </button>
       </div>
 
       {sortedMenus.length === 0 ? (
         <div className="rounded-2xl bg-white border border-dashed border-slate-300 p-8 text-center space-y-2">
           <p className="text-sm font-bold text-slate-700">
-            ยังไม่มีปุ่มเมนูลัดในระบบ
+            ยังไม่มีหมวดหมู่ในระบบ
           </p>
           <p className="text-xs text-slate-500">
-            กดปุ่ม &ldquo;เพิ่มปุ่มใหม่&rdquo; เพื่อสร้างปุ่มหมวดหมู่ลัดและเลือกอาคารที่ต้องการแสดง
+            กดปุ่ม &ldquo;เพิ่มหมวดหมู่ใหม่&rdquo; เพื่อสร้างหมวดหมู่และเลือกอาคารที่ต้องการจัดกลุ่ม
           </p>
         </div>
       ) : (
@@ -493,7 +494,7 @@ export default function QuickMenuManager({
                         {item.is_active && boundBuildings.length === 0 && (
                           <span className="px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200 text-[11px] font-bold inline-flex items-center gap-1 whitespace-nowrap shrink-0">
                             <AlertTriangle className="w-3 h-3 shrink-0 text-amber-600" />
-                            <span>เปิดแสดงอยู่แต่ยังไม่ผูกตึก</span>
+                            <span>แสดงบนแผนที่อยู่แต่ยังไม่ผูกตึก</span>
                           </span>
                         )}
 
@@ -570,8 +571,8 @@ export default function QuickMenuManager({
                           <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
                           <span>
                             {item.is_active
-                              ? "ยังไม่ได้ผูกตึกแต่ปุ่มยังเปิดแสดงอยู่ — กด \"แก้ไข\" เพื่อเลือกตึก หรือกด \"แสดงอยู่\" เพื่อซ่อนปุ่มชั่วคราว"
-                              : "ยังไม่ได้เลือกตึก — กด \"แก้ไข\" เพื่อเลือกอาคารที่จะให้แสดงเมื่อกดปุ่มนี้"}
+                              ? "ยังไม่ได้ผูกตึกแต่เปิดแสดงบนหน้าแผนที่ผู้ใช้ — กด \"แก้ไข\" เพื่อเลือกตึก หรือปิดแสดงชั่วคราว"
+                              : "ยังไม่ได้เลือกตึก — กด \"แก้ไข\" เพื่อเลือกอาคารที่อยู่ในหมวดหมู่นี้"}
                           </span>
                         </p>
                       )}
@@ -584,10 +585,15 @@ export default function QuickMenuManager({
                       type="button"
                       onClick={() => handleToggleActive(item)}
                       disabled={isBusy}
+                      title={
+                        item.is_active
+                          ? "กำลังแสดงบนหน้าแผนที่ผู้ใช้ (คลิกเพื่อซ่อนจากหน้าผู้ใช้)"
+                          : "ซ่อนจากหน้าแผนที่ผู้ใช้ (คลิกเพื่อเปิดแสดงบนหน้าผู้ใช้)"
+                      }
                       aria-label={
                         item.is_active
-                          ? `ปิดแสดงปุ่ม ${item.label}`
-                          : `เปิดแสดงปุ่ม ${item.label}`
+                          ? `ปิดแสดงหมวดหมู่ ${item.label} บนหน้าแผนที่ผู้ใช้`
+                          : `เปิดแสดงหมวดหมู่ ${item.label} บนหน้าแผนที่ผู้ใช้`
                       }
                       className={`h-9 px-2.5 sm:px-3 rounded-xl border text-xs font-bold inline-flex items-center justify-center gap-1.5 whitespace-nowrap transition-colors cursor-pointer ${
                         item.is_active
@@ -602,7 +608,9 @@ export default function QuickMenuManager({
                       ) : (
                         <EyeOff className="w-3.5 h-3.5 shrink-0" />
                       )}
-                      <span>{item.is_active ? "แสดงอยู่" : "ซ่อนอยู่"}</span>
+                      <span>
+                        {item.is_active ? "แสดงบนแผนที่" : "เฉพาะแอดมิน"}
+                      </span>
                     </button>
 
                     <button
@@ -632,14 +640,14 @@ export default function QuickMenuManager({
         </div>
       )}
 
-      {/* ==================== ADD / EDIT QUICK MENU MODAL ==================== */}
+      {/* ==================== ADD / EDIT CATEGORY MODAL ==================== */}
       {modal && (
         <div
           className="fixed inset-0 z-[800] bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
           role="dialog"
           aria-modal="true"
           aria-label={
-            modal.id === null ? "เพิ่มปุ่มเมนูลัดใหม่" : "แก้ไขปุ่มเมนูลัด"
+            modal.id === null ? "เพิ่มหมวดหมู่ใหม่" : "แก้ไขหมวดหมู่"
           }
         >
           <div className="w-full max-w-2xl max-h-[90dvh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
@@ -647,12 +655,10 @@ export default function QuickMenuManager({
             <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-3 bg-slate-50/80 shrink-0">
               <div className="min-w-0">
                 <h3 className="font-heading text-base font-bold text-[#0F172A]">
-                  {modal.id === null
-                    ? "เพิ่มปุ่มเมนูลัดใหม่"
-                    : "แก้ไขปุ่มเมนูลัด"}
+                  {modal.id === null ? "เพิ่มหมวดหมู่ใหม่" : "แก้ไขหมวดหมู่"}
                 </h3>
                 <p className="text-xs text-slate-500">
-                  ตั้งชื่อปุ่ม เลือกไอคอน/สี และเลือกอาคารที่จะให้แสดงบนหน้าผู้ใช้ (แยกจากหมวดหมู่หลักของอาคารในแท็บรายชื่อตึก)
+                  ตั้งชื่อหมวดหมู่ เลือกไอคอน/สี และเลือกอาคารในหมวดนี้ (ซิงก์ตรงกับแท็บรายชื่อตึกและหน้าแผนที่ผู้ใช้)
                 </p>
               </div>
               <button
@@ -673,14 +679,14 @@ export default function QuickMenuManager({
                 {/* Live Preview */}
                 <div className="rounded-xl bg-slate-50 border border-slate-200 px-4 py-3 flex items-center justify-between gap-3">
                   <span className="text-xs font-bold text-slate-600">
-                    ตัวอย่างปุ่มบนหน้าผู้ใช้:
+                    ตัวอย่างป้ายหมวดหมู่:
                   </span>
                   <span className="h-9 px-3.5 rounded-full bg-white border border-black/[0.08] shadow-sm text-[12.5px] font-semibold text-slate-800 inline-flex items-center gap-1.5">
                     <ModalPreviewIcon
                       className="w-3.5 h-3.5 shrink-0"
                       style={{ color: modal.icon_color }}
                     />
-                    <span>{modal.label.trim() || "ชื่อปุ่มเมนูลัด"}</span>
+                    <span>{modal.label.trim() || "ชื่อหมวดหมู่"}</span>
                   </span>
                 </div>
 
@@ -688,7 +694,7 @@ export default function QuickMenuManager({
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   <div className="space-y-1">
                     <label className="block text-xs font-bold text-slate-700">
-                      ชื่อปุ่ม (ไทย) <span className="text-[#BE123C]">*</span>
+                      ชื่อหมวดหมู่ (ไทย) <span className="text-[#BE123C]">*</span>
                     </label>
                     <input
                       type="text"
@@ -706,7 +712,7 @@ export default function QuickMenuManager({
 
                   <div className="space-y-1">
                     <label className="block text-xs font-bold text-slate-700">
-                      ชื่อปุ่ม (อังกฤษ - ไม่บังคับ)
+                      ชื่อหมวดหมู่ (อังกฤษ - ไม่บังคับ)
                     </label>
                     <input
                       type="text"
@@ -845,7 +851,7 @@ export default function QuickMenuManager({
                 <div className="space-y-2.5">
                   <div className="flex items-center justify-between gap-2">
                     <label className="text-xs font-bold text-slate-700">
-                      เลือกตึกที่จะให้แสดงเมื่อกดปุ่มนี้ (เลือกไว้{" "}
+                      เลือกตึกในหมวดหมู่นี้ (เลือกไว้{" "}
                       {modal.building_ids.length} ตึก)
                     </label>
                     {modal.building_ids.length > 0 && (
@@ -908,10 +914,10 @@ export default function QuickMenuManager({
                     <div className="flex items-start gap-2 rounded-xl border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-[11px] text-amber-800 leading-relaxed">
                       <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-600" />
                       <span>
-                        หากบันทึกแบบ <strong>0 ตึก</strong> เมื่อผู้ใช้กดปุ่มนี้จะไม่แสดงรายการตึก
+                        หากบันทึกแบบ <strong>0 ตึก</strong> เมื่อกดหมวดหมู่นี้จะไม่แสดงรายการตึก
                         — แนะนำให้เลือกอย่างน้อย 1 ตึก หรือปิดสวิตช์{" "}
-                        <strong>&ldquo;เปิดแสดงปุ่มนี้บนหน้าผู้ใช้&rdquo;</strong>{" "}
-                        ด้านล่างเพื่อซ่อนปุ่มชั่วคราว (การนำตึกออกจากปุ่มนี้จะไม่เปลี่ยนหมวดหมู่หลักของตึก)
+                        <strong>&ldquo;แสดงบนหน้าแผนที่ผู้ใช้&rdquo;</strong>{" "}
+                        ด้านล่างเพื่อซ่อนจากหน้าแผนที่ผู้ป่วย
                       </span>
                     </div>
                   )}
@@ -971,10 +977,10 @@ export default function QuickMenuManager({
                 <label className="flex items-center justify-between gap-3 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 cursor-pointer">
                   <div>
                     <p className="text-xs font-bold text-slate-800">
-                      เปิดแสดงปุ่มนี้บนหน้าผู้ใช้
+                      แสดงบนหน้าแผนที่ผู้ใช้
                     </p>
                     <p className="text-[11px] text-slate-500">
-                      หากปิดไว้ ปุ่มจะถูกซ่อนชั่วคราวโดยไม่ลบข้อมูลที่ตั้งค่าไว้
+                      หากปิดไว้ หมวดหมู่นี้จะยังใช้จัดกลุ่มและกรองในหน้าจัดการตึกได้ แต่จะไม่แสดงเป็นปุ่มลัดบนหน้าแผนที่ผู้ป่วย
                     </p>
                   </div>
                   <input
@@ -1007,7 +1013,7 @@ export default function QuickMenuManager({
                 >
                   {isSaving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                   <span>
-                    {modal.id === null ? "สร้างปุ่มลัด" : "บันทึกการเปลี่ยนแปลง"}
+                    {modal.id === null ? "สร้างหมวดหมู่" : "บันทึกการเปลี่ยนแปลง"}
                   </span>
                 </button>
               </div>

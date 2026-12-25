@@ -33,6 +33,10 @@ import {
   OSM_STREET_URL,
 } from "@/lib/hospital";
 import type { MapViewMode, SakonHospital3DDataset } from "@/lib/hospital3d";
+import {
+  getWorkspaceVisibilityPolicy,
+  type WorkspaceMode,
+} from "@/utils/adminMapHitTest";
 import CampusInverseMask, { HOSPITAL_TILE_BOUNDS } from "./CampusInverseMask";
 
 const HOSPITAL_CAMPUS_CENTER: [number, number] = [17.1633, 104.1581];
@@ -49,6 +53,7 @@ export type AdminEditorMode =
   | "add_node"
   | "place_node"
   | "draw_path"
+  | "edit_roads"
   | "connect_edge"
   | "toggle_edge"
   | "delete"
@@ -62,6 +67,8 @@ export interface DraftPathPoint {
 }
 
 interface AdminMapEditorProps {
+  workspaceMode?: WorkspaceMode;
+  hideAllNodes?: boolean;
   mapViewMode: MapViewMode;
   onChangeMapViewMode: (mode: MapViewMode) => void;
   mode: AdminEditorMode;
@@ -233,6 +240,8 @@ function MapAutoController({ resetTrigger }: { resetTrigger: number }) {
 }
 
 export default function AdminMapEditor({
+  workspaceMode = "edit",
+  hideAllNodes = false,
   mapViewMode,
   onChangeMapViewMode,
   mode,
@@ -312,6 +321,11 @@ export default function AdminMapEditor({
     return map;
   }, [nodes]);
 
+  const visibilityPolicy = useMemo(
+    () => getWorkspaceVisibilityPolicy(workspaceMode, hideAllNodes, false),
+    [workspaceMode, hideAllNodes]
+  );
+
   const isStreet = mapViewMode === "street";
 
   return (
@@ -379,10 +393,11 @@ export default function AdminMapEditor({
 
         <MapClickListener
           enabled={
-            mode === "add_node" ||
-            mode === "draw_path" ||
-            mode === "place_node" ||
-            splitTrackId !== null
+            visibilityPolicy.allowEditInteractions &&
+            (mode === "add_node" ||
+              mode === "draw_path" ||
+              mode === "place_node" ||
+              splitTrackId !== null)
           }
           onMapClick={(lat, lng, containerPoint) => {
             if (splitTrackId !== null) {
@@ -398,7 +413,7 @@ export default function AdminMapEditor({
         />
 
         {/* Freeform Draft Path Preview (Mode: draw_path) */}
-        {draftPathPoints.length >= 2 && (
+        {visibilityPolicy.showEdges && draftPathPoints.length >= 2 && (
           <Polyline
             positions={draftPathPoints.map((p) => [p.lat, p.lng])}
             pathOptions={{
@@ -409,7 +424,8 @@ export default function AdminMapEditor({
             }}
           />
         )}
-        {draftPathPoints.map((pt, idx) => (
+        {visibilityPolicy.showEdges &&
+          draftPathPoints.map((pt, idx) => (
           <Marker
             key={`draft-pt-${idx}`}
             position={[pt.lat, pt.lng]}
@@ -474,7 +490,8 @@ export default function AdminMapEditor({
           })}
 
         {/* Map Edges (Active = Solid Sky/Teal, Inactive = Red Dashed) */}
-        {edges.map((edge) => {
+        {visibilityPolicy.showEdges &&
+          edges.map((edge) => {
           const from = nodeById.get(edge.from_node);
           const to = nodeById.get(edge.to_node);
           if (!from || !to) return null;
@@ -516,8 +533,9 @@ export default function AdminMapEditor({
           );
         })}
 
-        {/* Map Nodes (Buildings + Waypoints) */}
-        {nodes.map((node) => {
+        {/* Map Nodes (Buildings + Waypoints) — unmounted (0 DOM) when Viewer Mode or hideAllNodes is active */}
+        {visibilityPolicy.showNodes &&
+          nodes.map((node) => {
           const isSelectedSource = selectedSourceNodeId === node.id;
           const icon = createAdminNodeIcon(
             node,

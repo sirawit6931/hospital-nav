@@ -6,6 +6,7 @@ export interface Department {
   category_id?: number | null;
   name: string;
   name_en?: string;
+  description?: string;
   floor: string;
   operating_hours: string;
   phone: string;
@@ -149,6 +150,7 @@ export interface MapNode {
   name: string;
   /** Optional English name provided by the API (preferred over the local dictionary) */
   name_en?: string;
+  description?: string;
   keywords_en?: string;
   is_building: boolean;
   is_active?: boolean;
@@ -237,6 +239,10 @@ export interface MapEdge {
 }
 
 export interface PublicWalkwayEdge {
+  indoor?: boolean;
+  from_building?: boolean;
+  to_building?: boolean;
+  hidden?: boolean;
   id: number;
   from: [number, number]; // [lat, lng]
   to: [number, number]; // [lat, lng]

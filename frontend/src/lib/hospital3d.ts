@@ -1,3 +1,4 @@
+import { mergeVisualRoads, type RoadEdits, type RoadType } from "./visualRoads";
 import type { MapNode } from "./api";
 import { calculateDistanceMeters, classifyBuilding } from "./hospital";
 import {
@@ -174,7 +175,7 @@ export interface WalkwayLineOverride {
   coordinates: [number, number][]; // [lng, lat] pairs
 }
 
-export interface Map3DOverridesPayload {
+export interface Map3DOverridesPayload extends RoadEdits {
   overrides: Record<string, Building3DOverride>;
   custom_parts: Custom3DPart[];
   custom_elements?: CustomMapElement[];
@@ -187,6 +188,9 @@ export interface Map3DOverridesPayload {
 }
 
 export const EMPTY_MAP_3D_OVERRIDES: Map3DOverridesPayload = {
+  hidden_road_ids: [],
+  road_overrides: {},
+  custom_roads: [],
   overrides: {},
   custom_parts: [],
   custom_elements: [],
@@ -267,6 +271,12 @@ export interface SakonHospital3DDataset {
       highway: string;
       name: string;
       scope: "internal" | "major" | "external";
+      road_type?: RoadType;
+      width?: number;
+      casing_width?: number;
+      color?: string;
+      casing_color?: string;
+      has_custom_casing_color?: boolean;
     }>[];
   };
   walkways: {
@@ -787,7 +797,7 @@ export function apply3DOverrides(
   dataset: SakonHospital3DDataset,
   payload: Map3DOverridesPayload | null | undefined
 ): SakonHospital3DDataset {
-  if (!payload) return dataset;
+  if (!payload) return { ...dataset, roads: mergeVisualRoads(dataset.roads) };
   const overrides = payload.overrides || {};
   const customParts = payload.custom_parts || [];
   const customElements = payload.custom_elements || [];
@@ -1158,6 +1168,7 @@ export function apply3DOverrides(
 
   return {
     ...dataset,
+    roads: mergeVisualRoads(dataset.roads, payload),
     buildings: {
       type: "FeatureCollection",
       features: updatedBuildings,

@@ -1,5 +1,7 @@
 "use client";
 
+import { RoadLayers, RoadProperties, useRoadStudio } from "@/components/admin/RoadStudio";
+import { roadFields, roadSaveState, sameRoads, type RoadEdits } from "@/lib/visualRoads";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -56,6 +58,7 @@ import {
   Plus,
   Power,
   Redo2,
+  Road,
   Repeat,
   RotateCcw,
   RotateCw,
@@ -144,11 +147,17 @@ import {
   ungroupInPayload,
 } from "@/utils/group3dMath";
 import { calculateDistanceMeters } from "@/lib/hospital";
-import { filterBuildingNodes } from "@/utils/adminHelpers";
 import {
+  filterBuildingNodes,
+  formatLiveVersionDisplayName,
+} from "@/utils/adminHelpers";
+import {
+  HIDE_ALL_NODES_STORAGE_KEY,
   getSelectClickTargetPolicy,
+  resolveHideAllNodesTransition,
   resolveRouteOnlyNextState,
   shouldAutoDisableRouteOnlyMode,
+  type WorkspaceMode,
 } from "@/utils/adminMapHitTest";
 import {
   DEFAULT_RECENT_COLOR_SLOTS,
@@ -333,6 +342,39 @@ export default function AdminMapPage() {
     el.scrollBy({ left: delta, behavior: "smooth" });
   };
 
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("viewer");
+  const [editConfirmModalOpen, setEditConfirmModalOpen] = useState(false);
+  const [hideAllNodes, setHideAllNodes] = useState<boolean>(false);
+  const hideAllNodesRef = useRef(hideAllNodes);
+  hideAllNodesRef.current = hideAllNodes;
+
+  // Hydration-safe client restore for hideAllNodes preference (Edit Mode)
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem(HIDE_ALL_NODES_STORAGE_KEY);
+      if (saved === "true") {
+        hideAllNodesRef.current = true;
+        setHideAllNodes(true);
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }, []);
+
+  const setHideAllNodesPersisted = useCallback((next: boolean) => {
+    hideAllNodesRef.current = next;
+    setHideAllNodes(next);
+    try {
+      window.localStorage.setItem(HIDE_ALL_NODES_STORAGE_KEY, String(next));
+    } catch {
+      // Ignore storage write errors
+    }
+  }, []);
+
+  const handleToggleHideAllNodes = useCallback(() => {
+    setHideAllNodesPersisted(!hideAllNodesRef.current);
+  }, [setHideAllNodesPersisted]);
+
   const [mode, setMode] = useState<AdminEditorMode>("select");
   const [routeOnlyMode, setRouteOnlyMode] = useState(false);
   const routeOnlyModeRef = useRef(routeOnlyMode);
@@ -340,6 +382,8 @@ export default function AdminMapPage() {
   const [showSurveys, setShowSurveys] = useState(false);
 
   const [nodes, setNodes] = useState<MapNode[]>([]);
+  const nodesRef = useRef<MapNode[]>(nodes);
+  nodesRef.current = nodes;
   const [edges, setEdges] = useState<MapEdge[]>([]);
   const [surveys, setSurveys] = useState<SurveyTrack[]>([]);
   const [isLoadingData, setIsLoadingData] = useState(true);
@@ -353,17 +397,29 @@ export default function AdminMapPage() {
     () => versions.find((v) => v.id === activeVersionId) ?? versions[0] ?? null,
     [versions, activeVersionId]
   );
-  // LIVE versions default to Read-Only until admin explicitly confirms live editing
+  // LIVE versions require explicit confirmation before editing; Viewer Mode is the clean default
   const [liveEditUnlocked, setLiveEditUnlocked] = useState(false);
-  const isLiveEditing = Boolean(activeVersion?.is_live && liveEditUnlocked);
-  const isReadOnly = Boolean(activeVersion?.is_live && !liveEditUnlocked);
+  const isViewerMode = workspaceMode === "viewer";
+  const isLiveLocked = Boolean(activeVersion?.is_live && !liveEditUnlocked);
+  const isLiveEditing = Boolean(
+    activeVersion?.is_live && liveEditUnlocked && workspaceMode === "edit"
+  );
+  const isReadOnly = isViewerMode || isLiveLocked;
 
   // Re-lock LIVE editing and sync ref whenever switching map versions
   useEffect(() => {
     activeVersionIdRef.current = activeVersionId;
     setLiveEditUnlocked(false);
+    setEditConfirmModalOpen(false);
     setPlaceNodePopover(null);
   }, [activeVersionId]);
+
+  // If user switches to a LIVE version while in Edit Mode (not unlocked), return cleanly to Viewer Mode
+  useEffect(() => {
+    if (activeVersion?.is_live && !liveEditUnlocked && workspaceMode === "edit") {
+      setWorkspaceMode("viewer");
+    }
+  }, [activeVersion?.is_live, liveEditUnlocked, workspaceMode]);
 
   // Attach X-Allow-Live-Edit header ONLY while admin has explicitly unlocked LIVE editing
   useEffect(() => {
@@ -398,6 +454,8 @@ export default function AdminMapPage() {
   const [cloneDesc, setCloneDesc] = useState("");
   const [cloneKeepBuildingsOnly, setCloneKeepBuildingsOnly] = useState(false);
   const [draftPathPoints, setDraftPathPoints] = useState<DraftPathPoint[]>([]);
+  const [pathPaused, setPathPaused] = useState(false);
+  const pausedPath = pathPaused && mode !== "draw_path" && draftPathPoints.length > 0;
   const [isSavingDraftPath, setIsSavingDraftPath] = useState(false);
   const [mapUndoStack, setMapUndoStack] = useState<MapUndoAction[]>([]);
   const [isUndoingMap, setIsUndoingMap] = useState(false);
@@ -564,20 +622,23 @@ export default function AdminMapPage() {
     if (!target) return;
     setFocusNodeApplied(true);
     setMapViewMode("3d");
-    setNodeModal({
-      id: target.id,
-      name: target.name || "",
-      is_building: target.is_building,
-      node_type: target.node_type || (target.is_building ? "building" : "junction"),
-      floor: target.floor || "",
-      building_node_id: target.building_node_id || 0,
-      keywords: target.keywords || "",
-      indoor_guide: target.indoor_guide || "",
-      image_url: target.image_url || "",
-      lat: target.lat,
-      lng: target.lng,
-    });
-  }, [nodes, focusNodeApplied]);
+    setMapFocusTarget({ lat: target.lat, lng: target.lng, seq: Date.now() });
+    if (workspaceMode === "edit") {
+      setNodeModal({
+        id: target.id,
+        name: target.name || "",
+        is_building: target.is_building,
+        node_type: target.node_type || (target.is_building ? "building" : "junction"),
+        floor: target.floor || "",
+        building_node_id: target.building_node_id || 0,
+        keywords: target.keywords || "",
+        indoor_guide: target.indoor_guide || "",
+        image_url: target.image_url || "",
+        lat: target.lat,
+        lng: target.lng,
+      });
+    }
+  }, [nodes, focusNodeApplied, workspaceMode]);
 
   // Delete confirmation modal
   const [deleteTarget, setDeleteTarget] = useState<DeleteConfirmState | null>(
@@ -750,12 +811,21 @@ export default function AdminMapPage() {
 
   // Optimistic locking revision token for 3D map overrides
   const map3DRevisionRef = useRef<string>("");
+  const loadedVersionRef = useRef<number | null>(null);
+  const [loaded3DVersion, setLoaded3DVersion] = useState<number | null>(null);
+  const [hasRoadDraft, setHasRoadDraft] = useState(false);
+  const [roadUndo, setRoadUndo] = useState<RoadEdits[]>([]);
+  const [roadRedo, setRoadRedo] = useState<RoadEdits[]>([]);
 
   // Immediately invalidate in-flight saves and clear all undo/redo stacks on version switch
   // (guards against A -> B -> A stale save responses and cross-version Ctrl+Z/Ctrl+Y)
   useEffect(() => {
     saveSeqRef.current += 1;
     setIsSaving3D(false);
+    setRoadUndo([]);
+    setRoadRedo([]);
+    setPathPaused(false);
+    setMode(prev => prev === "edit_roads" ? "select" : prev);
     setUndoStack([]);
     setRedoStack([]);
     setMapUndoStack([]);
@@ -869,7 +939,9 @@ export default function AdminMapPage() {
 
   const loadVersionData = useCallback(
     async (versionId: number, options?: { autoSyncDraft?: boolean }) => {
+      setMode(prev => prev === "edit_roads" ? "select" : prev);
       const loadSeq = ++loadVersionSeqRef.current;
+      setLoaded3DVersion(null);
       saveSeqRef.current += 1;
       setIsSaving3D(false);
       setIsLoadingData(true);
@@ -889,8 +961,7 @@ export default function AdminMapPage() {
           api
             .get<Map3DOverridesPayload>("/api/map-3d-overrides", {
               params: { version_id: versionId, _ts: cacheBust },
-            })
-            .catch(() => ({ data: EMPTY_MAP_3D_OVERRIDES })),
+            }).catch(() => ({ data: null })),
         ]);
         if (loadSeq !== loadVersionSeqRef.current) return;
         setNodes(Array.isArray(nodesRes.data) ? nodesRes.data : []);
@@ -917,13 +988,29 @@ export default function AdminMapPage() {
         setEditVertices3D(false);
         setPlacingElementKind(null);
         setSelectedSourceNodeId(null);
+        setRoadUndo([]);
+        setRoadRedo([]);
         setUndoStack([]);
         setRedoStack([]);
         setMapUndoStack([]);
-        if (overridesRes.data) {
+        if (!overridesRes.data) {
+          map3DRevisionRef.current = "";
+          setMap3DConflictMessage("โหลดข้อมูล 3D ไม่สำเร็จ กรุณาโหลดใหม่ก่อนบันทึก");
+          if (loadedVersionRef.current !== versionId) {
+            commitOverrides3D(EMPTY_MAP_3D_OVERRIDES, { countMutation: false });
+            setHasUnsaved3DState(false);
+          }
+          return;
+        }
+        {
+          loadedVersionRef.current = versionId;
+          setLoaded3DVersion(versionId);
           map3DRevisionRef.current = overridesRes.data.revision || "";
           setMap3DConflictMessage(null);
           const loadedPayload: Map3DOverridesPayload = {
+            hidden_road_ids: overridesRes.data.hidden_road_ids ?? [],
+            road_overrides: overridesRes.data.road_overrides ?? {},
+            custom_roads: overridesRes.data.custom_roads ?? [],
             overrides: overridesRes.data.overrides || {},
             custom_parts: overridesRes.data.custom_parts || [],
             custom_elements: overridesRes.data.custom_elements || [],
@@ -1019,19 +1106,22 @@ export default function AdminMapPage() {
     draftPathPoints.length === 1 &&
     !(draftPathPoints[0].nodeId && draftPathPoints[0].nodeId > 0);
   const canSaveDraftPath =
-    draftPathPoints.length >= 2 || isSingleNewDraftPoint;
+    !pausedPath && (draftPathPoints.length >= 2 || isSingleNewDraftPoint);
   const hasAnyPendingSave = !isReadOnly && (hasUnsaved3D || canSaveDraftPath);
+  const hasPausedUnsavedEdits =
+    isViewerMode && !isLiveLocked && (hasUnsaved3D || canSaveDraftPath);
   const isSavingAnyPending =
     isSavingAllPending || isSaving3D || isSavingDraftPath;
 
-  // Guard browser refresh/close and Admin Sidebar navigation when 3D model or drawn path has unsaved edits (Draft only)
+  // Guard browser refresh/close and Admin Sidebar navigation when 3D model or drawn path has unsaved edits (preserved even when pausing in Viewer Mode)
   const hasUnsavedWorkForGuard =
-    !isReadOnly &&
-    (hasUnsaved3D || draftPathPoints.length > 0 || isSavingAnyPending);
+    !isLiveLocked &&
+    (hasUnsaved3D || hasRoadDraft || draftPathPoints.length > 0 || isSavingAnyPending);
 
-  // Immediately clear any in-progress drawing, vertex handles, modals, or editing modes when switching to a LIVE (Read-Only) version
+  // Immediately clear any in-progress drawing, vertex handles, modals, or editing modes ONLY when switching to a locked LIVE version
+  // (Switching Edit -> Viewer on a DRAFT safely preserves unsaved 3D work and undo/redo history!)
   useEffect(() => {
-    if (!isReadOnly) return;
+    if (!isLiveLocked) return;
     setMode("select");
     setDraftPathPoints([]);
     setIsDrawingWalkway(false);
@@ -1048,7 +1138,7 @@ export default function AdminMapPage() {
     setEdgeModal(null);
     setEditVersionModal(null);
     setHasUnsaved3DState(false);
-  }, [isReadOnly, setHasUnsaved3DState]);
+  }, [isLiveLocked, setHasUnsaved3DState]);
 
   useUnsavedGuard("admin-map-3d", {
     isDirty: hasUnsavedWorkForGuard,
@@ -1078,8 +1168,8 @@ export default function AdminMapPage() {
   const handleSwitchVersion = async (nextVersionId: number) => {
     if (nextVersionId === activeVersionId) return;
     const hasPendingEdits =
-      !isReadOnly &&
-      (hasUnsaved3D || draftPathPoints.length > 0 || isDrawingWalkway);
+      !isLiveLocked &&
+      (hasUnsaved3D || draftPathPoints.length > 0 || hasRoadDraft || isDrawingWalkway);
     if (hasPendingEdits) {
       const ok = await confirm({
         variant: "warning",
@@ -1090,6 +1180,11 @@ export default function AdminMapPage() {
         cancelLabel: "ยกเลิก",
       });
       if (!ok) return;
+    }
+    if (pausedPath) {
+      setDraftPathPoints([]);
+      setDraftPathArrivalBuildingId(0);
+      setPathPaused(false);
     }
     activeVersionIdRef.current = nextVersionId;
     setActiveVersionId(nextVersionId);
@@ -1104,11 +1199,11 @@ export default function AdminMapPage() {
     action: "publish" | "clone"
   ): Promise<boolean> => {
     const hasPending =
-      !isReadOnly &&
+      !isLiveLocked &&
       (hasUnsaved3D ||
         hasUnsaved3DRef.current ||
         draftPathPoints.length > 0 ||
-        isDrawingWalkway);
+        hasRoadDraft || isDrawingWalkway);
     if (!hasPending) return true;
     const isPublish = action === "publish";
     return confirm({
@@ -1139,18 +1234,21 @@ export default function AdminMapPage() {
         hour: "2-digit",
         minute: "2-digit",
       });
-      const autoName = `ฉบับร่างจาก ${activeVersion.name} (${nowStamp})`;
+      const baseDisplayName = formatLiveVersionDisplayName(activeVersion.name);
+      const autoName = `ฉบับร่างจาก ${baseDisplayName} (${nowStamp})`;
       const res = await api.post<MapVersion>(
         `/api/admin/map-versions/${activeVersionId}/clone`,
         {
           name: autoName,
-          description: `คัดลอกจากเวอร์ชันใช้งานจริง #${activeVersion.id} (${activeVersion.name})`,
+          description: `คัดลอกจากเวอร์ชันใช้งานจริง #${activeVersion.id} (${baseDisplayName})`,
           keep_buildings_only: false,
         }
       );
       setLiveWarningDismissed(false);
+      setEditConfirmModalOpen(false);
       setDraftPathPoints([]);
       await loadVersionsAndMap(res.data.id);
+      setWorkspaceMode("edit");
       showToast("success", "สร้างฉบับร่างและเข้าสู่โหมดแก้ไขแล้ว");
     } catch (err) {
       showToast(
@@ -1612,7 +1710,7 @@ export default function AdminMapPage() {
       setIsDrawingWalkway(false);
       setDraftWalkwayPoints([]);
       setPanel3DForcedOpen(false);
-      setMode((currMode) => (currMode === "customize_3d" ? "select" : currMode));
+      setMode((currMode) => (currMode === "customize_3d" || currMode === "edit_roads" ? "select" : currMode));
     }
     routeOnlyModeRef.current = next;
     setRouteOnlyMode(next);
@@ -1642,13 +1740,31 @@ export default function AdminMapPage() {
   ]);
 
   const handleModeChange = (nextMode: AdminEditorMode) => {
+    if (nextMode === "edit_roads") {
+      openRoads();
+      return;
+    }
+    if (mode === "edit_roads") {
+      setPanel3DForcedOpen(false);
+      setPanel3DCollapsed(true);
+    }
     setSelectedSourceNodeId(null);
     setSplitTrackId(null);
     setIsDrawingWalkway(false);
     setDraftWalkwayPoints([]);
     setPlaceNodePopover(null);
     setRouteOnlyMode((prev) => resolveRouteOnlyNextState(prev, { nextMode }));
-    if (nextMode !== "draw_path") {
+    const hideTransition = resolveHideAllNodesTransition(
+      hideAllNodesRef.current,
+      { nextMode }
+    );
+    if (hideTransition.autoUnhidden) {
+      setHideAllNodesPersisted(false);
+      showToast("info", "แสดงจุดอัตโนมัติสำหรับเครื่องมือทำเส้นทาง");
+    }
+    if (nextMode === "draw_path") {
+      setPathPaused(false);
+    } else if (!pausedPath) {
       setDraftPathPoints([]);
     }
     if (nextMode === "customize_3d") {
@@ -1667,6 +1783,49 @@ export default function AdminMapPage() {
       setPanel3DForcedOpen(false);
     }
   };
+
+  // Smart UX Guardrail: auto-unhide nodes if admin starts placing an Orange building arrival point while hidden
+  useEffect(() => {
+    if (!placingArrivalBuilding) return;
+    const hideTransition = resolveHideAllNodesTransition(
+      hideAllNodesRef.current,
+      { placingArrivalBuilding: true }
+    );
+    if (hideTransition.autoUnhidden) {
+      setHideAllNodesPersisted(false);
+      showToast("info", "แสดงจุดอัตโนมัติสำหรับเครื่องมือทำเส้นทาง");
+    }
+  }, [placingArrivalBuilding, setHideAllNodesPersisted, showToast]);
+
+  const handleRequestWorkspaceModeChange = useCallback(
+    (next: WorkspaceMode) => {
+      if (next === workspaceMode) return;
+      if (next === "viewer") {
+        setMode(prev => prev === "edit_roads" ? "select" : prev);
+        // Pause transient editing overlays & panels cleanly while preserving ALL unsaved 3D / path work!
+        clearAllPlacementTools();
+        setIsPlacingDBBuilding(false);
+        setPlaceBuildingModalCoord(null);
+        setEditVertices3D(false);
+        setPlaceNodePopover(null);
+        setPlacingArrivalBuilding(null);
+        setModeInfoOpen(false);
+        setPanel3DCollapsed(true);
+        setPanel3DForcedOpen(false);
+        setWorkspaceMode("viewer");
+        return;
+      }
+
+      // Switching Viewer -> Edit: always ask for confirmation (both LIVE & DRAFT)
+      if (!activeVersion) return;
+      setEditConfirmModalOpen(true);
+    },
+    [
+      workspaceMode,
+      activeVersion,
+      clearAllPlacementTools,
+    ]
+  );
 
   const activate3DPlacementTool = useCallback(
     (
@@ -1775,6 +1934,9 @@ export default function AdminMapPage() {
 
   const cloneOverridesSnapshot = useCallback(
     (src: Map3DOverridesPayload): Map3DOverridesPayload => ({
+      hidden_road_ids: structuredClone(src.hidden_road_ids ?? []),
+      road_overrides: structuredClone(src.road_overrides ?? {}),
+      custom_roads: structuredClone(src.custom_roads ?? []),
       overrides: JSON.parse(JSON.stringify(src.overrides || {})),
       custom_parts: JSON.parse(JSON.stringify(src.custom_parts || [])),
       custom_elements: JSON.parse(JSON.stringify(src.custom_elements || [])),
@@ -1786,108 +1948,51 @@ export default function AdminMapPage() {
     []
   );
 
+  // Capture before committing. State updaters can run later or twice in Strict Mode.
+  const capture3D = useCallback(() => ({
+    overrides3D: cloneOverridesSnapshot(overrides3DRef.current),
+    selected3D: selected3DRef.current ? { ...selected3DRef.current } : null,
+    selected3DIsCustom, selected3DIsWing, selectedGroupId,
+  }), [cloneOverridesSnapshot, selected3DIsCustom, selected3DIsWing, selectedGroupId]);
+
   const pushUndoSnapshot = useCallback(() => {
+    const snapshot = capture3D();
     setRedoStack([]);
-    setUndoStack((prev) => {
-      const cloned = cloneOverridesSnapshot(overrides3DRef.current);
-      const next = [
-        ...prev,
-        {
-          overrides3D: cloned,
-          selected3D: selected3DRef.current ? { ...selected3DRef.current } : null,
-          selected3DIsCustom,
-          selected3DIsWing,
-          selectedGroupId,
-        },
-      ];
-      return next.length > 40 ? next.slice(next.length - 40) : next;
-    });
-  }, [
-    selected3DIsCustom,
-    selected3DIsWing,
-    selectedGroupId,
-    cloneOverridesSnapshot,
-  ]);
+    setUndoStack(prev => [...prev.slice(-39), snapshot]);
+  }, [capture3D]);
+
+  const restore3D = useCallback((snapshot: (typeof undoStack)[number]) => {
+    // Building undo must never restore an older copy of the visual roads.
+    commitOverrides3D({ ...snapshot.overrides3D, ...roadFields(overrides3DRef.current) }, { markUnsaved: true });
+    selected3DRef.current = snapshot.selected3D;
+    setSelected3D(snapshot.selected3D);
+    setSelected3DIsCustom(snapshot.selected3DIsCustom);
+    setSelected3DIsWing(snapshot.selected3DIsWing);
+    setSelectedGroupId(snapshot.overrides3D.groups?.some(g => g.id === snapshot.selectedGroupId)
+      ? snapshot.selectedGroupId ?? null : null);
+    setEditingGroupChildId(null);
+    commitMultiSelectedIds(new Set());
+  }, [commitOverrides3D, commitMultiSelectedIds]);
 
   const handleUndo3D = useCallback(() => {
-    setUndoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const last = prev[prev.length - 1];
-      setRedoStack((rPrev) => [
-        ...rPrev.slice(-29),
-        {
-          overrides3D: cloneOverridesSnapshot(overrides3DRef.current),
-          selected3D: selected3DRef.current ? { ...selected3DRef.current } : null,
-          selected3DIsCustom,
-          selected3DIsWing,
-          selectedGroupId,
-        },
-      ]);
-      commitOverrides3D(last.overrides3D, { markUnsaved: true });
-      selected3DRef.current = last.selected3D;
-      setSelected3D(last.selected3D);
-      setSelected3DIsCustom(last.selected3DIsCustom);
-      setSelected3DIsWing(last.selected3DIsWing);
-      const restoredGroupId =
-        last.selectedGroupId &&
-        (last.overrides3D.groups || []).some((g) => g.id === last.selectedGroupId)
-          ? last.selectedGroupId
-          : null;
-      setSelectedGroupId(restoredGroupId);
-      setEditingGroupChildId(null);
-      commitMultiSelectedIds(new Set());
-      showToast("success", "ย้อนกลับการปรับแต่งล่าสุดแล้ว (Undo)");
-      return prev.slice(0, -1);
-    });
-  }, [
-    showToast,
-    cloneOverridesSnapshot,
-    selected3DIsCustom,
-    selected3DIsWing,
-    selectedGroupId,
-    commitOverrides3D,
-  ]);
+    const last = undoStack.at(-1);
+    if (!last) return;
+    const snapshot = capture3D();
+    setRedoStack(prev => [...prev.slice(-29), snapshot]);
+    setUndoStack(prev => prev.slice(0, -1));
+    restore3D(last);
+    showToast("success", "ย้อนกลับการปรับแต่งล่าสุดแล้ว (Undo)");
+  }, [undoStack, capture3D, restore3D, showToast]);
 
   const handleRedo3D = useCallback(() => {
-    setRedoStack((prev) => {
-      if (prev.length === 0) return prev;
-      const nextSnap = prev[prev.length - 1];
-      setUndoStack((uPrev) => [
-        ...uPrev.slice(-29),
-        {
-          overrides3D: cloneOverridesSnapshot(overrides3DRef.current),
-          selected3D: selected3DRef.current ? { ...selected3DRef.current } : null,
-          selected3DIsCustom,
-          selected3DIsWing,
-          selectedGroupId,
-        },
-      ]);
-      commitOverrides3D(nextSnap.overrides3D, { markUnsaved: true });
-      selected3DRef.current = nextSnap.selected3D;
-      setSelected3D(nextSnap.selected3D);
-      setSelected3DIsCustom(nextSnap.selected3DIsCustom);
-      setSelected3DIsWing(nextSnap.selected3DIsWing);
-      const restoredGroupId =
-        nextSnap.selectedGroupId &&
-        (nextSnap.overrides3D.groups || []).some(
-          (g) => g.id === nextSnap.selectedGroupId
-        )
-          ? nextSnap.selectedGroupId
-          : null;
-      setSelectedGroupId(restoredGroupId);
-      setEditingGroupChildId(null);
-      commitMultiSelectedIds(new Set());
-      showToast("success", "ทำซ้ำการปรับแต่งแล้ว (Redo)");
-      return prev.slice(0, -1);
-    });
-  }, [
-    showToast,
-    cloneOverridesSnapshot,
-    selected3DIsCustom,
-    selected3DIsWing,
-    selectedGroupId,
-    commitOverrides3D,
-  ]);
+    const next = redoStack.at(-1);
+    if (!next) return;
+    const snapshot = capture3D();
+    setUndoStack(prev => [...prev.slice(-29), snapshot]);
+    setRedoStack(prev => prev.slice(0, -1));
+    restore3D(next);
+    showToast("success", "ทำซ้ำการปรับแต่งแล้ว (Redo)");
+  }, [redoStack, capture3D, restore3D, showToast]);
 
   const handleUndoMapAction = useCallback(async () => {
     if (isUndoingMap || mapUndoStack.length === 0) return;
@@ -2007,38 +2112,7 @@ export default function AdminMapPage() {
     handleUndoMapAction,
   ]);
 
-  // Global Ctrl+Z (Undo across all modes: draw path, edges, nodes, 3D blocks) and Esc cancel
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        if (clickToPlace3D || clickToMove3D) {
-          e.preventDefault();
-          setClickToPlace3D(false);
-          setClickToMove3D(false);
-        } else if (selectedSourceNodeId !== null) {
-          setSelectedSourceNodeId(null);
-        } else if (splitTrackId !== null) {
-          setSplitTrackId(null);
-        }
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "z") {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
-        e.preventDefault();
-        handleGlobalUndo();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    handleGlobalUndo,
-    clickToPlace3D,
-    clickToMove3D,
-    selectedSourceNodeId,
-    splitTrackId,
-  ]);
-
+  // The unified keyboard handler below owns Ctrl+Z and Escape.
   const handleSelectBuilding3D = useCallback(
     (
       b: Building3DProps | null,
@@ -2173,7 +2247,14 @@ export default function AdminMapPage() {
       selected3DRef.current = nextSel;
       setSelected3D(nextSel);
     },
-    [selectedGroupId, editingGroupChildId, selectedElementId]
+    [
+      isReadOnly,
+      selectedGroupId,
+      editingGroupChildId,
+      selectedElementId,
+      commitMultiSelectedIds,
+      showToast,
+    ]
   );
 
   const updateSelected3DField = useCallback(
@@ -2761,14 +2842,30 @@ export default function AdminMapPage() {
       suppressErrorToast?: boolean;
     }): Promise<{ ok: boolean; errorMessage?: string }> => {
       if (isReadOnly) return { ok: false };
+      if (!activeVersionId || loaded3DVersion !== activeVersionId) {
+        const errorMessage = "กรุณาโหลดข้อมูลแผนที่เวอร์ชันนี้ให้สำเร็จก่อนบันทึก";
+        showToast("error", errorMessage);
+        return { ok: false, errorMessage };
+      }
       const silent = Boolean(options?.silent);
       const suppressSuccessToast = Boolean(options?.suppressSuccessToast);
       const suppressErrorToast = Boolean(options?.suppressErrorToast);
       flushActiveEditableInput();
+      const local = overrides3DRef.current;
+      const saved = lastSavedOverrides3DRef.current;
+      const delta = roadSaveState(saved, local);
+      const roadsOnly = mode === "edit_roads" || (delta.roadsDirty && !delta.otherDirty);
+      if (roadsOnly) {
+        if (activeVersion?.is_live !== false || activeVersion.id !== activeVersionId ||
+            activeVersionIdRef.current !== activeVersionId || isLoadingData) return { ok: false };
+        // A no-op PUT bypasses the Go road-only fast path and can schedule building sync.
+        if (!delta.roadsDirty) return { ok: true };
+      }
       const seq = ++saveSeqRef.current;
       const savedVersionId = activeVersionId;
       const mutationSeqAtSaveStart = editMutationSeqRef.current;
-      const payload = overrides3DRef.current;
+      // The endpoint replaces the entire file. Use the saved building data, not local edits.
+      const payload = roadsOnly ? delta.payload : local;
       setIsSaving3D(true);
       try {
         const expectedRevision = map3DRevisionRef.current;
@@ -2795,9 +2892,31 @@ export default function AdminMapPage() {
         if (res.data.revision) {
           map3DRevisionRef.current = res.data.revision;
         }
+        if ((payload.custom_roads?.length && !res.data.custom_roads?.length) ||
+            (payload.hidden_road_ids?.length && !res.data.hidden_road_ids?.length) ||
+            (Object.keys(payload.road_overrides ?? {}).length && !Object.keys(res.data.road_overrides ?? {}).length)) {
+          const errorMessage = "เซิร์ฟเวอร์ยังไม่คืนข้อมูลถนน กรุณาตรวจสอบเวอร์ชัน Backend แล้วบันทึกอีกครั้ง";
+          setMap3DConflictMessage(errorMessage);
+          return { ok: false, errorMessage };
+        }
         setMap3DConflictMessage(null);
+        if (roadsOnly) {
+          const baseline = { ...saved, ...roadFields(res.data) };
+          lastSavedOverrides3DRef.current = baseline;
+          const pending = roadSaveState(baseline, overrides3DRef.current);
+          setHasUnsaved3DState(pending.roadsDirty || pending.otherDirty);
+          if (!suppressSuccessToast) {
+            showToast("success", pending.otherDirty
+              ? "บันทึกถนนแล้ว งาน 3D อื่นยังค้างบันทึก"
+              : "บันทึกถนนลงฉบับร่างแล้ว");
+          }
+          return { ok: true };
+        }
         {
           const savedPayload: Map3DOverridesPayload = {
+            hidden_road_ids: res.data.hidden_road_ids ?? [],
+            road_overrides: res.data.road_overrides ?? {},
+            custom_roads: res.data.custom_roads ?? [],
             overrides: res.data.overrides || {},
             custom_parts: res.data.custom_parts || [],
             custom_elements: res.data.custom_elements || [],
@@ -3020,6 +3139,10 @@ export default function AdminMapPage() {
       }
     },
     [
+      loaded3DVersion,
+      mode,
+      activeVersion,
+      isLoadingData,
       activeVersionId,
       isReadOnly,
       showToast,
@@ -3040,6 +3163,15 @@ export default function AdminMapPage() {
     }
 
     flushActiveEditableInput();
+    if (mode === "edit_roads") {
+      if (!canOpenRoads || !roadStudio.active) return;
+      if (roadStudio.points.length) {
+        showToast("info", "กรุณาจบเส้นถนนด้วย Enter หรือยกเลิกด้วย Esc ก่อนบันทึก");
+        return;
+      }
+      await handleSave3DOverrides();
+      return;
+    }
     const shouldSave3D = hasUnsaved3DRef.current || hasUnsaved3D;
     const shouldSavePath = canSaveDraftPath;
     if (!shouldSave3D && !shouldSavePath) return;
@@ -3134,6 +3266,8 @@ export default function AdminMapPage() {
     if (!ok) return;
 
     const restored = cloneOverridesSnapshot(lastSavedOverrides3DRef.current);
+    setRoadUndo([]);
+    setRoadRedo([]);
     commitOverrides3D(restored, { countMutation: false });
     setHasUnsaved3DState(false);
     setUndoStack([]);
@@ -3748,63 +3882,115 @@ export default function AdminMapPage() {
 
   // Drag & Drop existing MapNode on 3D map -> live edge distance recalc + PostGIS DB save + Undo support
   const handleDragNodeEnd = useCallback(
-    async (node: MapNode, newLat: number, newLng: number) => {
+    async (node: MapNode, newLat: number, newLng: number): Promise<boolean> => {
+      // Resolve latest pre-drag snapshot from nodesRef so rapid consecutive drags of the
+      // same node record accurate Undo and rollback coordinates.
+      const beforeNode =
+        nodesRef.current.find((n) => n.id === node.id) ?? node;
       // Strictly lock Green building center dots to their 3D building centroid
-      if (isReadOnly || node.is_building) return;
+      if (isReadOnly || beforeNode.is_building) return false;
       if (
-        Math.abs(node.lat - newLat) < 1e-6 &&
-        Math.abs(node.lng - newLng) < 1e-6
+        Math.abs(beforeNode.lat - newLat) < 1e-6 &&
+        Math.abs(beforeNode.lng - newLng) < 1e-6
       ) {
-        return;
+        return true;
       }
-      const movedNode: MapNode = { ...node, lat: newLat, lng: newLng };
-      // 1. Optimistic local state update for node & connected edge distances
-      setNodes((prev) => {
-        const nextNodes = prev.map((n) => (n.id === node.id ? movedNode : n));
-        const byId = new Map(nextNodes.map((n) => [n.id, n]));
-        setEdges((prevEdges) =>
-          prevEdges.map((e) => {
-            if (e.from_node !== node.id && e.to_node !== node.id) return e;
-            const a = byId.get(e.from_node);
-            const b = byId.get(e.to_node);
-            if (!a || !b) return e;
-            return {
-              ...e,
-              distance_m: Number(
-                calculateDistanceMeters(a.lat, a.lng, b.lat, b.lng).toFixed(2)
-              ),
-            };
-          })
-        );
-        return nextNodes;
-      });
-      pushMapUndo({ kind: "update_node", before: node });
+
+      const movedNode: MapNode = { ...beforeNode, lat: newLat, lng: newLng };
+      // 1. Optimistic local state update (functional updates, never nested, safe for rapid A -> B -> C drags)
+      const nextNodesSnapshot = nodesRef.current.map((n) =>
+        n.id === movedNode.id ? movedNode : n
+      );
+      nodesRef.current = nextNodesSnapshot;
+      const byIdAfterMove = new Map(nextNodesSnapshot.map((n) => [n.id, n]));
+
+      setNodes((prev) =>
+        prev.map((n) =>
+          n.id === movedNode.id ? { ...n, lat: newLat, lng: newLng } : n
+        )
+      );
+      setEdges((prevEdges) =>
+        prevEdges.map((e) => {
+          if (e.from_node !== movedNode.id && e.to_node !== movedNode.id) {
+            return e;
+          }
+          const a = byIdAfterMove.get(e.from_node);
+          const b = byIdAfterMove.get(e.to_node);
+          if (!a || !b) return e;
+          return {
+            ...e,
+            distance_m: Number(
+              calculateDistanceMeters(a.lat, a.lng, b.lat, b.lng).toFixed(2)
+            ),
+          };
+        })
+      );
+      pushMapUndo({ kind: "update_node", before: beforeNode });
 
       try {
-        await api.put(`/api/admin/nodes/${node.id}`, {
-          name: node.name || "",
-          is_building: node.is_building,
+        await api.put(`/api/admin/nodes/${beforeNode.id}`, {
+          name: beforeNode.name || "",
+          is_building: beforeNode.is_building,
           node_type:
-            node.node_type || (node.is_building ? "building" : "junction"),
-          floor: node.floor || "",
-          building_node_id: node.building_node_id || 0,
-          keywords: node.keywords || "",
-          indoor_guide: node.indoor_guide || "",
-          image_url: node.image_url || "",
+            beforeNode.node_type ||
+            (beforeNode.is_building ? "building" : "junction"),
+          floor: beforeNode.floor || "",
+          building_node_id: beforeNode.building_node_id || 0,
+          keywords: beforeNode.keywords || "",
+          indoor_guide: beforeNode.indoor_guide || "",
+          image_url: beforeNode.image_url || "",
           lat: newLat,
           lng: newLng,
         });
         showToast(
           "success",
-          `ย้ายจุด #${node.id} เรียบร้อย (คำนวณระยะเส้นเชื่อมใหม่แล้ว)`
+          `ย้ายจุด #${beforeNode.id} เรียบร้อย (คำนวณระยะเส้นเชื่อมใหม่แล้ว)`
         );
+        return true;
       } catch (err) {
-        // Revert optimistic move on API failure
-        setNodes((prev) => prev.map((n) => (n.id === node.id ? node : n)));
+        // Revert optimistic move ONLY if this node has not been dragged again to a newer position
+        const currentNode = nodesRef.current.find((n) => n.id === beforeNode.id);
+        const stillAtFailedCoord =
+          !currentNode ||
+          (Math.abs(currentNode.lat - newLat) < 1e-6 &&
+            Math.abs(currentNode.lng - newLng) < 1e-6);
+        if (stillAtFailedCoord) {
+          const revertedNodes = nodesRef.current.map((n) =>
+            n.id === beforeNode.id ? beforeNode : n
+          );
+          nodesRef.current = revertedNodes;
+          const byIdAfterRevert = new Map(revertedNodes.map((n) => [n.id, n]));
+          setNodes((prev) =>
+            prev.map((n) =>
+              n.id === beforeNode.id &&
+              Math.abs(n.lat - newLat) < 1e-6 &&
+              Math.abs(n.lng - newLng) < 1e-6
+                ? beforeNode
+                : n
+            )
+          );
+          setEdges((prevEdges) =>
+            prevEdges.map((e) => {
+              if (e.from_node !== beforeNode.id && e.to_node !== beforeNode.id) {
+                return e;
+              }
+              const a = byIdAfterRevert.get(e.from_node);
+              const b = byIdAfterRevert.get(e.to_node);
+              if (!a || !b) return e;
+              return {
+                ...e,
+                distance_m: Number(
+                  calculateDistanceMeters(a.lat, a.lng, b.lat, b.lng).toFixed(2)
+                ),
+              };
+            })
+          );
+        }
         showToast("error", extractApiError(err, "บันทึกตำแหน่งหมุดใหม่ไม่สำเร็จ"));
+        return false;
       }
     },
-    [pushMapUndo, showToast]
+    [isReadOnly, pushMapUndo, showToast]
   );
 
   // Editable Orange Walkway (Covered Corridor) Handlers
@@ -5132,9 +5318,79 @@ export default function AdminMapPage() {
     setSelectedSourceNodeId(null);
   }, [commitMultiSelectedIds]);
 
+  const editingRoads = mode === "edit_roads";
+  const canOpenRoads = workspaceMode === "edit" && !isReadOnly && !!dataset3D &&
+    !!activeVersionId && activeVersion?.id === activeVersionId && !activeVersion.is_live &&
+    loaded3DVersion === activeVersionId && !isLoadingData && !isSavingDraftPath;
+  const roadStatus = useMemo(() => editingRoads
+    ? roadSaveState(lastSavedOverrides3DRef.current, overrides3D) : null,
+    [editingRoads, overrides3D, isSaving3D]);
+
+  function commitRoads(update: (prev: RoadEdits) => RoadEdits, action: "edit" | "undo" | "redo" = "edit") {
+    if (!canOpenRoads || activeVersionIdRef.current !== activeVersionId || routeOnlyModeRef.current) return;
+    const current = overrides3DRef.current;
+    const before = roadFields(current);
+    const next = { ...current, ...roadFields(update(before)) };
+    if (sameRoads(current, next)) return;
+    setRoadUndo(prev => action === "undo" ? prev.slice(0, -1) : [...prev.slice(-39), before]);
+    setRoadRedo(prev => action === "undo" ? [...prev.slice(-39), before]
+      : action === "redo" ? prev.slice(0, -1) : []);
+    commitOverrides3D(next);
+    const pending = roadSaveState(lastSavedOverrides3DRef.current, next);
+    setHasUnsaved3DState(pending.roadsDirty || pending.otherDirty);
+  }
+  const roadStudio = useRoadStudio(dataset3D?.roads, overrides3D,
+    canOpenRoads && editingRoads && !routeOnlyMode && mapViewMode === "3d",
+    commitRoads,
+    () => handleModeChange("select"),
+    message => showToast("error", message)
+  );
+  const draftRoadCount = roadStudio.points.length;
+  useEffect(() => setHasRoadDraft(draftRoadCount > 0), [draftRoadCount]);
+  function openRoads(id?: string, showInspector = !!id) {
+    if (!canOpenRoads) return;
+    routeOnlyModeRef.current = false;
+    setRouteOnlyMode(false);
+    setPathPaused(draftPathPoints.length > 0);
+    clearAllPlacementTools();
+    handleDeselectAll();
+    setPlaceNodePopover(null);
+    setNodeModal(null);
+    setEdgeModal(null);
+    setSplitTrackId(null);
+    setIsDrawingWalkway(false);
+    setDraftWalkwayPoints([]);
+    setShowSurveys(false);
+    setMapViewMode("3d");
+    setPanel3DForcedOpen(showInspector);
+    setPanel3DCollapsed(!showInspector);
+    if (showInspector) setInspectorTab("properties");
+    setMode("edit_roads");
+    roadStudio.open(id ? "select" : "draw", id ?? null);
+  }
+
+  function stepRoadHistory(direction: "undo" | "redo") {
+    if (!roadStudio.active) return;
+    if (roadStudio.points.length || roadStudio.redoPoints.length) {
+      return direction === "undo" ? roadStudio.back() : roadStudio.redoPoint();
+    }
+    const snapshot = (direction === "undo" ? roadUndo : roadRedo).at(-1);
+    if (!snapshot) return;
+    roadStudio.setVertex(null);
+    commitRoads(() => snapshot, direction);
+  }
+  const drawingRoad = roadStudio.points.length > 0 || roadStudio.redoPoints.length > 0;
+  const canUndoRoad = drawingRoad ? roadStudio.points.length > 0 : roadUndo.length > 0;
+  const canRedoRoad = drawingRoad ? roadStudio.redoPoints.length > 0 : roadRedo.length > 0;
+  const undoStudioAction = editingRoads ? () => stepRoadHistory("undo") : handleGlobalUndo;
+  const redoStudioAction = editingRoads ? () => stepRoadHistory("redo") : handleRedo3D;
+
   // Unified layout-independent keyboard shortcuts using `e.code` + `useRef` (works 100% on BOTH Thai & English keyboards with ZERO stale closures!)
   const shortcutsStateRef = useRef({
     isReadOnly,
+    isViewerMode,
+    editConfirmModalOpen,
+    isVersionBusy,
     mode,
     selected3D,
     selectedElement,
@@ -5164,6 +5420,7 @@ export default function AdminMapPage() {
     buildingOpacity,
     routeOnlyMode,
     handleToggleRouteOnlyMode,
+    handleToggleHideAllNodes,
     handleModeChange,
     handleDeselectAll,
     handleDeleteSelected3D,
@@ -5174,8 +5431,8 @@ export default function AdminMapPage() {
     handleSaveAllPending,
     hasAnyPendingSave,
     isSavingAnyPending,
-    handleGlobalUndo,
-    handleRedo3D,
+    handleGlobalUndo: undoStudioAction,
+    handleRedo3D: redoStudioAction,
     handleDuplicateSelected3D,
     handleGroupSelected,
     handleUngroupSelected,
@@ -5194,6 +5451,9 @@ export default function AdminMapPage() {
   });
   shortcutsStateRef.current = {
     isReadOnly,
+    isViewerMode,
+    editConfirmModalOpen,
+    isVersionBusy,
     mode,
     selected3D,
     selectedElement,
@@ -5223,6 +5483,7 @@ export default function AdminMapPage() {
     buildingOpacity,
     routeOnlyMode,
     handleToggleRouteOnlyMode,
+    handleToggleHideAllNodes,
     handleModeChange,
     handleDeselectAll,
     handleDeleteSelected3D,
@@ -5233,8 +5494,8 @@ export default function AdminMapPage() {
     handleSaveAllPending,
     hasAnyPendingSave,
     isSavingAnyPending,
-    handleGlobalUndo,
-    handleRedo3D,
+    handleGlobalUndo: undoStudioAction,
+    handleRedo3D: redoStudioAction,
     handleDuplicateSelected3D,
     handleGroupSelected,
     handleUngroupSelected,
@@ -5279,7 +5540,7 @@ export default function AdminMapPage() {
         e.preventDefault();
         if (!s.isReadOnly && !s.isSavingAnyPending) {
           flushActiveEditableInput();
-          if (hasUnsaved3DRef.current || s.hasAnyPendingSave) {
+          if (s.mode === "edit_roads" || hasUnsaved3DRef.current || s.hasAnyPendingSave) {
             void s.handleSaveAllPending();
           }
         }
@@ -5291,7 +5552,7 @@ export default function AdminMapPage() {
       // Ctrl/Cmd + Y or Ctrl/Cmd + Shift + Z -> Redo (Draft only)
       if (hasCtrl && (e.code === "KeyY" || (e.shiftKey && e.code === "KeyZ"))) {
         e.preventDefault();
-        if (!s.isReadOnly && s.redoCount > 0) s.handleRedo3D();
+        if (!s.isReadOnly && (s.mode === "edit_roads" || s.redoCount > 0)) s.handleRedo3D();
         return;
       }
 
@@ -5302,6 +5563,8 @@ export default function AdminMapPage() {
         return;
       }
 
+      // Road vertex shortcuts are handled in RoadStudio. Never fall through to graph deletion.
+      if (s.mode === "edit_roads" && (hasCtrl || e.code === "Delete" || e.code === "Backspace")) return;
       // Ctrl/Cmd + G -> Group selected items (works in BOTH Thai & English via e.code === 'KeyG')
       if (hasCtrl && !e.shiftKey && e.code === "KeyG") {
         e.preventDefault();
@@ -5340,8 +5603,9 @@ export default function AdminMapPage() {
 
       if (hasCtrl || e.altKey) return;
 
-      // Tab -> Toggle Adobe-style Docked Right Inspector Panel
+      // Tab -> Toggle Adobe-style Docked Right Inspector Panel (Edit Mode only)
       if (e.code === "Tab") {
+        if (s.isViewerMode) return;
         e.preventDefault();
         const currentlyOpen =
           (s.mode === "customize_3d" ||
@@ -5367,6 +5631,13 @@ export default function AdminMapPage() {
       }
 
       if (e.code === "Escape") {
+        if (s.editConfirmModalOpen) {
+          e.preventDefault();
+          if (!s.isVersionBusy) {
+            setEditConfirmModalOpen(false);
+          }
+          return;
+        }
         if (s.shortcutsHelpOpen) {
           e.preventDefault();
           setShortcutsHelpOpen((prev) => !prev);
@@ -5453,12 +5724,19 @@ export default function AdminMapPage() {
         return;
       }
       if (e.code === "KeyR") {
+        if (s.isViewerMode) return;
         e.preventDefault();
         s.handleToggleRouteOnlyMode();
         return;
       }
+      if (e.code === "KeyH") {
+        if (s.isViewerMode) return;
+        e.preventDefault();
+        s.handleToggleHideAllNodes();
+        return;
+      }
 
-      // Block all remaining editing/creation/delete shortcuts in LIVE Read-Only mode
+      // Block all remaining editing/creation/delete shortcuts in Viewer Mode / LIVE Read-Only mode
       if (s.isReadOnly) return;
 
       // Enter -> Save draft path (1 new point or 2+ points) in draw_path mode
@@ -5695,6 +5973,7 @@ export default function AdminMapPage() {
   const closedEdgeCount = edges.filter((e) => !e.is_active).length;
 
   const modeHint: Record<AdminEditorMode, string> = {
+    edit_roads: "แก้ถนนสีขาวขอบเทาเท่านั้น เส้นนำทางสีฟ้าจะไม่เปลี่ยน",
     select:
       "คลิกเลือกเพื่อแก้ไขได้ทุกวัตถุ (หมุด, เส้นเชื่อม, เส้นส้ม, อาคาร 3D, ต้นไม้, ลานจอดรถ, บ่อน้ำ) · ลากหมุดเพื่อย้าย · กด Delete เพื่อลบ · กด Esc เพื่อยกเลิก",
     add_node:
@@ -5717,6 +5996,7 @@ export default function AdminMapPage() {
   };
 
   const modeLabel: Record<AdminEditorMode, string> = {
+    edit_roads: "เส้นถนน",
     select: "เลือก / แก้ไข",
     add_node: "เพิ่ม/แก้ไขจุด",
     place_node: "วางจุด",
@@ -6080,6 +6360,7 @@ export default function AdminMapPage() {
   }
 
   const isDockedInspectorOpen =
+    !isViewerMode &&
     mapViewMode === "3d" &&
     (mode === "customize_3d" ||
       panel3DForcedOpen ||
@@ -6100,9 +6381,16 @@ export default function AdminMapPage() {
         <div className="absolute inset-0">
           {mapViewMode === "3d" ? (
             <Admin3DMapEditor
+              mapVersionKey={activeVersionId}
+              roadStudio={roadStudio.active ? roadStudio : undefined}
               readOnly={isReadOnly}
+              workspaceMode={workspaceMode}
+              hideAllNodes={hideAllNodes}
               mapViewMode={mapViewMode}
-              onChangeMapViewMode={setMapViewMode}
+              onChangeMapViewMode={next => {
+                if (editingRoads && next !== "3d") handleModeChange("select");
+                setMapViewMode(next);
+              }}
               mode={mode}
               routeOnlyMode={routeOnlyMode}
               nodes={nodes}
@@ -6110,7 +6398,7 @@ export default function AdminMapPage() {
               surveys={visibleSurveys}
               showSurveys={showSurveys}
               selectedSourceNodeId={selectedSourceNodeId}
-              draftPathPoints={draftPathPoints}
+              draftPathPoints={pausedPath ? undefined : draftPathPoints}
               overrides3D={overrides3D}
               selectedBuilding3DId={selected3D?.id ?? null}
               selected3D={selected3D}
@@ -6355,6 +6643,8 @@ export default function AdminMapPage() {
             />
           ) : (
             <AdminMapEditor
+              workspaceMode={workspaceMode}
+              hideAllNodes={hideAllNodes}
               mapViewMode={mapViewMode}
               onChangeMapViewMode={setMapViewMode}
               mode={mode}
@@ -6363,7 +6653,7 @@ export default function AdminMapPage() {
               surveys={visibleSurveys}
               showSurveys={showSurveys}
               selectedSourceNodeId={selectedSourceNodeId}
-              draftPathPoints={draftPathPoints}
+              draftPathPoints={pausedPath ? undefined : draftPathPoints}
               onMapClick={handleMapClick}
               onNodeClick={handleNodeClick}
               onEdgeClick={handleEdgeClick}
@@ -6458,6 +6748,11 @@ export default function AdminMapPage() {
         {/* Unified 3-Mode Floating Top Bar + Contextual Sub-bar */}
         <div className="absolute top-3 left-3 right-3 z-[450] pointer-events-none flex flex-col gap-1.5">
           <MapEditorToolbar
+            workspaceMode={workspaceMode}
+            onRequestWorkspaceModeChange={handleRequestWorkspaceModeChange}
+            hideAllNodes={hideAllNodes}
+            onToggleHideAllNodes={handleToggleHideAllNodes}
+            hasPausedUnsavedEdits={hasPausedUnsavedEdits}
             versions={versions}
             activeVersion={activeVersion}
             activeVersionId={activeVersionId}
@@ -6493,6 +6788,10 @@ export default function AdminMapPage() {
             placingArrivalBuilding={placingArrivalBuilding}
             panel3DCollapsed={panel3DCollapsed}
             onModeChange={handleModeChange}
+            roadStudio={roadStudio}
+            canOpenRoads={canOpenRoads}
+            roadsDirty={!!roadStatus?.roadsDirty}
+            otherEditsPending={!!roadStatus?.otherDirty}
             onTogglePlaceDBBuilding={() => {
               if (isPlacingDBBuilding) {
                 setIsPlacingDBBuilding(false);
@@ -6559,15 +6858,15 @@ export default function AdminMapPage() {
             showSurveys={showSurveys}
             surveyCount={surveys.length}
             onToggleSurveys={() => setShowSurveys((prev) => !prev)}
-            canUndo={
-              draftPathPoints.length > 0 ||
+            canUndo={editingRoads ? canUndoRoad :
+              (!pausedPath && draftPathPoints.length > 0) ||
               undoStack.length > 0 ||
               mapUndoStack.length > 0
             }
             isUndoingMap={isUndoingMap}
-            canRedo={redoStack.length > 0}
-            onUndo={handleGlobalUndo}
-            onRedo={handleRedo3D}
+            canRedo={editingRoads ? canRedoRoad : redoStack.length > 0}
+            onUndo={undoStudioAction}
+            onRedo={redoStudioAction}
             shortcutsHelpOpen={shortcutsHelpOpen}
             onToggleShortcutsHelp={() =>
               setShortcutsHelpOpen((prev) => !prev)
@@ -6583,44 +6882,7 @@ export default function AdminMapPage() {
             onScrollTopBarBy={scrollTopBarBy}
           />
 
-            {/* LIVE Version Status Bar — Read-Only Lock or Active Live-Editing Warning */}
-            {isReadOnly && activeVersion && !liveWarningDismissed && (
-              <div className="pointer-events-auto self-start bg-white/95 backdrop-blur-md border border-slate-200 shadow-sm rounded-lg py-1.5 px-3 inline-flex items-center gap-2 text-xs text-slate-700">
-                <span className="inline-flex items-center gap-1.5 font-medium text-slate-700">
-                  <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                  <span>โหมดดูอย่างเดียว (LIVE)</span>
-                </span>
-                <span className="w-px h-3.5 bg-slate-200" />
-                <button
-                  type="button"
-                  onClick={handleRequestUnlockLiveEdit}
-                  className="h-7 px-2.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
-                >
-                  <span>แก้ไขแมพจริง</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={handleQuickCreateDraftFromLive}
-                  disabled={isVersionBusy}
-                  className="h-7 px-2 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100 disabled:opacity-60 text-xs font-medium inline-flex items-center gap-1 shrink-0 cursor-pointer transition-colors"
-                >
-                  {isVersionBusy && (
-                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
-                  )}
-                  <span>สร้างฉบับร่าง</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setLiveWarningDismissed(true)}
-                  title="ซ่อนแถบแจ้งเตือนนี้"
-                  aria-label="ปิดแถบแจ้งเตือนโหมดดูอย่างเดียว"
-                  className="w-6 h-6 rounded-md hover:bg-slate-100 text-slate-400 hover:text-slate-600 flex items-center justify-center shrink-0 cursor-pointer transition-colors"
-                >
-                  <X className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-
+            {/* Active Live-Editing Warning Banner (only when explicitly editing LIVE in Edit Mode) */}
             {isLiveEditing && activeVersion && (
               <div
                 role="status"
@@ -6628,15 +6890,18 @@ export default function AdminMapPage() {
               >
                 <span className="w-2 h-2 rounded-full bg-amber-500 shrink-0" />
                 <span className="font-medium text-slate-800">
-                  กำลังแก้ไขแมพใช้งานจริง
+                  กำลังแก้ไขแมพใช้งานจริง (LIVE)
                 </span>
                 <span className="w-px h-3.5 bg-slate-200" />
                 <button
                   type="button"
-                  onClick={() => setLiveEditUnlocked(false)}
+                  onClick={() => {
+                    setLiveEditUnlocked(false);
+                    setWorkspaceMode("viewer");
+                  }}
                   className="text-xs font-medium text-slate-500 hover:text-slate-900 transition-colors cursor-pointer"
                 >
-                  ล็อกกลับ
+                  ล็อกกลับ (ผู้ชม)
                 </button>
               </div>
             )}
@@ -6761,8 +7026,9 @@ export default function AdminMapPage() {
 
         </div>
 
-        {/* Re-open button when 3D Studio panel is closed (available in both Select and 3D Studio modes) */}
-        {mapViewMode === "3d" &&
+        {/* Re-open button when 3D Studio panel is closed (Edit Mode only) */}
+        {!isViewerMode &&
+          mapViewMode === "3d" &&
           (mode === "select" || mode === "customize_3d") &&
           !(
             (mode === "customize_3d" ||
@@ -6786,7 +7052,8 @@ export default function AdminMapPage() {
 
       </div>{/* End Left/Main Map Canvas Flex Child */}
 
-      {/* ==================== ADOBE-STYLE VERTICAL TOOL RAIL (Creation Tools + Shortcuts) ==================== */}
+      {/* ==================== ADOBE-STYLE VERTICAL TOOL RAIL (Edit Mode only) ==================== */}
+      {!isViewerMode && (
       <div className="w-12 shrink-0 h-full bg-white border-l border-slate-200 flex flex-col items-center py-2.5 gap-1.5 z-[430] shadow-xs overflow-y-auto no-scrollbar">
         <button
           type="button"
@@ -6842,6 +7109,15 @@ export default function AdminMapPage() {
             }`}
         >
           <Box className="w-4 h-4" />
+        </button>
+
+        <button type="button" title="วาดถนน" aria-label="วาดถนน"
+          aria-pressed={roadStudio.active} disabled={!canOpenRoads}
+          onClick={() => roadStudio.active ? roadStudio.open(null, null) : openRoads(undefined, true)}
+          className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed ${roadStudio.active
+            ? "bg-blue-600 border-blue-700 text-white"
+            : "bg-white border-slate-200 text-blue-700 hover:bg-blue-50"}`}>
+          <Road className="w-4 h-4" />
         </button>
 
         {/* Campus Element Creation Tools */}
@@ -6923,6 +7199,7 @@ export default function AdminMapPage() {
           <Globe className="w-4 h-4" />
         </button>
       </div>
+      )}
 
       {/* ==================== ADOBE-STYLE DOCKED RIGHT INSPECTOR PANEL (Resizable + Collapsible via Tab) ==================== */}
       {isDockedInspectorOpen && (
@@ -7072,6 +7349,15 @@ export default function AdminMapPage() {
             {/* TAB: LAYERS (Isolated React.memo List with Group Folders, Multi-Select, Visibility & Lock Controls) */}
             {inspectorTab === "layers" && (
               <StudioLayersTab
+                roadLayers={<RoadLayers studio={roadStudio} disabled={!canOpenRoads || routeOnlyMode}
+                  search={layerSearch} select={openRoads} toggle={id => {
+                    if (!roadStudio.active) {
+                      openRoads(undefined, true);
+                      roadStudio.open("remove");
+                      setInspectorTab("layers");
+                    }
+                    roadStudio.toggle(id);
+                  }} />}
                 layers={studioLayers}
                 selectedId={selected3D?.id || selectedElement?.id || null}
                 selectedGroupId={editingGroupChildId ? null : selectedGroupId}
@@ -7091,7 +7377,8 @@ export default function AdminMapPage() {
             )}
 
             {/* TAB: PROPERTIES (Selected Building / Element / Building Picker) */}
-            {inspectorTab === "properties" && (
+            {inspectorTab === "properties" && roadStudio.active && <RoadProperties studio={roadStudio} />}
+            {inspectorTab === "properties" && !roadStudio.active && (
               <div className="space-y-4">
                 {isReadOnly && (
                   <div className="rounded-lg bg-slate-50 border border-slate-200/90 p-3 space-y-2.5 text-xs">
@@ -10285,6 +10572,7 @@ export default function AdminMapPage() {
                   {[
                     ["V", "โหมดเมาส์ (เลือก / แก้ไข)"],
                     ["R", "เปิด/ปิด โหมดเฉพาะเส้นทาง (ทะลุบล็อก 3D)"],
+                    ["H", "ปิด/แสดงจุดทั้งหมด (คงเส้นทางไว้)"],
                     ["N", "เพิ่มหมุดโหนด (+)"],
                     ["L", "เชื่อมเส้นทางเดิน"],
                     ["W", "วาดเส้นทางเดินสีส้ม"],
@@ -10329,6 +10617,159 @@ export default function AdminMapPage() {
           </div>
         )
       }
+      {/* Unified Viewer -> Edit Confirmation Modal (LIVE & DRAFT) */}
+      {editConfirmModalOpen && activeVersion && (
+        <div
+          className="fixed inset-0 z-[930] bg-slate-900/35 backdrop-blur-[2px] flex items-center justify-center p-4"
+          onClick={() => {
+            if (!isVersionBusy) setEditConfirmModalOpen(false);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label={
+            isLiveLocked
+              ? "ยืนยันการแก้ไขแผนที่ใช้งานจริง (LIVE)"
+              : "ยืนยันการเข้าสู่โหมดแก้ไข"
+          }
+        >
+          <div
+            className="relative w-full max-w-[400px] rounded-2xl bg-[#FAFBFD] p-6 shadow-[0_20px_50px_-12px_rgba(15,23,42,0.18)] border border-slate-200/90"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              disabled={isVersionBusy}
+              onClick={() => {
+                if (!isVersionBusy) setEditConfirmModalOpen(false);
+              }}
+              aria-label="ปิดหน้าต่าง"
+              className="absolute top-4 right-4 w-8 h-8 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/60 disabled:opacity-40 disabled:pointer-events-none flex items-center justify-center transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            {isLiveLocked ? (
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-amber-100/75 border border-amber-200/70 flex items-center justify-center">
+                  <ShieldAlert className="w-5 h-5 text-amber-700" />
+                </div>
+
+                <h3 className="mt-3.5 pr-8 font-heading text-[17px] leading-snug font-semibold tracking-[-0.01em] text-slate-900">
+                  แก้ไขแผนที่ใช้งานจริง?
+                </h3>
+
+                <div className="mt-3 flex items-center gap-2 rounded-xl bg-slate-100/80 border border-slate-200/70 px-3 py-2.5 min-w-0">
+                  <span className="w-2 h-2 rounded-full bg-emerald-600 shrink-0" />
+                  <span
+                    className="min-w-0 truncate text-[13.5px] leading-normal font-medium text-slate-800"
+                    title={activeVersion.name}
+                  >
+                    {formatLiveVersionDisplayName(activeVersion.name)}
+                  </span>
+                  <span className="text-slate-300 shrink-0">•</span>
+                  <span className="shrink-0 text-[12.5px] font-medium text-slate-600">
+                    กำลังแสดงหน้าผู้ใช้
+                  </span>
+                </div>
+
+                <div className="mt-5 space-y-2.5">
+                  <button
+                    type="button"
+                    disabled={isVersionBusy}
+                    onClick={() => void handleQuickCreateDraftFromLive()}
+                    className="w-full h-11 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 disabled:pointer-events-none text-white text-[14px] font-semibold shadow-xs flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    {isVersionBusy ? (
+                      <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    ) : (
+                      <Copy className="w-4 h-4 shrink-0" />
+                    )}
+                    <span>สร้างฉบับร่างเพื่อแก้ไข</span>
+                    <span className="bg-white/20 text-[11.5px] font-semibold px-2 py-0.5 rounded-full">
+                      แนะนำ
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isVersionBusy}
+                    onClick={() => {
+                      setEditConfirmModalOpen(false);
+                      setLiveEditUnlocked(true);
+                      setLiveWarningDismissed(false);
+                      setWorkspaceMode("edit");
+                    }}
+                    className="w-full h-11 rounded-xl border border-amber-200/90 bg-amber-50/50 hover:bg-amber-50 hover:border-amber-300 disabled:opacity-60 disabled:pointer-events-none text-amber-800 text-[14px] font-semibold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <Unlock className="w-4 h-4 shrink-0" />
+                    <span>แก้ไขแมพจริง (LIVE)</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={isVersionBusy}
+                    onClick={() => setEditConfirmModalOpen(false)}
+                    className="w-full h-10 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-200/60 disabled:opacity-50 disabled:pointer-events-none text-[14px] font-medium transition-colors cursor-pointer"
+                  >
+                    ยกเลิก
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div>
+                <div className="w-10 h-10 rounded-xl bg-teal-50 border border-teal-200/70 flex items-center justify-center">
+                  <Pencil className="w-5 h-5 text-[#0F766E]" />
+                </div>
+
+                <h3 className="mt-3.5 pr-8 font-heading text-[17px] leading-snug font-semibold tracking-[-0.01em] text-slate-900">
+                  เข้าสู่โหมดแก้ไข?
+                </h3>
+
+                <div className="mt-3 flex items-center gap-2.5 rounded-xl bg-slate-100/80 border border-slate-200/70 px-3 py-2.5 min-w-0">
+                  <span
+                    className={`inline-flex items-center px-2 py-0.5 rounded-md text-[12px] font-semibold shrink-0 ${
+                      activeVersion.is_live
+                        ? "bg-emerald-100/80 text-emerald-900 border border-emerald-200"
+                        : "bg-amber-100/80 text-amber-900 border border-amber-200"
+                    }`}
+                  >
+                    {activeVersion.is_live ? "LIVE" : "ฉบับร่าง"}
+                  </span>
+                  <span
+                    className="min-w-0 truncate text-[13.5px] leading-normal font-medium text-slate-800"
+                    title={activeVersion.name}
+                  >
+                    {formatLiveVersionDisplayName(activeVersion.name)}
+                  </span>
+                </div>
+
+                <div className="mt-6 grid grid-cols-2 gap-2.5">
+                  <button
+                    type="button"
+                    disabled={isVersionBusy}
+                    onClick={() => setEditConfirmModalOpen(false)}
+                    className="h-11 rounded-xl border border-slate-200/80 bg-slate-100 hover:bg-slate-200/80 disabled:opacity-50 disabled:pointer-events-none text-slate-700 text-[14px] font-semibold transition-colors cursor-pointer"
+                  >
+                    ยกเลิก
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isVersionBusy}
+                    onClick={() => {
+                      setEditConfirmModalOpen(false);
+                      setWorkspaceMode("edit");
+                    }}
+                    className="h-11 rounded-xl bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 disabled:pointer-events-none text-white text-[14px] font-semibold shadow-xs transition-colors cursor-pointer"
+                  >
+                    ยืนยันเข้าแก้ไข
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
       <GraphHealthModal
         open={graphHealthOpen}
         onClose={() => setGraphHealthOpen(false)}

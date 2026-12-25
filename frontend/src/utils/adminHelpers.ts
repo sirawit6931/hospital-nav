@@ -190,3 +190,231 @@ export function summarizeBuildingCounts(
     inactive,
   };
 }
+
+const REPEATED_DRAFT_PREFIX_RE = /^(?:(?:ฉบับร่างจาก|ชุดเส้นทางใหม่จาก|\[DRAFT\])\s*)+/i;
+const TRAILING_TIMESTAMP_TOKEN =
+  "\\((?:\\d{1,2}[/-]\\d{1,2}(?:[/-]\\d{2,4})?|\\d{4}[/-]\\d{1,2}[/-]\\d{1,2})(?:\\s+\\d{1,2}:\\d{2}(?::\\d{2})?)?\\)";
+const DUPLICATE_TRAILING_TIMESTAMPS_RE = new RegExp(
+  `(?:\\s*${TRAILING_TIMESTAMP_TOKEN}){2,}\\s*$`
+);
+const LAST_TIMESTAMP_RE = new RegExp(`(${TRAILING_TIMESTAMP_TOKEN})\\s*$`);
+
+/**
+ * Formats a LIVE map version name for clean display by stripping repeated cloned
+ * draft prefixes (`ฉบับร่างจาก `, `[DRAFT] `) and collapsing consecutive trailing
+ * date/time stamps (e.g. `(23/12 10:11) (23/12 10:45)`) to keep only the latest,
+ * while preserving meaningful parenthetical labels such as building nicknames.
+ */
+export function formatLiveVersionDisplayName(
+  rawName?: string | null
+): string {
+  const normalized = (rawName ?? "").replace(/\s+/g, " ").trim();
+  if (!normalized) return "เวอร์ชันใช้งานจริง";
+
+  let cleaned = normalized.replace(REPEATED_DRAFT_PREFIX_RE, "").trim();
+  if (!cleaned) return "เวอร์ชันใช้งานจริง";
+
+  const duplicateTimestampsMatch = cleaned.match(
+    DUPLICATE_TRAILING_TIMESTAMPS_RE
+  );
+  if (duplicateTimestampsMatch) {
+    const latestMatch = duplicateTimestampsMatch[0].match(LAST_TIMESTAMP_RE);
+    if (latestMatch?.[1]) {
+      const baseName = cleaned
+        .slice(0, duplicateTimestampsMatch.index)
+        .trim();
+      cleaned = baseName ? `${baseName} ${latestMatch[1]}` : latestMatch[1];
+    }
+  }
+
+  return cleaned || "เวอร์ชันใช้งานจริง";
+}
+
+export interface BuildingCountSummaryLabels {
+  activeLabel: string;
+  inactiveLabel: string | null;
+  summaryText: string;
+}
+
+/**
+ * Formats concise Thai header summary wording explicitly referencing "ตึก".
+ */
+export function formatBuildingCountSummaryLabels(
+  counts: BuildingCountSummary
+): BuildingCountSummaryLabels {
+  const activeLabel = `ตึกที่เปิดใช้งาน ${counts.active}`;
+  const inactiveLabel =
+    counts.inactive > 0 ? `ตึกที่ปิดชั่วคราว ${counts.inactive}` : null;
+  const summaryText = inactiveLabel
+    ? `${activeLabel} · ${inactiveLabel}`
+    : activeLabel;
+
+  return {
+    activeLabel,
+    inactiveLabel,
+    summaryText,
+  };
+}
+
+export interface UnifiedCategoryLike {
+  id: number;
+  sort_order?: number | null;
+  is_active?: boolean | null;
+  building_ids?: unknown;
+}
+
+export type UnifiedCategoryFilterValue = "all" | "uncategorized" | number;
+
+export interface UnifiedCategoryIndex<T extends UnifiedCategoryLike> {
+  sortedCategories: T[];
+  validBuildingIdsByCategoryId: Map<number, number[]>;
+  validBuildingIdSetByCategoryId: Map<number, Set<number>>;
+  categoriesByBuildingId: Map<number, T[]>;
+  uncategorizedBuildingIds: Set<number>;
+}
+
+/**
+ * Sorts unified categories consistently by `sort_order ASC, id ASC`.
+ */
+export function getSortedUnifiedCategories<T extends UnifiedCategoryLike>(
+  categories: readonly T[]
+): T[] {
+  return [...categories].sort(
+    (a, b) => (a.sort_order ?? 0) - (b.sort_order ?? 0) || a.id - b.id
+  );
+}
+
+/**
+ * Single Source of Truth index for unified categories (`quick_menu_buttons`)
+ * intersected against the currently loaded buildings list.
+ * Guarantees 100% matching counts and building lists across `/admin` and Public Map.
+ */
+export function buildUnifiedCategoryIndex<
+  T extends UnifiedCategoryLike,
+  B extends { id: number },
+>(
+  categories: readonly T[],
+  buildings: readonly B[]
+): UnifiedCategoryIndex<T> {
+  const sortedCategories = getSortedUnifiedCategories(categories);
+  const validBuildingSet = new Set<number>();
+  for (const b of buildings) {
+    validBuildingSet.add(b.id);
+  }
+
+  const validBuildingIdsByCategoryId = new Map<number, number[]>();
+  const validBuildingIdSetByCategoryId = new Map<number, Set<number>>();
+  const categoriesByBuildingId = new Map<number, T[]>();
+  const assignedBuildingIds = new Set<number>();
+
+  for (const cat of sortedCategories) {
+    const { validIds } = partitionQuickMenuBuildingIds(
+      cat.building_ids,
+      validBuildingSet
+    );
+    validBuildingIdsByCategoryId.set(cat.id, validIds);
+    validBuildingIdSetByCategoryId.set(cat.id, new Set(validIds));
+
+    for (const bId of validIds) {
+      assignedBuildingIds.add(bId);
+      const list = categoriesByBuildingId.get(bId);
+      if (list) {
+        list.push(cat);
+      } else {
+        categoriesByBuildingId.set(bId, [cat]);
+      }
+    }
+  }
+
+  const uncategorizedBuildingIds = new Set<number>();
+  for (const b of buildings) {
+    if (!assignedBuildingIds.has(b.id)) {
+      uncategorizedBuildingIds.add(b.id);
+    }
+  }
+
+  return {
+    sortedCategories,
+    validBuildingIdsByCategoryId,
+    validBuildingIdSetByCategoryId,
+    categoriesByBuildingId,
+    uncategorizedBuildingIds,
+  };
+}
+
+/**
+ * Filters a list of buildings by `"all"`, `"uncategorized"`, or a unified category ID.
+ */
+export function filterBuildingsByUnifiedCategory<
+  B extends { id: number },
+  T extends UnifiedCategoryLike,
+>(
+  buildings: readonly B[],
+  filter: UnifiedCategoryFilterValue,
+  index: UnifiedCategoryIndex<T>
+): B[] {
+  if (filter === "all") return [...buildings];
+  if (filter === "uncategorized") {
+    return buildings.filter((b) => index.uncategorizedBuildingIds.has(b.id));
+  }
+  const allowedIds = index.validBuildingIdSetByCategoryId.get(filter);
+  if (!allowedIds || allowedIds.size === 0) return [];
+  return buildings.filter((b) => allowedIds.has(b.id));
+}
+
+export interface UnifiedCategoryMembershipChange<T extends UnifiedCategoryLike> {
+  category: T;
+  nextBuildingIds: number[];
+}
+
+/**
+ * Computes only the unified categories whose `building_ids` need to be updated
+ * when saving a building's multi-category selection in the building editor.
+ */
+export function computeUnifiedCategoryUpdatesForBuilding<
+  T extends UnifiedCategoryLike,
+>(
+  buildingId: number,
+  selectedCategoryIds: readonly number[],
+  categories: readonly T[],
+  validBuildingIds?: ReadonlySet<number> | ReadonlyMap<number, unknown>
+): UnifiedCategoryMembershipChange<T>[] {
+  const selectedSet = new Set(selectedCategoryIds);
+  const changes: UnifiedCategoryMembershipChange<T>[] = [];
+
+  for (const cat of categories) {
+    const rawIds = Array.isArray(cat.building_ids)
+      ? (cat.building_ids as unknown[]).filter(
+          (id): id is number => typeof id === "number" && Number.isFinite(id)
+        )
+      : [];
+    // Deduplicate while preserving order; optionally drop stale IDs if validBuildingIds provided
+    const seen = new Set<number>();
+    const currentIds: number[] = [];
+    for (const id of rawIds) {
+      if (seen.has(id)) continue;
+      if (validBuildingIds && !validBuildingIds.has(id) && id !== buildingId) {
+        continue;
+      }
+      seen.add(id);
+      currentIds.push(id);
+    }
+
+    const currentlyHas = seen.has(buildingId);
+    const shouldHave = selectedSet.has(buildingId > 0 ? cat.id : -1);
+
+    if (shouldHave && !currentlyHas) {
+      changes.push({
+        category: cat,
+        nextBuildingIds: [...currentIds, buildingId],
+      });
+    } else if (!shouldHave && currentlyHas) {
+      changes.push({
+        category: cat,
+        nextBuildingIds: currentIds.filter((id) => id !== buildingId),
+      });
+    }
+  }
+
+  return changes;
+}

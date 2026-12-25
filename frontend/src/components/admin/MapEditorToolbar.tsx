@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { RoadControls, type RoadStudio } from "./RoadStudio";
 import {
   Accessibility,
   Activity,
@@ -9,8 +10,11 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CircleDot,
   Copy,
   ExternalLink,
+  Eye,
+  EyeOff,
   GitBranch,
   Group,
   Info,
@@ -27,6 +31,7 @@ import {
   Pencil,
   Plus,
   Redo2,
+  Road,
   RotateCcw,
   Route,
   Save,
@@ -41,6 +46,8 @@ import {
 } from "lucide-react";
 import type { MapNode, MapVersion } from "@/lib/api";
 import type { AdminEditorMode } from "@/components/maps/AdminMapEditor";
+import { formatLiveVersionDisplayName } from "@/utils/adminHelpers";
+import type { WorkspaceMode } from "@/utils/adminMapHitTest";
 
 export type PrimaryEditorMode =
   | "select"
@@ -49,6 +56,13 @@ export type PrimaryEditorMode =
   | "model_3d";
 
 export interface MapEditorToolbarProps {
+  // Workspace mode & visibility
+  workspaceMode: WorkspaceMode;
+  onRequestWorkspaceModeChange: (nextMode: WorkspaceMode) => void;
+  hideAllNodes: boolean;
+  onToggleHideAllNodes: () => void;
+  hasPausedUnsavedEdits?: boolean;
+
   // Version & persistence
   versions: MapVersion[];
   activeVersion: MapVersion | null;
@@ -79,6 +93,10 @@ export interface MapEditorToolbarProps {
   placingArrivalBuilding: { id: number; name: string } | null;
   panel3DCollapsed: boolean;
   onModeChange: (nextMode: AdminEditorMode) => void;
+  roadStudio: RoadStudio;
+  canOpenRoads: boolean;
+  roadsDirty: boolean;
+  otherEditsPending: boolean;
   onTogglePlaceDBBuilding: () => void;
   onToggleDrawCoveredWalkway: () => void;
   onActivateFreeformBlock3D: () => void;
@@ -140,6 +158,7 @@ export interface MapEditorToolbarProps {
 }
 
 const ROUTING_SUB_MODES: ReadonlySet<AdminEditorMode> = new Set([
+  "edit_roads",
   "draw_path",
   "connect_edge",
   "place_node",
@@ -173,6 +192,11 @@ export function resolvePrimaryEditorMode(
 }
 
 export default function MapEditorToolbar({
+  workspaceMode,
+  onRequestWorkspaceModeChange,
+  hideAllNodes,
+  onToggleHideAllNodes,
+  hasPausedUnsavedEdits = false,
   versions,
   activeVersion,
   activeVersionId,
@@ -200,6 +224,10 @@ export default function MapEditorToolbar({
   placingArrivalBuilding,
   panel3DCollapsed,
   onModeChange,
+  roadStudio,
+  canOpenRoads,
+  roadsDirty,
+  otherEditsPending,
   onTogglePlaceDBBuilding,
   onToggleDrawCoveredWalkway,
   onActivateFreeformBlock3D,
@@ -260,14 +288,27 @@ export default function MapEditorToolbar({
     placingArrivalBuilding
   );
 
+  const isViewerMode = workspaceMode === "viewer";
+
   const buildingNodes = React.useMemo(
     () => nodes.filter((n) => n.is_building),
     [nodes]
   );
 
   const isSavingTop = isSavingAnyPending || isSaving3D;
+  const editingRoads = mode === "edit_roads";
+  const editingWalkingPath =
+    mode === "draw_path" || mode === "connect_edge" || mode === "place_node" || mode === "delete";
+  const lastWalkingMode = React.useRef<AdminEditorMode>("draw_path");
+  React.useEffect(() => {
+    if (editingWalkingPath) lastWalkingMode.current = mode;
+  }, [editingWalkingPath, mode]);
+
+  const canSave = editingRoads ? roadsDirty && canOpenRoads && !roadStudio.points.length : hasAnyPendingSave;
 
   const saveButtonTooltip = (() => {
+    if (editingRoads && roadStudio.points.length) return "จบเส้นถนนด้วย Enter หรือยกเลิกด้วย Esc ก่อนบันทึก";
+    if (editingRoads) return "บันทึกเฉพาะถนนในฉบับร่าง (Ctrl+S) งานอื่นจะยังคงค้างอยู่";
     if (!hasAnyPendingSave) {
       return "ตึกและเส้นทางที่แก้ไขจะบันทึกลงฉบับร่างอัตโนมัติ • กด Ctrl+S เพื่อบันทึกงาน 3D และเส้นที่กำลังวาดค้างไว้";
     }
@@ -371,10 +412,52 @@ export default function MapEditorToolbar({
               {versions.map((v) => (
                 <option key={`ver-${v.id}`} value={String(v.id)}>
                   {v.is_live ? "[LIVE] " : "[DRAFT] "}
-                  {v.name} ({v.node_count} จุด)
+                  {formatLiveVersionDisplayName(v.name)} ({v.node_count} จุด)
                 </option>
               ))}
             </select>
+
+            {/* Unified Workspace Segmented Switch: ผู้ชม (Viewer) | แก้ไข (Edit) */}
+            <div
+              role="group"
+              aria-label="สลับโหมดผู้ชมและโหมดแก้ไข"
+              className="flex items-center gap-0.5 p-0.5 rounded-xl bg-slate-100 border border-slate-200/90 shrink-0"
+            >
+              <button
+                type="button"
+                aria-pressed={isViewerMode}
+                onClick={() => onRequestWorkspaceModeChange("viewer")}
+                title="โหมดผู้ชม: ดูแผนที่ 3D สะอาดแบบหน้าผู้ใช้จริง (ซ่อนจุดและเส้นทางแอดมิน)"
+                className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+                  isViewerMode
+                    ? "bg-[#0F766E] text-white shadow-xs"
+                    : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
+                }`}
+              >
+                <Eye className="w-3.5 h-3.5 shrink-0" />
+                <span>ผู้ชม</span>
+              </button>
+              <button
+                type="button"
+                aria-pressed={!isViewerMode}
+                onClick={() => onRequestWorkspaceModeChange("edit")}
+                title="โหมดแก้ไข: เปิดเครื่องมือแก้ไขแผนที่ 3D เส้นทาง และจุดโหนด"
+                className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+                  !isViewerMode
+                    ? "bg-slate-900 text-white shadow-xs"
+                    : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
+                }`}
+              >
+                <Pencil className="w-3.5 h-3.5 shrink-0" />
+                <span>แก้ไข</span>
+                {isViewerMode && hasPausedUnsavedEdits && (
+                  <span
+                    title="มีงานค้างที่ยังไม่ได้บันทึกในฉบับร่าง"
+                    className="w-2 h-2 rounded-full bg-amber-400 shrink-0"
+                  />
+                )}
+              </button>
+            </div>
 
             <button
               type="button"
@@ -387,7 +470,7 @@ export default function MapEditorToolbar({
               <Copy className="w-3.5 h-3.5" />
             </button>
 
-            {activeVersion && !isReadOnly && (
+            {!isViewerMode && activeVersion && !isReadOnly && (
               <button
                 type="button"
                 onClick={onOpenEditVersionModal}
@@ -419,7 +502,7 @@ export default function MapEditorToolbar({
               )}
             </button>
 
-            {activeVersion && !activeVersion.is_live && (
+            {!isViewerMode && activeVersion && !activeVersion.is_live && (
               <button
                 type="button"
                 onClick={() => onPublishVersion(activeVersion)}
@@ -432,18 +515,18 @@ export default function MapEditorToolbar({
               </button>
             )}
 
-            {!isReadOnly && (
+            {!isViewerMode && !isReadOnly && (
               <>
                 <button
                   type="button"
                   onClick={onSaveAllPending}
-                  disabled={isSavingTop || !hasAnyPendingSave}
+                  disabled={isSavingTop || !canSave}
                   title={saveButtonTooltip}
-                  aria-label="บันทึกการแก้ไขที่ค้างไว้"
+                  aria-label={editingRoads ? "บันทึกถนน" : "บันทึกการแก้ไขที่ค้างไว้"}
                   className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all ${
                     isSavingTop
                       ? "bg-sky-600 border-sky-600 text-white shadow-xs cursor-wait"
-                      : hasAnyPendingSave
+                      : canSave
                         ? "bg-emerald-600 hover:bg-emerald-700 border-emerald-700 text-white shadow-sm ring-2 ring-emerald-500/25 cursor-pointer"
                         : "bg-slate-50 border-slate-200 text-slate-400 cursor-default"
                   }`}
@@ -453,23 +536,28 @@ export default function MapEditorToolbar({
                       <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
                       <span className="hidden sm:inline">บันทึก...</span>
                     </>
-                  ) : hasAnyPendingSave ? (
+                  ) : canSave ? (
                     <>
                       <span className="w-2 h-2 rounded-full bg-amber-300 shrink-0" />
                       <Save className="w-3.5 h-3.5 shrink-0" />
-                      <span>บันทึก</span>
+                      <span>{editingRoads ? "บันทึกถนน" : "บันทึก"}</span>
                     </>
+                  ) : editingRoads && roadStudio.points.length ? (
+                    <span>รอจบเส้นถนน</span>
                   ) : (
                     <>
                       <Check className="w-3.5 h-3.5 shrink-0 text-emerald-600" />
                       <span className="hidden lg:inline text-slate-500">
-                        บันทึกแล้ว
+                        {editingRoads ? "บันทึกถนนแล้ว" : draftPathPointsCount && mode !== "draw_path" ? "พักเส้นนำทางไว้" : "บันทึกแล้ว"}
                       </span>
                     </>
                   )}
                 </button>
 
-                {hasUnsaved3D && !isSavingTop && (
+                {editingRoads && otherEditsPending && (
+                  <span className="text-xs font-semibold text-amber-700">งาน 3D ค้างบันทึก</span>
+                )}
+                {hasUnsaved3D && !editingRoads && !isSavingTop && (
                   <button
                     type="button"
                     onClick={onRevert3D}
@@ -484,171 +572,186 @@ export default function MapEditorToolbar({
             )}
           </div>
 
-          {/* Route-Only Isolation Mode Toggle (orthogonal click-through X-Ray toggle) */}
-          <button
-            type="button"
-            onClick={onToggleRouteOnlyMode}
-            aria-pressed={routeOnlyMode}
-            title="กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา (คีย์ลัด R)"
-            className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${
-              routeOnlyMode
-                ? "bg-cyan-600 hover:bg-cyan-700 border-cyan-700 text-white shadow-sm ring-2 ring-cyan-500/30"
-                : "border-slate-200 bg-white hover:bg-cyan-50 hover:border-cyan-300 text-slate-700 hover:text-cyan-800"
-            }`}
-          >
-            <Waypoints className="w-3.5 h-3.5 shrink-0" />
-            <span>เฉพาะเส้นทาง</span>
-            <kbd
-              className={`hidden xl:inline-flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
-                routeOnlyMode
-                  ? "bg-white/20 text-white"
-                  : "bg-slate-100 text-slate-500 border border-slate-200/80"
-              }`}
-            >
-              R
-            </kbd>
-          </button>
+          {!isViewerMode && (
+            <>
+              <div className="h-5 w-px bg-slate-200 shrink-0" />
 
-          <div className="h-5 w-px bg-slate-200 shrink-0" />
-
-          {/* Center: 3 Unified Main Modes with Always-Visible Labels */}
-          <div
-            role="tablist"
-            aria-label="โหมดการทำงานหลัก"
-            className="flex items-center gap-1 p-0.5 rounded-xl bg-slate-100/90 border border-slate-200/80 shrink-0"
-          >
-            {/* Mode 1: เลือก */}
-            <button
-              type="button"
-              role="tab"
-              aria-selected={primaryMode === "select"}
-              onClick={() => handleSelectPrimaryMode("select")}
-              title="โหมดเลือก: คลิกเลือก/แก้ไขอำนวยความสะดวกได้ทั้งอาคาร 3D จุด และเส้นทาง (V)"
-              className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
-                primaryMode === "select"
-                  ? "bg-slate-800 text-white shadow-xs"
-                  : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
-              }`}
-            >
-              <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
-              <span>เลือก</span>
-            </button>
-
-            {!isReadOnly && (
-              <>
-                {/* Mode 2: ทำเส้นทาง (Blue / Orange routing accent) */}
+              {/* Center: Unified Main Modes (Edit Mode only) */}
+              <div
+                role="tablist"
+                aria-label="โหมดการทำงานหลัก"
+                className="flex items-center gap-1 p-0.5 rounded-xl bg-slate-100/90 border border-slate-200/80 shrink-0"
+              >
+                {/* Mode 1: เลือก */}
                 <button
                   type="button"
                   role="tab"
-                  aria-selected={primaryMode === "routing"}
-                  onClick={() => handleSelectPrimaryMode("routing")}
-                  title="โหมดทำเส้นทาง: วาดเส้นต่อเนื่อง, เชื่อม 2 จุด, วางจุด และลบจุด/เส้น"
+                  aria-selected={primaryMode === "select"}
+                  onClick={() => handleSelectPrimaryMode("select")}
+                  title="โหมดเลือก: คลิกเลือก/แก้ไขอำนวยความสะดวกได้ทั้งอาคาร 3D จุด และเส้นทาง (V)"
                   className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
-                    primaryMode === "routing"
-                      ? mode === "delete"
-                        ? "bg-[#BE123C] text-white shadow-xs"
-                        : "bg-blue-600 text-white shadow-xs"
-                      : "text-slate-600 hover:text-blue-700 hover:bg-white/80"
+                    primaryMode === "select"
+                      ? "bg-slate-800 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-white/80"
                   }`}
                 >
-                  <Route className="w-3.5 h-3.5 shrink-0" />
-                  <span>ทำเส้นทาง</span>
+                  <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>เลือก</span>
                 </button>
 
-                {/* Mode 3: วางตึก 3D (DB-linked 3D Building with Green center dot) */}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={primaryMode === "place_building"}
-                  onClick={() => handleSelectPrimaryMode("place_building")}
-                  title="วางตึก 3D ที่ผูกฐานข้อมูลตึก (มีจุดกึ่งกลางสีเขียว)"
-                  className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
-                    primaryMode === "place_building"
-                      ? "bg-emerald-600 text-white shadow-xs"
-                      : "text-slate-600 hover:text-emerald-700 hover:bg-white/80"
+                {!isReadOnly && (
+                  <>
+                    {/* Mode 2: ทำเส้นทาง (Blue / Rose routing accent) */}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={primaryMode === "routing"}
+                      onClick={() => handleSelectPrimaryMode("routing")}
+                      title="วาดเส้นต่อเนื่อง เชื่อม 2 จุด วางจุด ลบจุด/เส้น และเส้นถนน"
+                      className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+                        primaryMode === "routing"
+                          ? mode === "delete" ||
+                            (editingRoads && roadStudio.tool === "remove")
+                            ? "bg-[#BE123C] text-white shadow-xs"
+                            : "bg-blue-600 text-white shadow-xs"
+                          : "text-slate-600 hover:text-blue-700 hover:bg-white/80"
+                      }`}
+                    >
+                      <Route className="w-3.5 h-3.5 shrink-0" />
+                      <span>ทำเส้นทาง</span>
+                    </button>
+
+                    {/* Mode 3: วางตึก 3D (DB-linked 3D Building with Green center dot) */}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={primaryMode === "place_building"}
+                      onClick={() => handleSelectPrimaryMode("place_building")}
+                      title="วางตึก 3D ที่ผูกฐานข้อมูลตึก (มีจุดกึ่งกลางสีเขียว)"
+                      className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+                        primaryMode === "place_building"
+                          ? "bg-emerald-600 text-white shadow-xs"
+                          : "text-slate-600 hover:text-emerald-700 hover:bg-white/80"
+                      }`}
+                    >
+                      <Plus className="w-3.5 h-3.5 shrink-0" />
+                      <span>วางตึก 3D</span>
+                    </button>
+
+                    {/* Mode 4: โมเดล 3D (Freeform 3D blocks & walkways — Teal accent, NO Green dot) */}
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={primaryMode === "model_3d"}
+                      onClick={() => handleSelectPrimaryMode("model_3d")}
+                      title="โหมดโมเดล 3D: วางบล็อก 3D อิสระ (ไม่มีจุดสีเขียว), ปรับแต่งโมเดล และวาดหลังคาทางเดิน 3D"
+                      className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
+                        primaryMode === "model_3d"
+                          ? "bg-[#0F766E] text-white shadow-xs"
+                          : "text-slate-600 hover:text-[#0F766E] hover:bg-white/80"
+                      }`}
+                    >
+                      <Box className="w-3.5 h-3.5 shrink-0" />
+                      <span>
+                        โมเดล 3D{hasUnsaved3D ? " *" : ""}
+                      </span>
+                    </button>
+                  </>
+                )}
+              </div>
+
+              {/* Single Route-Only Isolation Mode Toggle (Edit Mode only, KeyR) */}
+              <button
+                type="button"
+                onClick={onToggleRouteOnlyMode}
+                aria-pressed={routeOnlyMode}
+                title="กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา (คีย์ลัด R)"
+                className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${
+                  routeOnlyMode
+                    ? "bg-cyan-600 hover:bg-cyan-700 border-cyan-700 text-white shadow-sm ring-2 ring-cyan-500/30"
+                    : "border-slate-200 bg-white hover:bg-cyan-50 hover:border-cyan-300 text-slate-700 hover:text-cyan-800"
+                }`}
+              >
+                <Waypoints className="w-3.5 h-3.5 shrink-0" />
+                <span>เฉพาะเส้นทาง</span>
+                <kbd
+                  className={`hidden xl:inline-flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
+                    routeOnlyMode
+                      ? "bg-white/20 text-white"
+                      : "bg-slate-100 text-slate-500 border border-slate-200/80"
                   }`}
                 >
-                  <Plus className="w-3.5 h-3.5 shrink-0" />
-                  <span>วางตึก 3D</span>
-                </button>
+                  R
+                </kbd>
+              </button>
 
-                {/* Mode 4: โมเดล 3D (Freeform 3D blocks & walkways — Teal accent, NO Green dot) */}
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={primaryMode === "model_3d"}
-                  onClick={() => handleSelectPrimaryMode("model_3d")}
-                  title="โหมดโมเดล 3D: วางบล็อก 3D อิสระ (ไม่มีจุดสีเขียว), ปรับแต่งโมเดล และวาดหลังคาทางเดิน 3D"
-                  className={`h-8 px-2.5 rounded-lg text-xs font-bold inline-flex items-center gap-1.5 transition-all cursor-pointer shrink-0 ${
-                    primaryMode === "model_3d"
-                      ? "bg-[#0F766E] text-white shadow-xs"
-                      : "text-slate-600 hover:text-[#0F766E] hover:bg-white/80"
+              {/* Hide All Nodes (Keep Routes Visible) Toggle (Edit Mode only, KeyH) */}
+              <button
+                type="button"
+                onClick={onToggleHideAllNodes}
+                aria-pressed={hideAllNodes}
+                title={
+                  hideAllNodes
+                    ? "แสดงจุดทั้งหมดกลับมา (คีย์ลัด H)"
+                    : "ปิดจุดทั้งหมดแต่คงเส้นทางเดินไว้ (คีย์ลัด H)"
+                }
+                className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${
+                  hideAllNodes
+                    ? "bg-slate-800 hover:bg-slate-900 border-slate-900 text-white shadow-sm ring-2 ring-slate-500/25"
+                    : "border-slate-200 bg-white hover:bg-slate-100 hover:border-slate-300 text-slate-700"
+                }`}
+              >
+                {hideAllNodes ? (
+                  <CircleDot className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <EyeOff className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>{hideAllNodes ? "แสดงจุด" : "ปิดจุด"}</span>
+                <kbd
+                  className={`hidden xl:inline-flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
+                    hideAllNodes
+                      ? "bg-white/20 text-white"
+                      : "bg-slate-100 text-slate-500 border border-slate-200/80"
                   }`}
                 >
-                  <Box className="w-3.5 h-3.5 shrink-0" />
-                  <span>
-                    โมเดล 3D{hasUnsaved3D ? " *" : ""}
-                  </span>
-                </button>
-              </>
-            )}
-          </div>
-
-          {/* Route-Only Isolation Mode Toggle (orthogonal click-through X-Ray toggle) */}
-          <button
-            type="button"
-            onClick={onToggleRouteOnlyMode}
-            aria-pressed={routeOnlyMode}
-            title="กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา (คีย์ลัด R)"
-            className={`h-9 px-2.5 rounded-xl border text-xs font-bold inline-flex items-center gap-1.5 shrink-0 transition-all cursor-pointer ${
-              routeOnlyMode
-                ? "bg-cyan-600 hover:bg-cyan-700 border-cyan-700 text-white shadow-sm ring-2 ring-cyan-500/30"
-                : "border-slate-200 bg-white hover:bg-cyan-50 hover:border-cyan-300 text-slate-700 hover:text-cyan-800"
-            }`}
-          >
-            <Waypoints className="w-3.5 h-3.5 shrink-0" />
-            <span>เฉพาะเส้นทาง</span>
-            <kbd
-              className={`hidden xl:inline-flex items-center justify-center px-1 py-0.5 rounded text-[10px] font-mono font-bold leading-none ${
-                routeOnlyMode
-                  ? "bg-white/20 text-white"
-                  : "bg-slate-100 text-slate-500 border border-slate-200/80"
-              }`}
-            >
-              R
-            </kbd>
-          </button>
+                  H
+                </kbd>
+              </button>
+            </>
+          )}
 
           <div className="h-5 w-px bg-slate-200 shrink-0" />
 
           {/* Right: Secondary Layer Toggle (Survey Tracks) + Utilities */}
           <div className="flex items-center gap-1 shrink-0 ml-auto">
-            <button
-              type="button"
-              onClick={onToggleSurveys}
-              title={`เลเยอร์รอยเดิน Survey Tracks (${surveyCount} เส้น)`}
-              aria-label="แสดงหรือซ่อนเลเยอร์รอยเดิน Survey Tracks"
-              aria-pressed={showSurveys}
-              className={`h-9 px-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
-                showSurveys
-                  ? "bg-indigo-600 border-indigo-600 text-white shadow-xs"
-                  : "border-slate-200 bg-white hover:bg-slate-100 text-slate-600"
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5 shrink-0" />
-              <span className="hidden 2xl:inline">รอยเดิน</span>
-              {surveyCount > 0 && (
-                <span
-                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-nums ${
-                    showSurveys
-                      ? "bg-white/20 text-white"
-                      : "bg-slate-100 text-slate-600"
-                  }`}
-                >
-                  {surveyCount}
-                </span>
-              )}
-            </button>
+            {!isViewerMode && (
+              <button
+                type="button"
+                onClick={onToggleSurveys}
+                title={`เลเยอร์รอยเดิน Survey Tracks (${surveyCount} เส้น)`}
+                aria-label="แสดงหรือซ่อนเลเยอร์รอยเดิน Survey Tracks"
+                aria-pressed={showSurveys}
+                className={`h-9 px-2 rounded-xl border text-xs font-semibold inline-flex items-center gap-1 shrink-0 transition-colors cursor-pointer ${
+                  showSurveys
+                    ? "bg-indigo-600 border-indigo-600 text-white shadow-xs"
+                    : "border-slate-200 bg-white hover:bg-slate-100 text-slate-600"
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden 2xl:inline">รอยเดิน</span>
+                {surveyCount > 0 && (
+                  <span
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold leading-none tabular-nums ${
+                      showSurveys
+                        ? "bg-white/20 text-white"
+                        : "bg-slate-100 text-slate-600"
+                    }`}
+                  >
+                    {surveyCount}
+                  </span>
+                )}
+              </button>
+            )}
 
             {activeVersion && (
               <a
@@ -663,7 +766,7 @@ export default function MapEditorToolbar({
               </a>
             )}
 
-            {!isReadOnly && (
+            {!isViewerMode && !isReadOnly && (
               <>
                 <button
                   type="button"
@@ -707,20 +810,22 @@ export default function MapEditorToolbar({
               <Keyboard className="w-3.5 h-3.5" />
             </button>
 
-            <button
-              type="button"
-              onClick={onToggleModeInfo}
-              title="วิธีใช้งาน"
-              aria-label="วิธีใช้งาน"
-              aria-expanded={modeInfoOpen}
-              className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
-                modeInfoOpen
-                  ? "bg-[#0F766E] border-[#0F766E] text-white"
-                  : "border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
-              }`}
-            >
-              <Info className="w-3.5 h-3.5" />
-            </button>
+            {!isViewerMode && (
+              <button
+                type="button"
+                onClick={onToggleModeInfo}
+                title="วิธีใช้งาน"
+                aria-label="วิธีใช้งาน"
+                aria-expanded={modeInfoOpen}
+                className={`w-9 h-9 rounded-xl border flex items-center justify-center shrink-0 transition-colors cursor-pointer ${
+                  modeInfoOpen
+                    ? "bg-[#0F766E] border-[#0F766E] text-white"
+                    : "border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600"
+                }`}
+              >
+                <Info className="w-3.5 h-3.5" />
+              </button>
+            )}
 
             <button
               type="button"
@@ -754,133 +859,294 @@ export default function MapEditorToolbar({
         )}
       </div>
 
-      {/* ==================== ACTIVE ROUTE-ONLY INDICATOR PILL ==================== */}
-      {routeOnlyMode && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="pointer-events-auto self-start max-w-full bg-cyan-50/95 backdrop-blur-md border border-cyan-300 shadow-sm rounded-xl px-3 py-1.5 inline-flex flex-wrap items-center gap-2 text-xs text-cyan-950"
-        >
-          <span className="inline-flex items-center gap-1.5 font-bold text-cyan-800">
-            <Waypoints className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
-            <Lock className="w-3 h-3 text-cyan-600 shrink-0" />
-            <span>โหมดเฉพาะเส้นทาง: ล็อกบล็อก 3D</span>
-          </span>
-          <span className="hidden md:inline text-[11px] font-medium text-cyan-800/85">
-            กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา
-          </span>
-          <button
-            type="button"
-            onClick={onToggleRouteOnlyMode}
-            title="ปิดโหมดเฉพาะเส้นทาง (คีย์ลัด R)"
-            className="h-6 px-2 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
-          >
-            <X className="w-3 h-3 shrink-0" />
-            <span>ปิดโหมด (R)</span>
-          </button>
+      {/* ==================== ACTIVE STATUS PILLS (EDIT MODE ONLY) ==================== */}
+      {!isViewerMode && (routeOnlyMode || hideAllNodes) && (
+        <div className="flex flex-wrap items-center gap-1.5 pointer-events-none">
+          {routeOnlyMode && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto self-start max-w-full bg-cyan-50/95 backdrop-blur-md border border-cyan-300 shadow-sm rounded-xl px-3 py-1.5 inline-flex flex-wrap items-center gap-2 text-xs text-cyan-950"
+            >
+              <span className="inline-flex items-center gap-1.5 font-bold text-cyan-800">
+                <Waypoints className="w-3.5 h-3.5 text-cyan-600 shrink-0" />
+                <Lock className="w-3 h-3 text-cyan-600 shrink-0" />
+                <span>โหมดเฉพาะเส้นทาง: ล็อกบล็อก 3D</span>
+              </span>
+              <span className="hidden md:inline text-[11px] font-medium text-cyan-800/85">
+                กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา
+              </span>
+              <button
+                type="button"
+                onClick={onToggleRouteOnlyMode}
+                title="ปิดโหมดเฉพาะเส้นทาง (คีย์ลัด R)"
+                className="h-6 px-2 rounded-lg border border-cyan-300 bg-white hover:bg-cyan-100 text-cyan-800 text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+              >
+                <X className="w-3 h-3 shrink-0" />
+                <span>ปิดโหมด (R)</span>
+              </button>
+            </div>
+          )}
+
+          {hideAllNodes && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="pointer-events-auto self-start max-w-full bg-slate-900/90 backdrop-blur-md border border-slate-700 shadow-sm rounded-xl px-3 py-1.5 inline-flex flex-wrap items-center gap-2 text-xs text-white"
+            >
+              <span className="inline-flex items-center gap-1.5 font-bold text-slate-100">
+                <EyeOff className="w-3.5 h-3.5 text-amber-300 shrink-0" />
+                <span>ปิดจุดทั้งหมดอยู่ (คงเส้นทางไว้)</span>
+              </span>
+              <button
+                type="button"
+                onClick={onToggleHideAllNodes}
+                title="แสดงจุดทั้งหมดกลับมา (คีย์ลัด H)"
+                className="h-6 px-2 rounded-lg border border-white/20 bg-white/10 hover:bg-white/20 text-white text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer transition-colors shrink-0"
+              >
+                <CircleDot className="w-3 h-3 shrink-0" />
+                <span>แสดงจุด (H)</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
 
       {/* ==================== CONTEXTUAL SUB-BAR: MODE 2 (ทำเส้นทาง) ==================== */}
-      {!isReadOnly && primaryMode === "routing" && (
+      {!isViewerMode && !isReadOnly && primaryMode === "routing" && (
         <div
           className={`pointer-events-auto self-start max-w-full backdrop-blur-md border shadow-md rounded-xl px-3 py-2 flex flex-col gap-2 transition-colors ${
-            mode === "delete"
+            mode === "delete" || (editingRoads && roadStudio.tool === "remove")
               ? "bg-rose-50/95 border-rose-300"
               : placingArrivalBuilding
                 ? "bg-orange-50/95 border-orange-300"
-                : mode === "place_node"
+                : mode === "place_node" ||
+                    (editingRoads && roadStudio.tool === "add_bend")
                   ? "bg-sky-50/95 border-sky-300"
                   : "bg-white/95 border-blue-200"
           }`}
         >
-          {/* Row 1: 4 Sub-tools + Step-by-Step Guidance + Exit */}
+          {/* Routing and visual road tabs */}
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-100/90 border border-slate-200/80">
+            <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100/90 border border-slate-200/80">
               <button
                 type="button"
+                aria-pressed={editingWalkingPath}
                 onClick={() => {
-                  onCancelPlacingArrival();
-                  onModeChange("draw_path");
+                  if (!editingWalkingPath) {
+                    onCancelPlacingArrival();
+                    onModeChange(lastWalkingMode.current);
+                  }
                 }}
                 className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  mode === "draw_path" && !placingArrivalBuilding
+                  editingWalkingPath
                     ? "bg-blue-600 text-white shadow-xs"
                     : "text-slate-600 hover:text-slate-900 hover:bg-white"
                 }`}
               >
-                <PenTool className="w-3.5 h-3.5 shrink-0" />
-                <span>วาดเส้นต่อเนื่อง</span>
+                <Route className="w-3.5 h-3.5 shrink-0" />
+                <span>เส้นทางเดิน</span>
               </button>
-
               <button
                 type="button"
+                disabled={!canOpenRoads}
+                aria-pressed={editingRoads}
                 onClick={() => {
-                  onCancelPlacingArrival();
-                  onModeChange("connect_edge");
+                  if (!editingRoads) onModeChange("edit_roads");
                 }}
-                className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  mode === "connect_edge" && !placingArrivalBuilding
+                title={
+                  canOpenRoads
+                    ? "แก้เส้นถนนสีขาวขอบเทาโดยไม่เปลี่ยนเส้นนำทาง"
+                    : "ใช้ได้เมื่อโหลดฉบับร่างสำเร็จเท่านั้น"
+                }
+                className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                  editingRoads
                     ? "bg-blue-600 text-white shadow-xs"
                     : "text-slate-600 hover:text-slate-900 hover:bg-white"
                 }`}
               >
-                <GitBranch className="w-3.5 h-3.5 shrink-0" />
-                <span>เชื่อม 2 จุด</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  onCancelPlacingArrival();
-                  onModeChange("place_node");
-                }}
-                title="คลิกจุดเดิมเพื่อแก้ไข, คลิกเส้นทางสีฟ้าเพื่อแทรกจุดและแบ่งเส้น, คลิกพื้นที่ว่างเพื่อวางจุดใหม่"
-                className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  mode === "place_node" && !placingArrivalBuilding
-                    ? "bg-sky-600 text-white shadow-xs"
-                    : "text-slate-600 hover:text-sky-700 hover:bg-white"
-                }`}
-              >
-                <MapPinPlus className="w-3.5 h-3.5 shrink-0" />
-                <span>วางจุด</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  onCancelPlacingArrival();
-                  onModeChange("delete");
-                }}
-                className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
-                  mode === "delete"
-                    ? "bg-[#BE123C] text-white shadow-xs"
-                    : "text-slate-600 hover:text-[#BE123C] hover:bg-rose-50"
-                }`}
-              >
-                <Trash2 className="w-3.5 h-3.5 shrink-0" />
-                <span>ลบจุด/เส้น</span>
+                <Road className="w-3.5 h-3.5 shrink-0" />
+                <span>เส้นถนน</span>
               </button>
             </div>
 
+            {editingRoads && draftPathPointsCount > 0 && (
+              <span className="text-[11px] font-medium text-slate-500">
+                พักเส้นทางเดินไว้ {draftPathPointsCount} จุด
+              </span>
+            )}
+
             <button
               type="button"
-              onClick={onToggleRouteOnlyMode}
-              aria-pressed={routeOnlyMode}
-              title="กดได้เฉพาะจุดและเส้นทาง — ทะลุบล็อก 3D และหลังคา (คีย์ลัด R)"
-              className={`h-7 px-2.5 rounded-lg border text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer shrink-0 ${
-                routeOnlyMode
-                  ? "bg-cyan-600 hover:bg-cyan-700 border-cyan-700 text-white shadow-xs"
-                  : "border-cyan-200 bg-cyan-50/70 hover:bg-cyan-100 text-cyan-800"
-              }`}
+              onClick={() => handleSelectPrimaryMode("select")}
+              title="กลับไปโหมดเลือก (Esc)"
+              className="ml-auto h-7 px-2 rounded-lg border border-slate-200 bg-white/80 hover:bg-slate-100 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
             >
-              <Waypoints className="w-3.5 h-3.5 shrink-0" />
-              <span>เฉพาะเส้นทาง</span>
+              <X className="w-3 h-3" />
+              <span>ออก (Esc)</span>
             </button>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {editingRoads ? (
+              <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100/90 border border-slate-200/80">
+                <button
+                  type="button"
+                  aria-pressed={roadStudio.tool === "draw"}
+                  onClick={() => {
+                    if (roadStudio.tool !== "draw") roadStudio.open("draw", null);
+                  }}
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    roadStudio.tool === "draw"
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-white"
+                  }`}
+                >
+                  <PenTool className="w-3.5 h-3.5 shrink-0" />
+                  <span>วาดเส้นต่อเนื่อง</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={roadStudio.tool === "select"}
+                  onClick={() => {
+                    if (roadStudio.tool !== "select") roadStudio.open("select");
+                  }}
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    roadStudio.tool === "select"
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-white"
+                  }`}
+                >
+                  <MousePointer2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>เลือก/ดัดแนว</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={roadStudio.tool === "add_bend"}
+                  onClick={() => {
+                    if (roadStudio.tool !== "add_bend") roadStudio.open("add_bend");
+                  }}
+                  title="คลิกลงบนเส้นถนนใดก็ได้เพื่อแทรกจุดหักเลี้ยวทันที (ไม่มีข้อมูลโหนด) แล้วลากดัดแนวได้ทันที"
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    roadStudio.tool === "add_bend"
+                      ? "bg-sky-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-sky-700 hover:bg-white"
+                  }`}
+                >
+                  <MapPinPlus className="w-3.5 h-3.5 shrink-0" />
+                  <span>เพิ่มจุดหักเลี้ยว</span>
+                </button>
+
+                <button
+                  type="button"
+                  aria-pressed={roadStudio.tool === "remove"}
+                  onClick={() => {
+                    if (roadStudio.tool !== "remove") roadStudio.open("remove");
+                  }}
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    roadStudio.tool === "remove"
+                      ? "bg-[#BE123C] text-white shadow-xs"
+                      : "text-slate-600 hover:text-[#BE123C] hover:bg-rose-50"
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>ลบ/ซ่อนถนน</span>
+                </button>
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-1 p-0.5 rounded-lg bg-slate-100/90 border border-slate-200/80">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCancelPlacingArrival();
+                    onModeChange("draw_path");
+                  }}
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    mode === "draw_path" && !placingArrivalBuilding
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-white"
+                  }`}
+                >
+                  <PenTool className="w-3.5 h-3.5 shrink-0" />
+                  <span>วาดเส้นต่อเนื่อง</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCancelPlacingArrival();
+                    onModeChange("connect_edge");
+                  }}
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    mode === "connect_edge" && !placingArrivalBuilding
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-slate-900 hover:bg-white"
+                  }`}
+                >
+                  <GitBranch className="w-3.5 h-3.5 shrink-0" />
+                  <span>เชื่อม 2 จุด</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCancelPlacingArrival();
+                    onModeChange("place_node");
+                  }}
+                  title="คลิกจุดเดิมเพื่อแก้ไข, คลิกเส้นทางสีฟ้าเพื่อแทรกจุดและแบ่งเส้น, คลิกพื้นที่ว่างเพื่อวางจุดใหม่"
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    mode === "place_node" && !placingArrivalBuilding
+                      ? "bg-sky-600 text-white shadow-xs"
+                      : "text-slate-600 hover:text-sky-700 hover:bg-white"
+                  }`}
+                >
+                  <MapPinPlus className="w-3.5 h-3.5 shrink-0" />
+                  <span>วางจุด</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCancelPlacingArrival();
+                    onModeChange("delete");
+                  }}
+                  className={`h-7 px-2.5 rounded-md text-xs font-bold inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+                    mode === "delete"
+                      ? "bg-[#BE123C] text-white shadow-xs"
+                      : "text-slate-600 hover:text-[#BE123C] hover:bg-rose-50"
+                  }`}
+                >
+                  <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                  <span>ลบจุด/เส้น</span>
+                </button>
+              </div>
+            )}
 
             {/* Clear Step-by-Step Guidance */}
             <div className="flex items-center gap-2 text-xs min-w-0">
-              {placingArrivalBuilding ? (
+              {editingRoads ? (
+                roadStudio.tool === "draw" ? (
+                  <span className="font-medium text-slate-600">
+                    คลิกแผนที่วางจุดหักเลี้ยว ({roadStudio.points.length} จุด) • 2 จุดขึ้นไปบันทึกเป็นเส้นถนน • ดับเบิลคลิกหรือกด Enter เพื่อบันทึก
+                  </span>
+                ) : roadStudio.tool === "select" ? (
+                  <span className="font-semibold text-blue-700">
+                    {roadStudio.selected
+                      ? "ลากจุดหักเลี้ยวเพื่อดัดแนว • คลิกจุดกลางเพื่อแทรกจุด • กด Delete เพื่อลบจุดที่เลือก"
+                      : "คลิกเลือกเส้นถนนบนแผนที่เพื่อดัดแนว ปรับประเภทถนน หรือความกว้าง"}
+                  </span>
+                ) : roadStudio.tool === "add_bend" ? (
+                  <span className="font-medium text-sky-950/90">
+                    คลิกลงบนเส้นถนนใดก็ได้เพื่อแทรกจุดหักเลี้ยวทันที (ไม่มีข้อมูลโหนด) • ลากจุดที่เพิ่มเพื่อดัดแนวได้ทันที
+                  </span>
+                ) : roadStudio.tool === "remove" ? (
+                  <span className="font-semibold text-rose-800">
+                    โหมดลบ: คลิกเส้นถนนเพื่อลบ/ซ่อน หรือคลิกจุดหักเลี้ยวสีแดงของเส้นที่เลือกเพื่อลบจุด (กด Esc เพื่อออก)
+                  </span>
+                ) : null
+              ) : placingArrivalBuilding ? (
                 <span className="font-semibold text-orange-800 inline-flex items-center gap-1.5">
                   <MapPin className="w-3.5 h-3.5 text-orange-600 shrink-0" />
                   <span>
@@ -907,18 +1173,9 @@ export default function MapEditorToolbar({
                 </span>
               ) : null}
             </div>
-
-            <button
-              type="button"
-              onClick={() => handleSelectPrimaryMode("select")}
-              title="กลับไปโหมดเลือก (Esc)"
-              className="ml-auto h-7 px-2 rounded-lg border border-slate-200 bg-white/80 hover:bg-slate-100 text-slate-600 text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
-            >
-              <X className="w-3 h-3" />
-              <span>ออก (Esc)</span>
-            </button>
           </div>
 
+          {editingRoads && <RoadControls studio={roadStudio} />}
           {/* Row 2A: Draw Path Options & Actions */}
           {mode === "draw_path" && !placingArrivalBuilding && (
             <div className="flex flex-wrap items-center gap-2 pt-1.5 border-t border-slate-100">
@@ -1062,7 +1319,7 @@ export default function MapEditorToolbar({
       )}
 
       {/* ==================== CONTEXTUAL SUB-BAR: MODE 3 (วางตึก 3D — DB Building) ==================== */}
-      {!isReadOnly && primaryMode === "place_building" && (
+      {!isViewerMode && !isReadOnly && primaryMode === "place_building" && (
         <div className="pointer-events-auto self-start max-w-full bg-emerald-50/95 backdrop-blur-md border border-emerald-300 shadow-md rounded-xl px-3 py-2 flex flex-wrap items-center gap-2.5">
           <span className="text-xs font-bold text-emerald-800 inline-flex items-center gap-1.5">
             <Plus className="w-3.5 h-3.5 shrink-0" />
@@ -1084,7 +1341,7 @@ export default function MapEditorToolbar({
       )}
 
       {/* ==================== CONTEXTUAL SUB-BAR: MODE 4 (โมเดล 3D — Freeform Teal Accent) ==================== */}
-      {!isReadOnly && primaryMode === "model_3d" && (
+      {!isViewerMode && !isReadOnly && primaryMode === "model_3d" && (
         <div className="pointer-events-auto self-start max-w-full bg-white/95 backdrop-blur-md border border-teal-200 shadow-md rounded-xl px-3 py-1.5 flex flex-wrap items-center gap-2">
           <span className="text-xs font-bold text-[#0F766E] inline-flex items-center gap-1.5">
             <Box className="w-3.5 h-3.5 shrink-0" />
@@ -1191,7 +1448,8 @@ export default function MapEditorToolbar({
       )}
 
       {/* Contextual Group Action Pill when in Select mode */}
-      {!isReadOnly &&
+      {!isViewerMode &&
+        !isReadOnly &&
         primaryMode === "select" &&
         (multiSelectedCount >= 2 || selectedGroupId) && (
           <div className="pointer-events-auto self-start max-w-full bg-white/95 backdrop-blur-md border border-teal-200 shadow-md rounded-xl px-3 py-1.5 flex flex-wrap items-center gap-2">

@@ -17,6 +17,7 @@ import {
   LogOut,
   Megaphone,
   Menu,
+  MessageSquareText,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
@@ -70,7 +71,7 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
   },
   {
     href: "/admin/map",
-    label: "แก้ไขแผนที่ 3D",
+    label: "แผนที่ 3D",
     shortLabel: "แผนที่ 3D",
     icon: Box,
   },
@@ -91,6 +92,12 @@ const ADMIN_NAV_ITEMS: AdminNavItem[] = [
     label: "ตั้งค่าระบบ",
     shortLabel: "ตั้งค่าระบบ",
     icon: Settings,
+  },
+  {
+    href: "/admin/feedback",
+    label: "ข้อเสนอแนะ",
+    shortLabel: "ข้อเสนอแนะ",
+    icon: MessageSquareText,
   },
 ];
 

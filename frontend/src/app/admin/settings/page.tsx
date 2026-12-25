@@ -1,18 +1,14 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import {
   AlertTriangle,
   Check,
-  ChevronLeft,
-  ChevronRight,
   Clock,
   Copy,
   Download,
-  ImagePlus,
   Images,
-  Info,
   Loader2,
   MapPin,
   Megaphone,
@@ -22,9 +18,7 @@ import {
   QrCode,
   RefreshCw,
   ScanLine,
-  Star,
   Trash2,
-  X,
 } from "lucide-react";
 import {
   renderQrSignagePosterDataUrl,
@@ -42,39 +36,18 @@ import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
 import { useUnsavedGuard } from "@/components/providers/UnsavedChangesProvider";
 import SearchableNodeSelect from "@/components/admin/SearchableNodeSelect";
+import AnnouncementEditorModal, {
+  ANNOUNCEMENT_LEVEL_META,
+  MAX_ANNOUNCEMENT_IMAGES,
+  type AnnouncementFormState,
+} from "@/components/admin/AnnouncementEditorModal";
+import {
+  detectMatchingDurationPreset,
+  parseLocalDateTimeInput,
+  toDateTimeLocalValue,
+} from "@/utils/announcementSchedule";
 
 type SettingsTab = "announcements" | "qrcode";
-
-const MAX_ANNOUNCEMENT_IMAGES = 5;
-
-const DURATION_PRESETS: { label: string; hours: number }[] = [
-  { label: "24 ชม.", hours: 24 },
-  { label: "3 วัน", hours: 72 },
-  { label: "7 วัน", hours: 168 },
-  { label: "30 วัน", hours: 720 },
-];
-
-interface AnnouncementForm {
-  id: number | null;
-  title: string;
-  message: string;
-  level: string;
-  is_active: boolean;
-  images: string[];
-  target_building_id: string;
-  schedule_mode: "permanent" | "timed";
-  starts_at: string;
-  expires_at: string;
-}
-
-function toDateTimeLocalValue(value: string | Date): string {
-  const date = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(date.getTime())) return "";
-  const localDate = new Date(
-    date.getTime() - date.getTimezoneOffset() * 60_000
-  );
-  return localDate.toISOString().slice(0, 16);
-}
 
 function formatThaiShortDateTime(iso: string): string {
   const dt = new Date(iso);
@@ -88,58 +61,6 @@ function formatThaiShortDateTime(iso: string): string {
   });
 }
 
-interface SeverityMeta {
-  value: "info" | "warning" | "urgent";
-  label: string;
-  publicLabel: string;
-  hint: string;
-  dotCls: string;
-  barCls: string;
-  textCls: string;
-  tintBgCls: string;
-  borderCls: string;
-}
-
-const SEVERITY_OPTIONS: SeverityMeta[] = [
-  {
-    value: "info",
-    label: "ข้อมูลทั่วไป",
-    publicLabel: "ข้อมูลทั่วไป",
-    hint: "ประชาสัมพันธ์ทั่วไป",
-    dotCls: "bg-[#0284C7]",
-    barCls: "bg-[#0284C7]",
-    textCls: "text-[#0369A1]",
-    tintBgCls: "bg-[#F0F9FF]",
-    borderCls: "border-[#BAE6FD]",
-  },
-  {
-    value: "warning",
-    label: "แจ้งเตือน / ปรับปรุง",
-    publicLabel: "แจ้งเตือน",
-    hint: "แจ้งย้ายจุดหรือปรับปรุง",
-    dotCls: "bg-[#D97706]",
-    barCls: "bg-[#D97706]",
-    textCls: "text-[#B45309]",
-    tintBgCls: "bg-[#FFFBEB]",
-    borderCls: "border-[#FDE68A]",
-  },
-  {
-    value: "urgent",
-    label: "ประกาศด่วน",
-    publicLabel: "ประกาศด่วน",
-    hint: "แจ้งเหตุหรือเปลี่ยนเส้นทางด่วน",
-    dotCls: "bg-[#DC2626]",
-    barCls: "bg-[#DC2626]",
-    textCls: "text-[#B91C1C]",
-    tintBgCls: "bg-[#FEF2F2]",
-    borderCls: "border-[#FECACA]",
-  },
-];
-
-const LEVEL_META: Record<string, SeverityMeta> = Object.fromEntries(
-  SEVERITY_OPTIONS.map((opt) => [opt.value, opt])
-);
-
 export default function AdminSettingsPage() {
   const router = useRouter();
   const confirm = useConfirm();
@@ -148,11 +69,10 @@ export default function AdminSettingsPage() {
   const [nodes, setNodes] = useState<MapNode[]>([]);
   const [isLoading, setIsLoading] = useState(true);
 
-  const [annModal, setAnnModal] = useState<AnnouncementForm | null>(null);
+  const [annModal, setAnnModal] = useState<AnnouncementFormState | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [isUploadingAnnImages, setIsUploadingAnnImages] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState("");
-  const annFileInputRef = useRef<HTMLInputElement | null>(null);
 
   // QR Code Generator state
   const [qrNodeId, setQrNodeId] = useState<string>("");
@@ -428,20 +348,6 @@ export default function AdminSettingsPage() {
     });
   };
 
-  const handleApplyDurationPreset = (hours: number) => {
-    setAnnModal((prev) => {
-      if (!prev) return prev;
-      const baseMs = prev.starts_at ? Date.parse(prev.starts_at) : Date.now();
-      const safeBaseMs = Number.isNaN(baseMs) ? Date.now() : baseMs;
-      const target = new Date(safeBaseMs + hours * 3600_000);
-      return {
-        ...prev,
-        schedule_mode: "timed",
-        expires_at: toDateTimeLocalValue(target),
-      };
-    });
-  };
-
   const handleSaveAnnouncement = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!annModal) return;
@@ -457,17 +363,25 @@ export default function AdminSettingsPage() {
     }
 
     const isTimed = annModal.schedule_mode === "timed";
-    if (isTimed && !annModal.expires_at) {
+    const parsedStart = isTimed
+      ? parseLocalDateTimeInput(annModal.starts_at)
+      : null;
+    const parsedExpiry = isTimed
+      ? parseLocalDateTimeInput(annModal.expires_at)
+      : null;
+
+    if (isTimed && !parsedExpiry) {
       showToast("error", "กรุณาระบุวันเวลาหมดอายุอัตโนมัติ");
       return;
     }
-    if (isTimed && annModal.starts_at && annModal.expires_at) {
-      const startMs = Date.parse(annModal.starts_at);
-      const expMs = Date.parse(annModal.expires_at);
-      if (!Number.isNaN(startMs) && !Number.isNaN(expMs) && expMs <= startMs) {
-        showToast("error", "เวลาหมดอายุต้องอยู่หลังเวลาเริ่มแสดง");
-        return;
-      }
+    if (
+      isTimed &&
+      parsedStart &&
+      parsedExpiry &&
+      parsedExpiry.getTime() <= parsedStart.getTime()
+    ) {
+      showToast("error", "เวลาหมดอายุต้องอยู่หลังเวลาเริ่มแสดง");
+      return;
     }
 
     setIsSaving(true);
@@ -479,14 +393,8 @@ export default function AdminSettingsPage() {
         is_active: annModal.is_active,
         images: annModal.images.slice(0, MAX_ANNOUNCEMENT_IMAGES),
         target_building_id: annModal.target_building_id.trim(),
-        starts_at:
-          isTimed && annModal.starts_at
-            ? new Date(annModal.starts_at).toISOString()
-            : null,
-        expires_at:
-          isTimed && annModal.expires_at
-            ? new Date(annModal.expires_at).toISOString()
-            : null,
+        starts_at: isTimed && parsedStart ? parsedStart.toISOString() : null,
+        expires_at: isTimed && parsedExpiry ? parsedExpiry.toISOString() : null,
       };
       if (annModal.id) {
         const res = await api.put<Announcement>(
@@ -628,6 +536,7 @@ export default function AdminSettingsPage() {
                   schedule_mode: "permanent",
                   starts_at: "",
                   expires_at: "",
+                  active_preset: "24h",
                 })
               }
               className="h-9 px-3.5 rounded-lg bg-[#0F766E] hover:bg-[#115E59] text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
@@ -675,7 +584,9 @@ export default function AdminSettingsPage() {
             ) : (
               <div className="divide-y divide-slate-100">
                 {announcements.map((ann) => {
-                  const meta = LEVEL_META[ann.level] || LEVEL_META.info;
+                  const meta =
+                    ANNOUNCEMENT_LEVEL_META[ann.level] ||
+                    ANNOUNCEMENT_LEVEL_META.info;
                   const annImages = getAnnouncementImages(ann);
                   const linkedBuildingName = ann.target_building_id
                     ? buildingNameById.get(String(ann.target_building_id))
@@ -840,6 +751,13 @@ export default function AdminSettingsPage() {
                               expires_at: ann.expires_at
                                 ? toDateTimeLocalValue(ann.expires_at)
                                 : "",
+                              active_preset:
+                                ann.expires_at || ann.starts_at
+                                  ? detectMatchingDurationPreset(
+                                      ann.starts_at ?? null,
+                                      ann.expires_at ?? null
+                                    )
+                                  : "24h",
                             })
                           }
                           title="แก้ไขประกาศ"
@@ -1050,478 +968,25 @@ export default function AdminSettingsPage() {
 
       {/* Announcement Modal */}
       {annModal && (
-        <div className="fixed inset-0 z-[1100] bg-slate-900/40 backdrop-blur-[2px] flex items-center justify-center p-4">
-          <div className="bg-white rounded-xl border border-slate-200/80 shadow-xl max-w-lg w-full max-h-[90vh] flex flex-col overflow-hidden">
-            <div className="px-5 py-3.5 border-b border-slate-100 flex items-center justify-between shrink-0">
-              <h2 className="text-sm font-semibold text-slate-900">
-                {annModal.id ? "แก้ไขประกาศ" : "สร้างประกาศใหม่"}
-              </h2>
-              <button
-                type="button"
-                onClick={() => setAnnModal(null)}
-                aria-label="ปิดหน้าต่าง"
-                className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center transition-colors cursor-pointer"
-              >
-                <X size={16} />
-              </button>
-            </div>
-
-            <form
-              onSubmit={handleSaveAnnouncement}
-              className="p-5 space-y-3.5 overflow-y-auto flex-1 min-h-0"
-            >
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-700">
-                  หัวข้อประกาศ (ไม่บังคับหากแนบรูป)
-                </label>
-                <input
-                  type="text"
-                  value={annModal.title}
-                  onChange={(e) =>
-                    setAnnModal({ ...annModal, title: e.target.value })
-                  }
-                  placeholder="เช่น แจ้งย้ายแผนก, กำหนดการอบรม..."
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400 transition-colors"
-                />
-              </div>
-
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-700">
-                  ข้อความประกาศ (ไม่บังคับ)
-                </label>
-                <textarea
-                  rows={3}
-                  value={annModal.message}
-                  onChange={(e) =>
-                    setAnnModal({ ...annModal, message: e.target.value })
-                  }
-                  placeholder="เว้นว่างได้หากต้องการแสดงเฉพาะโปสเตอร์รูปภาพ"
-                  className="w-full p-2.5 rounded-lg border border-slate-200 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-slate-400 transition-colors"
-                />
-              </div>
-
-              {/* Optional Multi-Image Attachment (0-5 images) */}
-              <div className="space-y-2">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-xs font-medium text-slate-700">
-                    รูปภาพประกอบ (ไม่บังคับ · สูงสุด {MAX_ANNOUNCEMENT_IMAGES} รูป)
-                  </label>
-                  <span className="text-[11px] text-slate-400 tabular-nums">
-                    {annModal.images.length}/{MAX_ANNOUNCEMENT_IMAGES}
-                  </span>
-                </div>
-
-                <input
-                  ref={annFileInputRef}
-                  type="file"
-                  accept="image/jpeg,image/png,image/webp"
-                  multiple
-                  onChange={handleAnnouncementFilesSelected}
-                  className="hidden"
-                />
-
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={
-                      isUploadingAnnImages ||
-                      annModal.images.length >= MAX_ANNOUNCEMENT_IMAGES
-                    }
-                    onClick={() => annFileInputRef.current?.click()}
-                    className="h-8 px-3 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-xs font-medium text-slate-700 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                  >
-                    {isUploadingAnnImages ? (
-                      <Loader2 size={13} className="animate-spin text-teal-700" />
-                    ) : (
-                      <ImagePlus size={13} className="text-slate-500" />
-                    )}
-                    <span>
-                      {isUploadingAnnImages
-                        ? `กำลังอัปโหลด (${uploadProgressText})...`
-                        : "เลือกรูปภาพ"}
-                    </span>
-                  </button>
-                  <span className="text-[11px] text-slate-400">
-                    JPG / PNG / WebP · ย่อขนาดอัตโนมัติ (สูงสุด 1400px)
-                  </span>
-                </div>
-
-                {annModal.images.length > 0 && (
-                  <div className="grid grid-cols-3 sm:grid-cols-5 gap-2 pt-1">
-                    {annModal.images.map((url, idx) => (
-                      <div
-                        key={`${url}-${idx}`}
-                        className="group relative rounded-lg border border-slate-200 bg-slate-50 overflow-hidden"
-                      >
-                        <div className="aspect-square w-full overflow-hidden bg-slate-100">
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img
-                            src={url}
-                            alt={`รูปประกาศ ${idx + 1}`}
-                            className="w-full h-full object-cover"
-                          />
-                        </div>
-
-                        {idx === 0 && (
-                          <span className="absolute top-1 left-1 px-1.5 py-0.5 rounded bg-slate-900/80 text-white text-[10px] font-medium leading-none">
-                            ภาพปก
-                          </span>
-                        )}
-
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAnnouncementImage(idx)}
-                          aria-label={`ลบรูปที่ ${idx + 1}`}
-                          title="ลบรูปนี้"
-                          className="absolute top-1 right-1 w-5 h-5 rounded-md bg-slate-900/75 hover:bg-rose-600 text-white flex items-center justify-center transition-colors cursor-pointer"
-                        >
-                          <X size={11} />
-                        </button>
-
-                        <div className="flex items-center justify-between border-t border-slate-200/80 bg-white px-1 py-0.5">
-                          <button
-                            type="button"
-                            disabled={idx === 0}
-                            onClick={() => handleMoveAnnouncementImage(idx, -1)}
-                            title="เลื่อนไปซ้าย"
-                            aria-label="เลื่อนรูปไปซ้าย"
-                            className="w-5 h-5 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-600 flex items-center justify-center cursor-pointer disabled:cursor-default"
-                          >
-                            <ChevronLeft size={12} />
-                          </button>
-
-                          {idx > 0 ? (
-                            <button
-                              type="button"
-                              onClick={() => handleSetCoverImage(idx)}
-                              title="ตั้งเป็นภาพปก"
-                              aria-label="ตั้งเป็นภาพปก"
-                              className="w-5 h-5 rounded hover:bg-slate-100 text-slate-500 hover:text-amber-600 flex items-center justify-center cursor-pointer"
-                            >
-                              <Star size={11} />
-                            </button>
-                          ) : (
-                            <span className="text-[10px] text-slate-400 font-medium tabular-nums">
-                              #1
-                            </span>
-                          )}
-
-                          <button
-                            type="button"
-                            disabled={idx === annModal.images.length - 1}
-                            onClick={() => handleMoveAnnouncementImage(idx, 1)}
-                            title="เลื่อนไปขวา"
-                            aria-label="เลื่อนรูปไปขวา"
-                            className="w-5 h-5 rounded hover:bg-slate-100 disabled:opacity-30 text-slate-600 flex items-center justify-center cursor-pointer disabled:cursor-default"
-                          >
-                            <ChevronRight size={12} />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Optional Target Building Link */}
-              <div className="space-y-1">
-                <label className="block text-xs font-medium text-slate-700">
-                  ผูกกับอาคารปลายทาง (ไม่บังคับ)
-                </label>
-                <select
-                  value={annModal.target_building_id}
-                  onChange={(e) =>
-                    setAnnModal({
-                      ...annModal,
-                      target_building_id: e.target.value,
-                    })
-                  }
-                  className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                >
-                  <option value="">-- ไม่ผูกอาคาร --</option>
-                  {buildingNodes.map((b) => (
-                    <option key={`ann-bldg-${b.id}`} value={String(b.id)}>
-                      {b.name}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-[11px] text-slate-400">
-                  ผู้ป่วยสามารถกดปุ่มจากประกาศเพื่อพาไปยังตำแหน่งอาคารบนแผนที่ 3D ได้ทันที
-                </p>
-              </div>
-
-              {/* Visual Severity Picker & Live Public Preview */}
-              {(() => {
-                const selectedSeverity =
-                  LEVEL_META[annModal.level] || LEVEL_META.info;
-                const previewTitle =
-                  annModal.title.trim() || "หัวข้อประกาศโรงพยาบาล";
-                const previewMessage = annModal.message.trim();
-
-                return (
-                  <div className="space-y-2.5">
-                    <label className="block text-xs font-medium text-slate-700">
-                      ระดับความสำคัญ
-                    </label>
-
-                    <div
-                      role="radiogroup"
-                      aria-label="ระดับความสำคัญ"
-                      className="grid grid-cols-1 sm:grid-cols-3 gap-2"
-                    >
-                      {SEVERITY_OPTIONS.map((opt) => {
-                        const isSelected = annModal.level === opt.value;
-                        return (
-                          <button
-                            key={opt.value}
-                            type="button"
-                            role="radio"
-                            aria-checked={isSelected}
-                            onClick={() =>
-                              setAnnModal({ ...annModal, level: opt.value })
-                            }
-                            className={`p-2.5 rounded-lg border text-left transition-colors cursor-pointer ${
-                              isSelected
-                                ? `${opt.tintBgCls} ${opt.borderCls}`
-                                : "bg-white border-slate-200/80 hover:border-slate-300 hover:bg-slate-50/70"
-                            }`}
-                          >
-                            <div className="flex items-center gap-1.5">
-                              <span
-                                className={`w-2 h-2 rounded-full shrink-0 ${opt.dotCls}`}
-                              />
-                              <span
-                                className={`text-xs font-semibold leading-tight ${
-                                  isSelected ? opt.textCls : "text-slate-800"
-                                }`}
-                              >
-                                {opt.label}
-                              </span>
-                            </div>
-                            <p className="text-[11px] text-slate-500 mt-1 leading-snug">
-                              {opt.hint}
-                            </p>
-                          </button>
-                        );
-                      })}
-                    </div>
-
-                    {/* Compact Live Preview matching Public Announcement Card */}
-                    <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 space-y-2">
-                      <div className="flex items-center justify-between text-[11px]">
-                        <span className="font-medium text-slate-600">
-                          ตัวอย่างการแสดงผลหน้าผู้ใช้
-                        </span>
-                        <span className="text-slate-400">
-                          อัปเดตตามระดับและข้อความที่พิมพ์
-                        </span>
-                      </div>
-
-                      <div className="rounded-xl bg-white border border-slate-200/80 shadow-[0_2px_10px_rgba(15,23,42,0.06)] overflow-hidden">
-                        <div
-                          className={`h-[3px] w-full ${selectedSeverity.barCls}`}
-                        />
-                        <div className="px-3 pt-2 pb-1 flex items-center justify-between gap-2">
-                          <span
-                            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md border text-[11px] font-medium leading-tight ${selectedSeverity.tintBgCls} ${selectedSeverity.borderCls} ${selectedSeverity.textCls}`}
-                          >
-                            <span
-                              className={`w-1.5 h-1.5 rounded-full shrink-0 ${selectedSeverity.dotCls}`}
-                            />
-                            <span>{selectedSeverity.publicLabel}</span>
-                          </span>
-                          <X size={13} className="text-slate-300 shrink-0" />
-                        </div>
-                        <div className="px-3 pb-2.5 space-y-0.5">
-                          <p
-                            className={`text-[13px] font-semibold leading-snug truncate ${
-                              annModal.title.trim()
-                                ? "text-slate-900"
-                                : "text-slate-400"
-                            }`}
-                          >
-                            {previewTitle}
-                          </p>
-                          {previewMessage ? (
-                            <p className="text-xs text-slate-600 leading-relaxed line-clamp-2 whitespace-pre-line">
-                              {previewMessage}
-                            </p>
-                          ) : (
-                            <p className="text-xs text-slate-400 leading-relaxed truncate">
-                              ข้อความรายละเอียดประกาศจะแสดงในส่วนนี้
-                            </p>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })()}
-
-              {/* Permanent vs. Auto-Expiring Schedule Selector */}
-              <div className="space-y-2.5 pt-1 border-t border-slate-100">
-                <label className="block text-xs font-medium text-slate-700">
-                  ระยะเวลาการแสดงผล
-                </label>
-
-                <div
-                  role="radiogroup"
-                  aria-label="ระยะเวลาการแสดงผล"
-                  className="grid grid-cols-1 sm:grid-cols-2 gap-1 p-0.5 rounded-lg border border-slate-200 bg-slate-100/80"
-                >
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={annModal.schedule_mode === "permanent"}
-                    onClick={() =>
-                      setAnnModal({
-                        ...annModal,
-                        schedule_mode: "permanent",
-                        starts_at: "",
-                        expires_at: "",
-                      })
-                    }
-                    className={`h-8 px-2.5 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                      annModal.schedule_mode === "permanent"
-                        ? "bg-white text-slate-900 shadow-2xs"
-                        : "text-slate-500 hover:text-slate-800"
-                    }`}
-                  >
-                    <Pin size={14} className="shrink-0" />
-                    <span>แสดงตลอด (จนกว่าจะลบเอง)</span>
-                  </button>
-
-                  <button
-                    type="button"
-                    role="radio"
-                    aria-checked={annModal.schedule_mode === "timed"}
-                    onClick={() =>
-                      setAnnModal((prev) => {
-                        if (!prev) return prev;
-                        const defaultExp =
-                          prev.expires_at ||
-                          toDateTimeLocalValue(
-                            new Date(Date.now() + 24 * 3600_000)
-                          );
-                        return {
-                          ...prev,
-                          schedule_mode: "timed",
-                          expires_at: defaultExp,
-                        };
-                      })
-                    }
-                    className={`h-8 px-2.5 rounded-md text-xs font-medium inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer ${
-                      annModal.schedule_mode === "timed"
-                        ? "bg-white text-slate-900 shadow-2xs"
-                        : "text-slate-500 hover:text-slate-800"
-                    }`}
-                  >
-                    <Clock size={14} className="shrink-0" />
-                    <span>ตั้งเวลาหมดอายุอัตโนมัติ</span>
-                  </button>
-                </div>
-
-                {annModal.schedule_mode === "timed" && (
-                  <div className="space-y-2.5 rounded-lg border border-slate-200/80 bg-slate-50/60 p-3">
-                    {/* Quick Duration Preset Chips */}
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-slate-500 mr-0.5">
-                        ตั้งด่วน:
-                      </span>
-                      {DURATION_PRESETS.map((preset) => (
-                        <button
-                          key={preset.label}
-                          type="button"
-                          onClick={() => handleApplyDurationPreset(preset.hours)}
-                          className="h-7 px-2.5 rounded-md border border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 text-[11px] font-medium text-slate-700 transition-colors cursor-pointer"
-                        >
-                          {preset.label}
-                        </button>
-                      ))}
-                    </div>
-
-                    {/* Start & Expiry Datetime Inputs */}
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <div className="space-y-1">
-                        <label className="block text-[11px] font-medium text-slate-600">
-                          เริ่มแสดง (ไม่บังคับ · เว้นว่างเพื่อแสดงทันที)
-                        </label>
-                        <input
-                          type="datetime-local"
-                          step={60}
-                          value={annModal.starts_at}
-                          onChange={(e) =>
-                            setAnnModal({
-                              ...annModal,
-                              starts_at: e.target.value,
-                            })
-                          }
-                          className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                        />
-                      </div>
-
-                      <div className="space-y-1">
-                        <label className="block text-[11px] font-medium text-slate-600">
-                          หมดอายุและลบอัตโนมัติ *
-                        </label>
-                        <input
-                          type="datetime-local"
-                          step={60}
-                          required
-                          value={annModal.expires_at}
-                          onChange={(e) =>
-                            setAnnModal({
-                              ...annModal,
-                              expires_at: e.target.value,
-                            })
-                          }
-                          className="w-full h-9 px-2.5 rounded-lg border border-slate-200 bg-white text-xs text-slate-900 focus:outline-none focus:border-slate-400 transition-colors"
-                        />
-                      </div>
-                    </div>
-
-                    <p className="flex items-start gap-1.5 text-[11px] text-slate-500 leading-snug">
-                      <Info size={12} className="text-slate-400 shrink-0 mt-0.5" />
-                      <span>
-                        เมื่อถึงเวลาหมดอายุ ประกาศและรูปภาพที่แนบจะถูกลบออกจากระบบอัตโนมัติ
-                      </span>
-                    </p>
-                  </div>
-                )}
-              </div>
-
-              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 cursor-pointer pt-0.5">
-                <input
-                  type="checkbox"
-                  checked={annModal.is_active}
-                  onChange={(e) =>
-                    setAnnModal({ ...annModal, is_active: e.target.checked })
-                  }
-                  className="w-3.5 h-3.5 accent-[#0F766E]"
-                />
-                <span>เปิดแสดงประกาศทันที</span>
-              </label>
-
-              <div className="flex justify-end gap-2 pt-3 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setAnnModal(null)}
-                  className="h-8 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 transition-colors cursor-pointer"
-                >
-                  ยกเลิก
-                </button>
-                <button
-                  type="submit"
-                  disabled={isSaving || isUploadingAnnImages}
-                  className="h-8 px-4 rounded-lg bg-[#0F766E] hover:bg-[#115E59] disabled:opacity-60 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer"
-                >
-                  {isSaving && <Loader2 size={13} className="animate-spin" />}
-                  <span>บันทึกประกาศ</span>
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <AnnouncementEditorModal
+          form={annModal}
+          buildingNodes={buildingNodes}
+          isSaving={isSaving}
+          isUploadingImages={isUploadingAnnImages}
+          uploadProgressText={uploadProgressText}
+          onChange={(updater) =>
+            setAnnModal((prev) => {
+              if (!prev) return prev;
+              return typeof updater === "function" ? updater(prev) : updater;
+            })
+          }
+          onClose={() => setAnnModal(null)}
+          onSubmit={handleSaveAnnouncement}
+          onFilesSelected={handleAnnouncementFilesSelected}
+          onSetCoverImage={handleSetCoverImage}
+          onMoveImage={handleMoveAnnouncementImage}
+          onRemoveImage={handleRemoveAnnouncementImage}
+        />
       )}
     </div>
   );

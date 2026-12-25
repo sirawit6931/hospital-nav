@@ -30,6 +30,7 @@ export interface StudioLayerItem {
 }
 
 interface StudioLayersTabProps {
+  roadLayers?: React.ReactNode;
   layers: StudioLayerItem[];
   selectedId: string | null;
   selectedGroupId?: string | null;
@@ -51,6 +52,7 @@ interface StudioLayersTabProps {
 }
 
 const StudioLayersTab = React.memo(function StudioLayersTab({
+  roadLayers,
   layers,
   selectedId,
   selectedGroupId = null,
@@ -181,6 +183,7 @@ const StudioLayersTab = React.memo(function StudioLayersTab({
         </div>
       )}
 
+      {roadLayers}
       <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500 px-0.5">
         <span>ทั้งหมด {filtered.length} รายการ</span>
         <span>ล็อกไว้ {lockedIds.size}</span>
