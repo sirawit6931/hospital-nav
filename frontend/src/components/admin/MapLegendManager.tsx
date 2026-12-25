@@ -249,6 +249,7 @@ export default function MapLegendManager({
 
   const handleResetDefaults = async () => {
     const ok = await confirm({
+      variant: "warning",
       title: "คืนค่ารายการสีเริ่มต้น",
       description:
         "ระบบจะโหลดรายการสีอาคารเริ่มต้น 6 รายการลงในแบบร่าง เพื่อให้คุณตรวจสอบในตัวอย่างสดก่อนกดบันทึกการเปลี่ยนแปลง",

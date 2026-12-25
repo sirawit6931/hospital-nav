@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { api, extractApiError } from "@/lib/api";
 import { useAdminToast } from "@/components/providers/AdminToastProvider";
+import { CONFIRM_DIALOG_CLASSES } from "@/utils/confirmDialogConfig";
 
 type SystemTab = "backup" | "security";
 
@@ -183,6 +184,18 @@ export default function AdminSystemPage() {
     null
   );
   const [isRestoring, setIsRestoring] = useState(false);
+
+  useEffect(() => {
+    if (!restoreModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !isRestoring) {
+        e.preventDefault();
+        setRestoreModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [restoreModalOpen, isRestoring]);
 
   // Account Security / Change Password state
   const [currentPassword, setCurrentPassword] = useState("");
@@ -854,45 +867,51 @@ export default function AdminSystemPage() {
           role="alertdialog"
           aria-modal="true"
           aria-labelledby="restore-confirm-title"
-          className="fixed inset-0 z-[1300] bg-slate-900/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+          aria-describedby="restore-confirm-desc"
+          className={`fixed inset-0 z-[1300] ${CONFIRM_DIALOG_CLASSES.backdrop} flex items-center justify-center p-4`}
           onClick={() => {
             if (!isRestoring) setRestoreModalOpen(false);
           }}
         >
           <div
-            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md overflow-hidden"
+            className={`relative ${CONFIRM_DIALOG_CLASSES.panel} max-h-[90vh] overflow-y-auto`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
-              <div className="flex items-start gap-3 min-w-0">
-                <div className="w-9 h-9 rounded-xl bg-rose-50 border border-rose-100 text-rose-600 flex items-center justify-center shrink-0">
-                  <AlertTriangle size={18} />
-                </div>
-                <div className="min-w-0">
-                  <h2
-                    id="restore-confirm-title"
-                    className="text-sm font-semibold text-slate-900"
-                  >
-                    ยืนยันการกู้คืนข้อมูลจากไฟล์สำรอง
-                  </h2>
-                  <p className="text-xs text-slate-500 mt-0.5 truncate">
-                    ไฟล์: {backupPreview.fileName}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                disabled={isRestoring}
-                onClick={() => setRestoreModalOpen(false)}
-                aria-label="ปิดหน้าต่าง"
-                className="w-7 h-7 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center shrink-0 cursor-pointer disabled:opacity-40"
+            <button
+              type="button"
+              disabled={isRestoring}
+              onClick={() => {
+                if (!isRestoring) setRestoreModalOpen(false);
+              }}
+              aria-label="ปิดหน้าต่าง"
+              className="absolute top-4 right-4 w-8 h-8 rounded-lg hover:bg-slate-100 text-slate-400 hover:text-slate-700 flex items-center justify-center shrink-0 cursor-pointer transition-colors disabled:opacity-40 disabled:pointer-events-none"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className={`${CONFIRM_DIALOG_CLASSES.headerRow} pr-8`}>
+              <div
+                className={`${CONFIRM_DIALOG_CLASSES.iconBox} bg-rose-50 border-rose-200 text-rose-600`}
               >
-                <X size={16} />
-              </button>
+                <AlertTriangle className="w-5 h-5" strokeWidth={2} />
+              </div>
+              <h3
+                id="restore-confirm-title"
+                className={CONFIRM_DIALOG_CLASSES.title}
+              >
+                ยืนยันการกู้คืนข้อมูลจากไฟล์สำรอง
+              </h3>
             </div>
 
-            <form onSubmit={handleConfirmRestore} className="p-5 space-y-4">
-              <div className="rounded-lg bg-rose-50/80 border border-rose-200/80 p-3 text-xs text-rose-800 space-y-1.5 leading-relaxed">
+            <p className="mt-2.5 text-[14px] text-[#475569] break-all">
+              ไฟล์: <span className="font-medium text-[#15221E]">{backupPreview.fileName}</span>
+            </p>
+
+            <form onSubmit={handleConfirmRestore} className="mt-4 space-y-4">
+              <div
+                id="restore-confirm-desc"
+                className="rounded-xl bg-rose-50/80 border border-rose-200 p-3.5 text-[14px] text-rose-800 space-y-1.5 leading-relaxed"
+              >
                 <p className="font-semibold text-rose-900">
                   คำเตือน: ข้อมูลแผนที่และเนื้อหาปัจจุบันจะถูกแทนที่ทั้งหมด
                 </p>
@@ -907,20 +926,20 @@ export default function AdminSystemPage() {
               {restoreSubmitError && (
                 <div
                   role="alert"
-                  className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 flex items-start gap-2 text-xs text-rose-700"
+                  className="rounded-xl bg-rose-50 border border-rose-200 px-3.5 py-2.5 flex items-start gap-2 text-[14px] text-rose-700"
                 >
-                  <AlertTriangle size={14} className="shrink-0 mt-0.5" />
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
                   <span>{restoreSubmitError}</span>
                 </div>
               )}
 
-              <div className="space-y-1.5">
+              <div className="space-y-2">
                 <label
                   htmlFor="restore-confirm-input"
-                  className="block text-xs font-medium text-slate-700"
+                  className="block text-[15px] font-medium text-[#15221E]"
                 >
                   พิมพ์คำว่า{" "}
-                  <code className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-rose-700 font-semibold">
+                  <code className="px-1.5 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-mono text-rose-700 font-semibold">
                     RESTORE
                   </code>{" "}
                   เพื่อยืนยันการแทนที่ข้อมูล
@@ -934,16 +953,18 @@ export default function AdminSystemPage() {
                   autoFocus
                   disabled={isRestoring}
                   placeholder="พิมพ์ RESTORE"
-                  className="w-full h-9 px-3 rounded-lg border border-slate-200 bg-white text-xs font-mono text-slate-900 focus:outline-none focus:border-rose-400 transition-colors"
+                  className="w-full min-h-[42px] px-3.5 rounded-xl border border-slate-300 bg-white text-[15px] font-mono text-[#15221E] focus:outline-none focus:border-rose-500 transition-colors disabled:opacity-50"
                 />
               </div>
 
-              <div className="flex items-center justify-end gap-2 pt-1">
+              <div className={CONFIRM_DIALOG_CLASSES.footer}>
                 <button
                   type="button"
                   disabled={isRestoring}
-                  onClick={() => setRestoreModalOpen(false)}
-                  className="h-9 px-3.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-medium text-slate-600 transition-colors cursor-pointer disabled:opacity-50"
+                  onClick={() => {
+                    if (!isRestoring) setRestoreModalOpen(false);
+                  }}
+                  className={CONFIRM_DIALOG_CLASSES.cancelButton}
                 >
                   ยกเลิก
                 </button>
@@ -952,12 +973,12 @@ export default function AdminSystemPage() {
                   disabled={
                     isRestoring || restoreConfirmText.trim() !== "RESTORE"
                   }
-                  className="h-9 px-4 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 disabled:cursor-not-allowed text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  className={`${CONFIRM_DIALOG_CLASSES.confirmButtonBase} bg-rose-600 hover:bg-rose-700 disabled:cursor-not-allowed`}
                 >
                   {isRestoring ? (
-                    <Loader2 size={14} className="animate-spin" />
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                   ) : (
-                    <RotateCcw size={14} />
+                    <RotateCcw className="w-4 h-4 shrink-0" />
                   )}
                   <span>
                     {isRestoring ? "กำลังกู้คืนข้อมูล..." : "ยืนยันกู้คืนข้อมูล"}

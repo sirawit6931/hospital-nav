@@ -12,16 +12,25 @@ import {
 import {
   AlertTriangle,
   CheckCircle2,
+  HelpCircle,
   Loader2,
+  LogOut,
   Trash2,
 } from "lucide-react";
+import {
+  CONFIRM_DIALOG_CLASSES,
+  getConfirmVariantConfig,
+  type ConfirmIconKey,
+  type ConfirmVariant,
+} from "@/utils/confirmDialogConfig";
 
-export type ConfirmVariant = "danger" | "warning" | "primary";
+export type { ConfirmIconKey, ConfirmVariant };
 
 export interface ConfirmOptions {
   title: string;
   description: ReactNode;
   variant?: ConfirmVariant;
+  icon?: ConfirmIconKey;
   confirmLabel?: string;
   cancelLabel?: string;
   /**
@@ -37,33 +46,12 @@ interface ConfirmContextValue {
 
 const ConfirmContext = createContext<ConfirmContextValue | null>(null);
 
-const VARIANT_STYLES: Record<
-  ConfirmVariant,
-  {
-    iconWrap: string;
-    confirmBtn: string;
-    Icon: typeof Trash2;
-    defaultConfirmLabel: string;
-  }
-> = {
-  danger: {
-    iconWrap: "bg-red-50 border border-red-100 text-red-600",
-    confirmBtn: "bg-red-600 hover:bg-red-700 text-white shadow-sm",
-    Icon: Trash2,
-    defaultConfirmLabel: "ยืนยันการลบ",
-  },
-  warning: {
-    iconWrap: "bg-amber-50 border border-amber-100 text-amber-600",
-    confirmBtn: "bg-amber-600 hover:bg-amber-700 text-white shadow-sm",
-    Icon: AlertTriangle,
-    defaultConfirmLabel: "ยืนยันดำเนินการ",
-  },
-  primary: {
-    iconWrap: "bg-teal-50 border border-teal-100 text-teal-600",
-    confirmBtn: "bg-[#0F766E] hover:bg-[#115E59] text-white shadow-sm",
-    Icon: CheckCircle2,
-    defaultConfirmLabel: "ยืนยัน",
-  },
+const CONFIRM_ICON_MAP: Record<ConfirmIconKey, typeof Trash2> = {
+  trash: Trash2,
+  alert: AlertTriangle,
+  logout: LogOut,
+  check: CheckCircle2,
+  help: HelpCircle,
 };
 
 export function ConfirmDialogProvider({
@@ -169,9 +157,8 @@ export function ConfirmDialogProvider({
     closeWithResult(true);
   };
 
-  const variant: ConfirmVariant = options?.variant ?? "danger";
-  const style = VARIANT_STYLES[variant];
-  const Icon = style.Icon;
+  const style = getConfirmVariantConfig(options?.variant, options?.icon);
+  const Icon = CONFIRM_ICON_MAP[style.iconKey];
 
   return (
     <ConfirmContext.Provider value={{ confirm }}>
@@ -183,43 +170,45 @@ export function ConfirmDialogProvider({
           aria-modal="true"
           aria-labelledby="confirm-dialog-title"
           aria-describedby="confirm-dialog-desc"
-          className="fixed inset-0 z-[1400] bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4 animate-in fade-in duration-150"
+          className={`fixed inset-0 z-[1400] ${CONFIRM_DIALOG_CLASSES.backdrop} flex items-center justify-center p-4 animate-in fade-in duration-150`}
           onClick={() => {
             if (!isLoading) closeWithResult(false);
           }}
         >
           <div
             ref={dialogRef}
-            className="bg-white border border-slate-200/90 shadow-2xl rounded-2xl p-6 max-w-[420px] w-full animate-in fade-in zoom-in-95 duration-150"
+            className={`${CONFIRM_DIALOG_CLASSES.panel} max-h-[90vh] overflow-y-auto animate-in fade-in zoom-in-95 duration-150`}
             onClick={(e) => e.stopPropagation()}
           >
-            <div
-              className={`w-10 h-10 rounded-xl flex items-center justify-center mb-4 ${style.iconWrap}`}
-            >
-              <Icon size={18} strokeWidth={2} />
-            </div>
+            <div className={CONFIRM_DIALOG_CLASSES.headerRow}>
+              <div
+                className={`${CONFIRM_DIALOG_CLASSES.iconBox} ${style.iconWrapClass}`}
+              >
+                <Icon className="w-5 h-5" strokeWidth={2} />
+              </div>
 
-            <h3
-              id="confirm-dialog-title"
-              className="text-base font-semibold text-slate-900 leading-none"
-            >
-              {options.title}
-            </h3>
+              <h3
+                id="confirm-dialog-title"
+                className={CONFIRM_DIALOG_CLASSES.title}
+              >
+                {options.title}
+              </h3>
+            </div>
 
             <div
               id="confirm-dialog-desc"
-              className="text-sm text-slate-500 mt-2 leading-relaxed whitespace-pre-line"
+              className={CONFIRM_DIALOG_CLASSES.description}
             >
               {options.description}
             </div>
 
-            <div className="mt-6 flex items-center justify-end gap-3">
+            <div className={CONFIRM_DIALOG_CLASSES.footer}>
               <button
                 ref={cancelBtnRef}
                 type="button"
                 disabled={isLoading}
                 onClick={() => closeWithResult(false)}
-                className="h-9 px-4 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 disabled:opacity-50 text-slate-700 text-sm font-medium transition shadow-none cursor-pointer"
+                className={CONFIRM_DIALOG_CLASSES.cancelButton}
               >
                 {options.cancelLabel || "ยกเลิก"}
               </button>
@@ -227,9 +216,9 @@ export function ConfirmDialogProvider({
                 type="button"
                 disabled={isLoading}
                 onClick={handleConfirmClick}
-                className={`h-9 px-4 rounded-lg text-sm font-medium shadow-sm transition flex items-center justify-center gap-1.5 disabled:opacity-60 cursor-pointer ${style.confirmBtn}`}
+                className={`${CONFIRM_DIALOG_CLASSES.confirmButtonBase} ${style.confirmButtonClass}`}
               >
-                {isLoading && <Loader2 className="w-4 h-4 animate-spin" />}
+                {isLoading && <Loader2 className="w-4 h-4 animate-spin shrink-0" />}
                 <span>{options.confirmLabel || style.defaultConfirmLabel}</span>
               </button>
             </div>

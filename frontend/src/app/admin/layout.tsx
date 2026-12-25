@@ -33,6 +33,14 @@ import {
   type AdminMeResponse,
   type LoginResponse,
 } from "@/lib/api";
+import { fetchAdminFeedback } from "@/lib/feedback";
+import {
+  ADMIN_FEEDBACK_CHECKED_EVENT,
+  ADMIN_FEEDBACK_LAST_SEEN_ID_KEY,
+  computeNextLastSeenFeedbackId,
+  hasUnseenNewFeedback,
+  parseLastSeenFeedbackId,
+} from "@/utils/feedbackHelpers";
 import { useConfirm } from "@/components/providers/ConfirmDialogProvider";
 import { AdminToastProvider } from "@/components/providers/AdminToastProvider";
 import { useUnsavedChanges } from "@/components/providers/UnsavedChangesProvider";
@@ -133,6 +141,8 @@ export default function AdminLayout({
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [sidebarHidden, setSidebarHidden] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [hasUnseenFeedbackDot, setHasUnseenFeedbackDot] = useState(false);
+  const latestNewFeedbackIdRef = useRef<number>(0);
 
   const authStatusRef = useRef<"checking" | "authenticated" | "error">(
     "checking"
@@ -202,6 +212,7 @@ export default function AdminLayout({
 
     await confirm({
       variant: "warning",
+      icon: "logout",
       title: "ยืนยันการออกจากระบบ",
       description,
       confirmLabel:
@@ -406,6 +417,108 @@ export default function AdminLayout({
     [reloginUsername, reloginPassword]
   );
 
+  const isFeedbackPage =
+    pathname === "/admin/feedback" || pathname.startsWith("/admin/feedback/");
+
+  const markFeedbackSeen = useCallback((seenId: number) => {
+    try {
+      const current = parseLastSeenFeedbackId(
+        window.localStorage.getItem(ADMIN_FEEDBACK_LAST_SEEN_ID_KEY)
+      );
+      const next = computeNextLastSeenFeedbackId(current, seenId);
+      if (next > 0) {
+        window.localStorage.setItem(
+          ADMIN_FEEDBACK_LAST_SEEN_ID_KEY,
+          String(next)
+        );
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+    setHasUnseenFeedbackDot(false);
+  }, []);
+
+  // Poll & sync unseen feedback notification dot on the sidebar `ข้อเสนอแนะ` menu item
+  useEffect(() => {
+    if (isLoginPage || authStatus !== "authenticated") return;
+    let cancelled = false;
+
+    const checkUnseenFeedback = async () => {
+      try {
+        const res = await fetchAdminFeedback({
+          range: "all",
+          status: "new",
+          limit: 1,
+          offset: 0,
+        });
+        if (cancelled) return;
+        const latestNewId = res.items?.[0]?.id ?? 0;
+        const newCount = res.summary?.new_count ?? 0;
+        latestNewFeedbackIdRef.current = Math.max(
+          latestNewFeedbackIdRef.current,
+          latestNewId
+        );
+
+        if (isFeedbackPage) {
+          markFeedbackSeen(latestNewFeedbackIdRef.current);
+          return;
+        }
+
+        let lastSeenId = 0;
+        try {
+          lastSeenId = parseLastSeenFeedbackId(
+            window.localStorage.getItem(ADMIN_FEEDBACK_LAST_SEEN_ID_KEY)
+          );
+        } catch {
+          lastSeenId = 0;
+        }
+        setHasUnseenFeedbackDot(
+          hasUnseenNewFeedback(latestNewId, newCount, lastSeenId)
+        );
+      } catch {
+        // Ignore transient network errors for background badge polling
+      }
+    };
+
+    if (isFeedbackPage) {
+      markFeedbackSeen(latestNewFeedbackIdRef.current);
+    }
+    void checkUnseenFeedback();
+
+    const onFeedbackChecked = (ev: Event) => {
+      const custom = ev as CustomEvent<{ latestNewId?: number }>;
+      const id = Number(custom.detail?.latestNewId ?? 0);
+      if (id > latestNewFeedbackIdRef.current) {
+        latestNewFeedbackIdRef.current = id;
+      }
+      markFeedbackSeen(latestNewFeedbackIdRef.current);
+    };
+
+    const onWindowFocus = () => {
+      if (document.visibilityState === "visible") {
+        void checkUnseenFeedback();
+      }
+    };
+
+    const pollInterval = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void checkUnseenFeedback();
+      }
+    }, 60_000);
+
+    window.addEventListener(ADMIN_FEEDBACK_CHECKED_EVENT, onFeedbackChecked);
+    window.addEventListener("focus", onWindowFocus);
+    return () => {
+      cancelled = true;
+      window.clearInterval(pollInterval);
+      window.removeEventListener(
+        ADMIN_FEEDBACK_CHECKED_EVENT,
+        onFeedbackChecked
+      );
+      window.removeEventListener("focus", onWindowFocus);
+    };
+  }, [isLoginPage, authStatus, isFeedbackPage, pathname, markFeedbackSeen]);
+
   useEffect(() => {
     setMobileMenuOpen(false);
     // Reset full-screen sidebar hiding when leaving /admin/map
@@ -510,6 +623,8 @@ export default function AdminLayout({
       {ADMIN_NAV_ITEMS.map((item) => {
         const Icon = item.icon;
         const active = isActiveRoute(item);
+        const showFeedbackDot =
+          item.href === "/admin/feedback" && hasUnseenFeedbackDot;
         return (
           <Link
             key={item.href}
@@ -521,13 +636,27 @@ export default function AdminLayout({
               : "text-slate-600 font-medium hover:bg-slate-100/80 hover:text-slate-900"
               } ${collapsed ? "justify-center px-0" : ""}`}
           >
-            <Icon
-              className={`w-4 h-4 shrink-0 ${active
-                ? "text-teal-700"
-                : "text-slate-400 group-hover:text-slate-600"
-                }`}
-            />
+            <span className="relative inline-flex shrink-0">
+              <Icon
+                className={`w-4 h-4 shrink-0 ${active
+                  ? "text-teal-700"
+                  : "text-slate-400 group-hover:text-slate-600"
+                  }`}
+              />
+              {collapsed && showFeedbackDot && (
+                <span
+                  aria-label="มีข้อเสนอแนะใหม่"
+                  className="absolute -top-1 -right-1 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-white"
+                />
+              )}
+            </span>
             {!collapsed && <span className="truncate">{item.label}</span>}
+            {!collapsed && showFeedbackDot && (
+              <span
+                aria-label="มีข้อเสนอแนะใหม่"
+                className="ml-auto w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-rose-100 shrink-0"
+              />
+            )}
           </Link>
         );
       })}
@@ -632,9 +761,15 @@ export default function AdminLayout({
                 type="button"
                 onClick={() => setMobileMenuOpen(true)}
                 aria-label="เปิดเมนูผู้ดูแลระบบ"
-                className="w-10 h-10 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer"
+                className="relative w-10 h-10 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 flex items-center justify-center shrink-0 cursor-pointer"
               >
                 <Menu className="w-5 h-5" />
+                {hasUnseenFeedbackDot && (
+                  <span
+                    aria-hidden="true"
+                    className="absolute top-1.5 right-1.5 w-2.5 h-2.5 rounded-full bg-rose-500 ring-2 ring-white"
+                  />
+                )}
               </button>
               {/* eslint-disable-next-line @next/next/no-img-element */}
               <img

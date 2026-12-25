@@ -204,6 +204,7 @@ export default function AdminHistoryPage() {
   const handleRequestRollback = async (item: AuditLog) => {
     await confirm({
       variant: "danger",
+      icon: "alert",
       title: "ยืนยันการย้อนกลับค่าเดิม (Rollback)",
       description: `ต้องการย้อนกลับรายการ "${item.action_label}" ของ "${item.target_title}" กลับไปยังสถานะก่อนหน้าใช่หรือไม่? การเปลี่ยนแปลงล่าสุดของรายการนี้จะถูกแทนที่ด้วยค่าเดิม`,
       confirmLabel: "ยืนยันย้อนกลับ",
